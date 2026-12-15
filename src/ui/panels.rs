@@ -337,6 +337,7 @@ pub fn draw_display_drawer(
     effects_dirty: &mut bool,
     restart_airplay: &mut bool,
     bitrate_changed: &mut Option<u32>,
+    remote_control_changed: &mut Option<bool>,
 ) {
     ui.label(
         RichText::new("Display & Appearance")
@@ -427,6 +428,20 @@ pub fn draw_display_drawer(
             }
         }
     });
+
+    ui.add_space(6.0);
+    if ui
+        .checkbox(
+            &mut settings.remote_control_enabled,
+            "Remote control (PC mouse/keyboard HID)",
+        )
+        .on_hover_text(
+            "Matikan (default) agar AssistiveTouch iPhone tetap normal dan tidak muncul kursor lingkaran bertitik.",
+        )
+        .changed()
+    {
+        *remote_control_changed = Some(settings.remote_control_enabled);
+    }
 
     ui.separator();
 

@@ -237,6 +237,9 @@ pub struct DisplaySettings {
     pub rotation: Rotation,
     /// Target USB CoreDevice HEVC bitrate in Mbps (6..=60, default 40 Mbps).
     pub video_bitrate_mbps: u32,
+    /// Attach CoreDevice Universal HID for PC mouse/keyboard control.
+    /// Off by default so iOS does not switch AssistiveTouch into virtual pointer mode.
+    pub remote_control_enabled: bool,
     pub audio_muted: bool,
     pub audio_volume: f32,
     pub airplay_name: String,
@@ -255,6 +258,7 @@ impl Default for DisplaySettings {
             scale_mode: ScaleMode::Fit,
             rotation: Rotation::Deg0,
             video_bitrate_mbps: 40,
+            remote_control_enabled: false,
             audio_muted: false,
             audio_volume: 0.85,
             airplay_name: "ScreenX".to_string(),
@@ -350,6 +354,7 @@ pub enum BackendEvent {
 pub enum BackendCommand {
     ConnectUsb(String),
     SetBitrateMbps(u32),
+    SetRemoteControl(bool),
     Disconnect,
     StartDemo,
     StopDemo,

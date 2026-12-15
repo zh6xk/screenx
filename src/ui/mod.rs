@@ -1019,6 +1019,7 @@ impl eframe::App for ScreenXApp {
                 let mut run_ocr = false;
                 let mut restart_airplay = false;
                 let mut bitrate_changed: Option<u32> = None;
+                let mut remote_control_changed: Option<bool> = None;
                 let mut pending_inputs = Vec::new();
 
                 if self.drawer != ActiveDrawer::None {
@@ -1063,6 +1064,7 @@ impl eframe::App for ScreenXApp {
                                     &mut self.effects_dirty,
                                     &mut restart_airplay,
                                     &mut bitrate_changed,
+                                    &mut remote_control_changed,
                                 );
                             }
                             ActiveDrawer::None => {}
@@ -1078,6 +1080,19 @@ impl eframe::App for ScreenXApp {
                         format!("USB video bitrate set to {mbps} Mbps"),
                         Instant::now(),
                     ));
+                }
+
+                if let Some(enabled) = remote_control_changed {
+                    let _ = self
+                        .backend
+                        .cmd_tx
+                        .send(BackendCommand::SetRemoteControl(enabled));
+                    let msg = if enabled {
+                        "Remote control HID diaktifkan (mouse & keyboard PC aktif)"
+                    } else {
+                        "Remote control HID dimatikan (AssistiveTouch iPhone kembali normal)"
+                    };
+                    self.toast = Some((msg.to_string(), Instant::now()));
                 }
 
                 for cmd in pending_inputs {

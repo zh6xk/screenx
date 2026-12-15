@@ -21,6 +21,7 @@ pub fn start_backend(
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_bitrate_mbps: u32,
+    initial_remote_control: bool,
 ) -> BackendChannels {
     let (cmd_tx, cmd_rx) = unbounded::<BackendCommand>();
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
@@ -39,6 +40,7 @@ pub fn start_backend(
                 initial_airplay_name,
                 airplay_enabled,
                 initial_bitrate_mbps,
+                initial_remote_control,
                 cmd_rx,
                 event_tx,
             ));
@@ -54,6 +56,7 @@ async fn backend_loop(
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_bitrate_mbps: u32,
+    initial_remote_control: bool,
     cmd_rx: Receiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
@@ -84,6 +87,7 @@ async fn backend_loop(
     let mut active_input_tx: Option<Sender<InputCommand>> = None;
     let mut active_usb_udid: Option<String> = None;
     let mut target_bitrate_mbps: u32 = initial_bitrate_mbps.clamp(6, 60);
+    let mut remote_control_enabled: bool = initial_remote_control;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -100,11 +104,14 @@ async fn backend_loop(
                     let au = Arc::clone(&audio);
                     let ev = event_tx.clone();
                     let mbps = target_bitrate_mbps;
+                    let hid_on = remote_control_enabled;
                     let rt_handle = tokio::runtime::Handle::current();
                     std::thread::Builder::new()
                         .name("usb-session".into())
                         .spawn(move || {
-                            rt_handle.block_on(run_usb_session(udid, f, au, mbps, in_rx, ev, stop));
+                            rt_handle.block_on(run_usb_session(
+                                udid, f, au, mbps, hid_on, in_rx, ev, stop,
+                            ));
                         })
                         .ok();
                 }
@@ -124,12 +131,41 @@ async fn backend_loop(
                             let au = Arc::clone(&audio);
                             let ev = event_tx.clone();
                             let new_mbps = target_bitrate_mbps;
+                            let hid_on = remote_control_enabled;
                             let rt_handle = tokio::runtime::Handle::current();
                             std::thread::Builder::new()
                                 .name("usb-session".into())
                                 .spawn(move || {
                                     rt_handle.block_on(run_usb_session(
-                                        udid, f, au, new_mbps, in_rx, ev, stop,
+                                        udid, f, au, new_mbps, hid_on, in_rx, ev, stop,
+                                    ));
+                                })
+                                .ok();
+                        }
+                    }
+                }
+                BackendCommand::SetRemoteControl(enabled) => {
+                    remote_control_enabled = enabled;
+                    if let Some(udid) = active_usb_udid.clone() {
+                        if active_stop.is_some() {
+                            stop_active(&mut active_stop, &mut active_input_tx, &frames);
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let (in_tx, in_rx) = unbounded::<InputCommand>();
+                            active_stop = Some(Arc::clone(&stop));
+                            active_input_tx = Some(in_tx);
+
+                            let f = Arc::clone(&frames);
+                            let au = Arc::clone(&audio);
+                            let ev = event_tx.clone();
+                            let mbps = target_bitrate_mbps;
+                            let hid_on = remote_control_enabled;
+                            let rt_handle = tokio::runtime::Handle::current();
+                            std::thread::Builder::new()
+                                .name("usb-session".into())
+                                .spawn(move || {
+                                    rt_handle.block_on(run_usb_session(
+                                        udid, f, au, mbps, hid_on, in_rx, ev, stop,
                                     ));
                                 })
                                 .ok();

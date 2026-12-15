@@ -151,6 +151,7 @@ pub async fn run_usb_session(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     bitrate_mbps: u32,
+    enable_remote_control: bool,
     input_rx: Receiver<InputCommand>,
     event_tx: Sender<BackendEvent>,
     stop_flag: Arc<AtomicBool>,
@@ -198,6 +199,7 @@ pub async fn run_usb_session(
             &provider,
             &info,
             bitrate_mbps,
+            enable_remote_control,
             Arc::clone(&frames),
             Arc::clone(&audio),
             input_rx.clone(),
@@ -447,6 +449,7 @@ async fn try_coredevice_session(
     provider: &UsbmuxdProvider,
     info: &DeviceBasicInfo,
     bitrate_mbps: u32,
+    enable_remote_control: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     input_rx: Receiver<InputCommand>,
@@ -609,8 +612,9 @@ async fn try_coredevice_session(
     }
     debug!("DisplayService video start_media_stream response: {answer_plist:?}");
 
-    // Optional: connect Universal HID service for native mouse/keyboard/touch control
-    let mut hid_client =
+    // Optional: connect Universal HID service for native mouse/keyboard/touch control.
+    // Disabled by default so iOS doesn't attach a virtual HID pointer (which turns AssistiveTouch into a ring+dot cursor).
+    let mut hid_client = if enable_remote_control {
         match UniversalHidServiceClient::<Box<dyn idevice::ReadWrite + 'static>>::connect_rsd(
             &mut handle,
             &mut rsd,
@@ -625,7 +629,11 @@ async fn try_coredevice_session(
                 debug!("CoreDevice HID unavailable: {e}");
                 None
             }
-        };
+        }
+    } else {
+        info!("CoreDevice Universal HID skipped (View Only — keeps iOS AssistiveTouch normal)");
+        None
+    };
 
     // Optional: connect PasteboardServiceClient for native clipboard sync
     let mut pasteboard =

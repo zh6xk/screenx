@@ -36,6 +36,7 @@ fn main() -> eframe::Result<()> {
         settings.airplay_name.clone(),
         settings.airplay_enabled,
         settings.video_bitrate_mbps,
+        settings.remote_control_enabled,
     );
 
     let native_options = eframe::NativeOptions {

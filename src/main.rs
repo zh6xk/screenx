@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod airplay;
+mod ap_valeria;
 mod audio;
 mod backend;
+mod ncm_net;
 mod ocr;
 mod recorder;
 mod state;

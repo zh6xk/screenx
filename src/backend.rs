@@ -13,9 +13,7 @@ use crate::state::{
     FrameStore, InputCommand, UsbMirrorMode,
 };
 use crate::usb::{discover_usb_devices_cached, run_usb_session};
-use crate::usb_dock::{
-    discover_dock_usb_devices_fallback, is_dock_driver_available, run_usb_dock_session,
-};
+use crate::usb_dock::{discover_dock_usb_devices_fallback, run_usb_dock_session};
 use crate::video::spawn_demo_stream;
 
 /// Spawns the async background orchestrator that manages USB discovery, USB mirroring,
@@ -80,14 +78,7 @@ fn spawn_usb_worker(
     std::thread::Builder::new()
         .name("usb-session".into())
         .spawn(move || {
-            let use_dock = mode == UsbMirrorMode::DockConnector && is_dock_driver_available();
-            if mode == UsbMirrorMode::DockConnector && !use_dock {
-                let _ = event_tx.send(BackendEvent::StatusMessage(
-                    "Driver libusb0 belum ditemukan, beralih ke USB CoreDevice...".into(),
-                ));
-            }
-
-            if use_dock {
+            if mode == UsbMirrorMode::DockConnector {
                 match run_usb_dock_session(
                     udid,
                     device_name,

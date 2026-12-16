@@ -20,7 +20,7 @@ use crate::state::{
 use crate::ui::panels::{
     ActiveDrawer, PinHelperState, draw_display_drawer, draw_ocr_drawer, draw_pin_drawer,
 };
-use crate::ui::theme::MacPalette;
+use crate::ui::theme::{MacPalette, status_badge, tokens};
 use crate::window_fx;
 
 pub struct ScreenXApp {
@@ -117,8 +117,9 @@ impl ScreenXApp {
                     self.status_line = msg;
                 }
                 BackendEvent::ErrorMessage(err) => {
-                    self.status_line = err.clone();
-                    self.toast = Some((err, Instant::now()));
+                    let short = sanitize_toast_message(&err);
+                    self.status_line = short.clone();
+                    self.toast = Some((short, Instant::now()));
                 }
                 BackendEvent::Connected {
                     device_name,
@@ -236,6 +237,13 @@ impl ScreenXApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        // Esc -> Close active side drawer
+        if self.drawer != ActiveDrawer::None
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.drawer = ActiveDrawer::None;
+            return;
+        }
         // Ctrl+Shift+O -> Instant OCR
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
             self.trigger_ocr();
@@ -248,8 +256,9 @@ impl ScreenXApp {
                 ActiveDrawer::Pin
             };
         }
-        // Ctrl+H -> Home button
+        // Ctrl+H -> Home button (only when HID control is active)
         if self.connected_name.is_some()
+            && self.control_capable
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::H))
         {
             let _ = self
@@ -259,8 +268,9 @@ impl ScreenXApp {
                     SystemKey::Home,
                 )));
         }
-        // Ctrl+L -> Lock button
+        // Ctrl+L -> Lock button (only when HID control is active)
         if self.connected_name.is_some()
+            && self.control_capable
             && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::L))
         {
             let _ = self
@@ -324,10 +334,17 @@ impl ScreenXApp {
     }
 
     fn draw_macos_titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, palette: &MacPalette) {
-        let bar_height = 40.0;
+        let bar_height = tokens::layout::TITLEBAR_H;
         let (bar_rect, bar_resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), bar_height),
             Sense::click_and_drag(),
+        );
+
+        // Elevated frosted chrome surface + crisp bottom hairline
+        ui.painter().rect_filled(bar_rect, CornerRadius::ZERO, palette.chrome_bg);
+        ui.painter().line_segment(
+            [bar_rect.left_bottom(), bar_rect.right_bottom()],
+            Stroke::new(1.0, palette.border),
         );
 
         // Drag window from titlebar
@@ -340,13 +357,7 @@ impl ScreenXApp {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(self.is_maximized));
         }
 
-        // Subtle bottom hairline
-        ui.painter().line_segment(
-            [bar_rect.left_bottom(), bar_rect.right_bottom()],
-            Stroke::new(1.0, palette.border),
-        );
-
-        // Left: Authentic macOS traffic light buttons
+        // Left: Authentic macOS traffic light buttons with pointer cursor
         let lights_rect = Rect::from_min_size(
             Pos2::new(bar_rect.left() + 14.0, bar_rect.center().y - 7.0),
             Vec2::new(56.0, 14.0),
@@ -354,27 +365,30 @@ impl ScreenXApp {
         let lights_hovered = ui.rect_contains_pointer(lights_rect.expand(4.0));
 
         let buttons = [
-            (Color32::from_rgb(255, 95, 86), "×", 0),
-            (Color32::from_rgb(255, 189, 46), "−", 1),
-            (Color32::from_rgb(39, 201, 63), "+", 2),
+            (Color32::from_rgb(255, 95, 86), "×", 0, "Close"),
+            (Color32::from_rgb(255, 189, 46), "−", 1, "Minimize"),
+            (Color32::from_rgb(39, 201, 63), "+", 2, "Maximize"),
         ];
-        for (idx, (color, glyph, action)) in buttons.iter().enumerate() {
+        for (idx, (color, glyph, action, tip)) in buttons.iter().enumerate() {
             let center = Pos2::new(
                 bar_rect.left() + 20.0 + idx as f32 * 20.0,
                 bar_rect.center().y,
             );
-            let r = Rect::from_center_size(center, Vec2::splat(13.0));
-            let resp = ui.interact(r, ui.scope_id().with(("traffic", idx)), Sense::click());
+            let r = Rect::from_center_size(center, Vec2::splat(14.0));
+            let resp = ui
+                .interact(r, ui.scope_id().with(("traffic", idx)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(*tip);
             ui.painter().circle_filled(center, 6.2, *color);
             ui.painter()
-                .circle_stroke(center, 6.2, Stroke::new(0.6, Color32::from_black_alpha(45)));
+                .circle_stroke(center, 6.2, Stroke::new(0.6, Color32::from_black_alpha(52)));
             if lights_hovered {
                 ui.painter().text(
                     center,
                     egui::Align2::CENTER_CENTER,
                     *glyph,
                     egui::FontId::proportional(10.5),
-                    Color32::from_rgba_unmultiplied(40, 15, 15, 200),
+                    Color32::from_rgba_unmultiplied(36, 14, 14, 215),
                 );
             }
             if resp.clicked() {
@@ -391,29 +405,59 @@ impl ScreenXApp {
             }
         }
 
-        // Center: Device title & connection badge
-        let title_text = self
-            .connected_name
-            .as_deref()
-            .unwrap_or("ScreenX");
-        ui.painter().text(
-            bar_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            title_text,
-            egui::FontId::proportional(13.5),
-            palette.text_primary,
+        // Center: Device title & live connection indicator (safely bounded from traffic lights & toolbar)
+        let title_area = Rect::from_min_max(
+            Pos2::new(bar_rect.left() + 84.0, bar_rect.top()),
+            Pos2::new((bar_rect.right() - 182.0).max(bar_rect.left() + 120.0), bar_rect.bottom()),
         );
+        if let Some(name) = self.connected_name.as_deref() {
+            let mode_tag = match self.connected_transport {
+                Some(ConnectionTransport::Usb) => "USB",
+                Some(ConnectionTransport::AirPlay) => "AirPlay",
+                Some(ConnectionTransport::Demo) => "Preview",
+                None => "",
+            };
+            let title_text = if mode_tag.is_empty() {
+                name.to_string()
+            } else {
+                format!("{name}  •  {mode_tag}")
+            };
+            let galley = ui.painter().layout_no_wrap(
+                title_text,
+                egui::FontId::proportional(tokens::text::LABEL),
+                palette.text_primary,
+            );
+            let total_w = 14.0 + galley.size().x;
+            let start_x = (bar_rect.center().x - total_w * 0.5).max(title_area.left());
+            let center_y = bar_rect.center().y;
+            ui.painter()
+                .circle_filled(Pos2::new(start_x + 4.0, center_y), 3.6, palette.success);
+            ui.painter().galley(
+                Pos2::new(start_x + 14.0, center_y - galley.size().y * 0.5),
+                galley,
+                palette.text_primary,
+            );
+        } else {
+            ui.painter().text(
+                bar_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "ScreenX",
+                egui::FontId::proportional(tokens::text::SECTION),
+                palette.text_primary,
+            );
+        }
 
         // Right: Compact macOS toolbar pills
         let right_rect = Rect::from_min_max(
-            Pos2::new(bar_rect.right() - 220.0, bar_rect.top() + 5.0),
-            Pos2::new(bar_rect.right() - 10.0, bar_rect.bottom() - 5.0),
+            Pos2::new(bar_rect.right() - 176.0, bar_rect.top() + 5.0),
+            Pos2::new(bar_rect.right() - 12.0, bar_rect.bottom() - 5.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 let disp_active = self.drawer == ActiveDrawer::Display;
                 if pill_button(ui, "Style", disp_active, palette)
-                    .on_hover_text("Theme, Frosted Glass & Display")
+                    .on_hover_text("Theme, Bitrate, HID & Display Settings")
                     .clicked()
                 {
                     self.drawer = if disp_active {
@@ -455,9 +499,9 @@ impl ScreenXApp {
 
     fn draw_idle_home(&mut self, ui: &mut egui::Ui, palette: &MacPalette) {
         let avail = ui.available_rect_before_wrap();
-        let col_w = 380.0_f32.min((avail.width() - 32.0).max(280.0));
-        let est_content_h = 430.0_f32;
-        let top_pad = ((avail.height() - est_content_h) * 0.42).max(24.0);
+        let col_w = 400.0_f32.min((avail.width() - 32.0).max(280.0));
+        let est_content_h = 440.0_f32;
+        let top_pad = ((avail.height() - est_content_h) * 0.40).max(24.0);
         let col_left = avail.center().x - col_w * 0.5;
         let col_rect = Rect::from_min_max(
             Pos2::new(col_left, avail.top() + top_pad),
@@ -470,73 +514,86 @@ impl ScreenXApp {
                 .show(ui, |ui| {
                     ui.set_width(col_w);
 
-                    // Compact centered App Mark pill (never stretches full-width)
+                    // Hero Brand Mark (compact centered pill — never stretches full-width)
                     ui.vertical_centered(|ui| {
+                        let mark_galley = ui.painter().layout_no_wrap(
+                            "ScreenX".to_string(),
+                            egui::FontId::proportional(tokens::text::DISPLAY),
+                            palette.accent,
+                        );
+                        let badge_w = mark_galley.size().x + 42.0;
                         ui.horizontal(|ui| {
-                            let badge_w = 126.0;
                             let pad = ((col_w - badge_w) * 0.5).max(0.0);
                             ui.add_space(pad);
                             Frame::new()
                                 .fill(palette.accent_soft)
                                 .stroke(Stroke::new(1.0, palette.accent))
-                                .corner_radius(CornerRadius::same(16))
+                                .corner_radius(CornerRadius::same(tokens::radius::CARD))
                                 .inner_margin(Margin::symmetric(20, 8))
                                 .show(ui, |ui| {
                                     ui.label(
                                         RichText::new("ScreenX")
-                                            .size(22.0)
+                                            .size(tokens::text::DISPLAY)
                                             .strong()
                                             .color(palette.accent),
                                     );
                                 });
                         });
 
-                        ui.add_space(12.0);
+                        ui.add_space(tokens::space::MD);
                         ui.label(
                             RichText::new("iPhone & iPad Mirroring for Windows")
-                                .size(16.0)
+                                .size(tokens::text::HEADING)
                                 .strong()
                                 .color(palette.text_primary),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(tokens::space::XS);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Connect over USB for 60fps + remote control, or mirror over Wi-Fi AirPlay.",
+                                    "Connect over USB for low-latency 60fps HEVC mirroring, or cast over Wi-Fi AirPlay.",
                                 )
-                                .size(12.5)
+                                .size(tokens::text::BODY)
                                 .color(palette.text_secondary),
                             )
                             .wrap(),
                         );
                     });
 
-                    ui.add_space(20.0);
+                    ui.add_space(tokens::space::XL);
 
                     // USB Devices card
                     Frame::new()
                         .fill(palette.card_bg)
                         .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::same(14))
+                        .corner_radius(CornerRadius::same(tokens::radius::CARD))
+                        .inner_margin(Margin::same(tokens::space::LG as i8))
                         .show(ui, |ui| {
-                            ui.set_width(col_w - 28.0);
+                            ui.set_width(col_w - tokens::space::LG * 2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("USB Devices")
-                                        .size(13.5)
+                                        .size(tokens::text::SECTION)
                                         .strong()
                                         .color(palette.text_primary),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{} detected", self.devices.len()))
-                                            .size(11.5)
-                                            .color(palette.text_secondary),
+                                    let count = self.devices.len();
+                                    let (dot, bg, border) = if count > 0 {
+                                        (palette.success, palette.success_soft, palette.success)
+                                    } else {
+                                        (palette.text_muted, palette.control_bg, palette.border)
+                                    };
+                                    status_badge(
+                                        ui,
+                                        &format!("{count} detected"),
+                                        dot,
+                                        bg,
+                                        border,
                                     );
                                 });
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(tokens::space::MD);
 
                             if self.devices.is_empty() {
                                 ui.add(
@@ -544,7 +601,7 @@ impl ScreenXApp {
                                         RichText::new(
                                             "Plug in your iPhone or iPad via USB and tap 'Trust This Computer'.",
                                         )
-                                        .size(12.0)
+                                        .size(tokens::text::BODY)
                                         .color(palette.text_secondary),
                                     )
                                     .wrap(),
@@ -552,91 +609,121 @@ impl ScreenXApp {
                             } else {
                                 let devs = self.devices.clone();
                                 for dev in devs {
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(&dev.name)
-                                                    .strong()
-                                                    .color(palette.text_primary),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} • iOS {}",
-                                                    dev.model, dev.ios_version
-                                                ))
-                                                .size(11.0)
-                                                .color(palette.text_secondary),
-                                            );
+                                    Frame::new()
+                                        .fill(palette.surface_bg)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    ui.label(
+                                                        RichText::new(&dev.name)
+                                                            .size(tokens::text::LABEL)
+                                                            .strong()
+                                                            .color(palette.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} • iOS {}",
+                                                            dev.model, dev.ios_version
+                                                        ))
+                                                        .size(tokens::text::CAPTION)
+                                                        .color(palette.text_secondary),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Mirror")
+                                                                        .size(tokens::text::BODY)
+                                                                        .strong()
+                                                                        .color(Color32::WHITE),
+                                                                )
+                                                                .fill(palette.accent)
+                                                                .stroke(Stroke::NONE)
+                                                                .min_size(Vec2::new(72.0, 30.0))
+                                                                .corner_radius(CornerRadius::same(
+                                                                    tokens::radius::MD,
+                                                                )),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            let _ = self.backend.cmd_tx.send(
+                                                                BackendCommand::ConnectUsb(
+                                                                    dev.id.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
                                         });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        RichText::new("Mirror")
-                                                            .color(Color32::WHITE),
-                                                    )
-                                                    .fill(palette.accent)
-                                                    .corner_radius(CornerRadius::same(8)),
-                                                )
-                                                .clicked()
-                                            {
-                                                let _ = self
-                                                    .backend
-                                                    .cmd_tx
-                                                    .send(BackendCommand::ConnectUsb(dev.id.clone()));
-                                            }
-                                        });
-                                    });
-                                    ui.add_space(4.0);
+                                    ui.add_space(tokens::space::XS);
                                 }
                             }
                         });
 
-                    ui.add_space(12.0);
+                    ui.add_space(tokens::space::MD);
 
                     // Wi-Fi AirPlay Receiver card
                     Frame::new()
                         .fill(palette.card_bg)
                         .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::same(14))
+                        .corner_radius(CornerRadius::same(tokens::radius::CARD))
+                        .inner_margin(Margin::same(tokens::space::LG as i8))
                         .show(ui, |ui| {
-                            ui.set_width(col_w - 28.0);
+                            ui.set_width(col_w - tokens::space::LG * 2.0);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Wi-Fi AirPlay Receiver")
-                                        .size(13.5)
+                                        .size(tokens::text::SECTION)
                                         .strong()
                                         .color(palette.text_primary),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let (dot_col, lbl) = if self.airplay_info.is_some() {
-                                        (palette.success, "Listening")
+                                    if self.airplay_info.is_some() {
+                                        status_badge(
+                                            ui,
+                                            "Listening",
+                                            palette.success,
+                                            palette.success_soft,
+                                            palette.success,
+                                        );
                                     } else {
-                                        (palette.warning, "Starting...")
-                                    };
-                                    ui.label(RichText::new(lbl).size(11.5).color(dot_col));
+                                        status_badge(
+                                            ui,
+                                            "Starting...",
+                                            palette.warning,
+                                            palette.warning_soft,
+                                            palette.warning,
+                                        );
+                                    }
                                 });
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(tokens::space::SM);
                             if let Some((ref name, ref ip, port)) = self.airplay_info {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!(
-                                            "On iPhone/iPad: Control Center -> Screen Mirroring -> \"{name}\""
+                                            "Control Center -> Screen Mirroring -> \"{name}\""
                                         ))
-                                        .size(12.0)
+                                        .size(tokens::text::BODY)
                                         .color(palette.text_primary),
                                     )
                                     .wrap(),
                                 );
-                                ui.add_space(2.0);
+                                ui.add_space(tokens::space::XS);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!(
-                                            "Supports older & newer iOS (video + PC audio) • {ip}:{port}"
+                                            "Supports video + PC audio over Wi-Fi • {ip}:{port}"
                                         ))
-                                        .size(11.0)
+                                        .size(tokens::text::CAPTION)
                                         .color(palette.text_secondary),
                                     )
                                     .wrap(),
@@ -644,28 +731,28 @@ impl ScreenXApp {
                             } else {
                                 ui.label(
                                     RichText::new("Advertising _airplay._tcp on local Wi-Fi...")
-                                        .size(12.0)
+                                        .size(tokens::text::BODY)
                                         .color(palette.text_secondary),
                                 );
                             }
                         });
 
-                    ui.add_space(16.0);
+                    ui.add_space(tokens::space::LG);
 
-                    // One-click 60fps Live Preview button
+                    // Secondary action: 60fps Live Preview button
                     ui.vertical_centered(|ui| {
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new("Launch 60fps Live Preview")
-                                        .size(13.0)
+                                        .size(tokens::text::BODY)
                                         .strong()
-                                        .color(palette.text_primary),
+                                        .color(palette.text_secondary),
                                 )
-                                .fill(palette.pill_bg)
-                                .stroke(Stroke::new(1.0, palette.border))
-                                .min_size(Vec2::new(220.0, 36.0))
-                                .corner_radius(CornerRadius::same(10)),
+                                .fill(palette.surface_bg)
+                                .stroke(Stroke::new(1.0, palette.border_strong))
+                                .min_size(Vec2::new(220.0, 34.0))
+                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                             )
                             .clicked()
                         {
@@ -708,10 +795,13 @@ impl ScreenXApp {
         };
 
         let avail = ui.available_rect_before_wrap();
-        let bottom_bar_space = 56.0;
+        let bottom_bar_space = tokens::layout::DOCK_CLEARANCE;
         let stage_rect = Rect::from_min_max(
-            avail.min + Vec2::new(12.0, 10.0),
-            Pos2::new(avail.max.x - 12.0, (avail.max.y - bottom_bar_space).max(avail.min.y + 80.0)),
+            avail.min + Vec2::new(tokens::space::MD, tokens::space::MD),
+            Pos2::new(
+                avail.max.x - tokens::space::MD,
+                (avail.max.y - bottom_bar_space).max(avail.min.y + 80.0),
+            ),
         );
 
         let bezel_pad = if self.settings.show_bezel { 10.0 } else { 0.0 };
@@ -735,18 +825,15 @@ impl ScreenXApp {
 
         let screen_rect = Rect::from_center_size(stage_rect.center(), draw_size);
 
-        // Optional sleek iPhone/iPad bezel
+        // Optional sleek iPhone/iPad bezel using semantic tokens
         if self.settings.show_bezel {
             let bezel_rect = screen_rect.expand(bezel_pad);
-            ui.painter().rect_filled(
-                bezel_rect,
-                CornerRadius::same(34),
-                Color32::from_rgb(16, 17, 20),
-            );
+            ui.painter()
+                .rect_filled(bezel_rect, CornerRadius::same(34), palette.bezel_fill);
             ui.painter().rect_stroke(
                 bezel_rect,
                 CornerRadius::same(34),
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+                Stroke::new(1.5, palette.bezel_stroke),
                 egui::StrokeKind::Inside,
             );
         }
@@ -756,7 +843,7 @@ impl ScreenXApp {
             let corner = if self.settings.show_bezel {
                 CornerRadius::same(26)
             } else {
-                CornerRadius::same(10)
+                CornerRadius::same(tokens::radius::MD)
             };
             draw_rotated_texture(ui.painter(), tex.id(), screen_rect, self.settings.rotation);
             // Subtle glass rim around screen
@@ -783,11 +870,13 @@ impl ScreenXApp {
                             (line.bounds.h * screen_rect.height()).max(14.0),
                         ),
                     );
-                    let resp = ui.interact(r, ui.scope_id().with(("ocr_box", idx)), Sense::click());
+                    let resp = ui
+                        .interact(r, ui.scope_id().with(("ocr_box", idx)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
                     let fill = if resp.hovered() {
-                        Color32::from_rgba_unmultiplied(10, 132, 255, 85)
+                        palette.ocr_fill_hover
                     } else {
-                        Color32::from_rgba_unmultiplied(10, 132, 255, 34)
+                        palette.ocr_fill
                     };
                     ui.painter().rect_filled(r, CornerRadius::same(4), fill);
                     ui.painter().rect_stroke(
@@ -850,7 +939,7 @@ impl ScreenXApp {
             }
         }
 
-        // Optional FPS / Bitrate / Codec HUD badge
+        // Optional FPS / Bitrate / Codec HUD badge (accurately text-measured, never clips)
         if self.settings.show_stats_hud {
             let stats = self.frames.stats();
             let (disp_w, disp_h) = match self.settings.rotation {
@@ -867,81 +956,154 @@ impl ScreenXApp {
                 "{:.0} fps • {}x{}{}{} • {}",
                 stats.fps, disp_w, disp_h, mbps_tag, audio_tag, stats.codec
             );
-            let hud_pos = screen_rect.left_top() + Vec2::new(10.0, 10.0);
-            let hud_w = (hud_text.len() as f32 * 6.3 + 22.0).max(210.0);
-            let hud_rect = Rect::from_min_size(hud_pos, Vec2::new(hud_w, 24.0));
-            ui.painter().rect_filled(
-                hud_rect,
-                CornerRadius::same(7),
-                Color32::from_rgba_unmultiplied(12, 14, 18, 190),
-            );
-            ui.painter().text(
-                hud_rect.center(),
-                egui::Align2::CENTER_CENTER,
+            let galley = ui.painter().layout_no_wrap(
                 hud_text,
-                egui::FontId::proportional(10.5),
-                Color32::from_rgb(225, 240, 255),
+                egui::FontId::proportional(tokens::text::CAPTION),
+                palette.hud_fg,
+            );
+            let hud_pos = screen_rect.left_top() + Vec2::new(10.0, 10.0);
+            let hud_w = (galley.size().x + 28.0).min((screen_rect.width() - 20.0).max(120.0));
+            let hud_rect = Rect::from_min_size(hud_pos, Vec2::new(hud_w, 24.0));
+            ui.painter()
+                .rect_filled(hud_rect, CornerRadius::same(tokens::radius::MD), palette.hud_bg);
+            ui.painter().rect_stroke(
+                hud_rect,
+                CornerRadius::same(tokens::radius::MD),
+                Stroke::new(1.0, palette.border_strong),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().circle_filled(
+                Pos2::new(hud_rect.left() + 10.0, hud_rect.center().y),
+                3.0,
+                palette.success,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    hud_rect.left() + 18.0,
+                    hud_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                palette.hud_fg,
             );
         }
 
-        // Floating macOS bottom pill toolbar
-        let pill_w = 370.0_f32.min(avail.width() - 24.0);
+        // Floating macOS bottom pill dock with clear disabled/active/destructive semantics
+        let pill_w = 408.0_f32.min(avail.width() - 24.0);
         let pill_rect = Rect::from_center_size(
-            Pos2::new(avail.center().x, avail.bottom() - 26.0),
-            Vec2::new(pill_w, 36.0),
+            Pos2::new(avail.center().x, avail.bottom() - 28.0),
+            Vec2::new(pill_w, tokens::layout::DOCK_H),
         );
         ui.painter().rect_filled(
             pill_rect,
-            CornerRadius::same(18),
-            palette.surface_bg,
+            CornerRadius::same(tokens::radius::PILL),
+            palette.chrome_bg,
         );
         ui.painter().rect_stroke(
             pill_rect,
-            CornerRadius::same(18),
-            Stroke::new(1.0, palette.border),
+            CornerRadius::same(tokens::radius::PILL),
+            Stroke::new(1.0, palette.border_strong),
             egui::StrokeKind::Inside,
         );
 
-        ui.scope_builder(egui::UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(10.0, 4.0))), |ui| {
-            ui.horizontal_centered(|ui| {
-                if ui.small_button("Home").on_hover_text("Home (Ctrl+H)").clicked() {
-                    let _ = self.backend.cmd_tx.send(BackendCommand::Input(
-                        InputCommand::KeyPress(SystemKey::Home),
-                    ));
-                }
-                if ui.small_button("Lock").on_hover_text("Lock Screen (Ctrl+L)").clicked() {
-                    let _ = self.backend.cmd_tx.send(BackendCommand::Input(
-                        InputCommand::KeyPress(SystemKey::Lock),
-                    ));
-                }
-                if ui
-                    .small_button(format!("{}°", self.settings.rotation.degrees()))
-                    .on_hover_text("Rotate 90°")
-                    .clicked()
-                {
-                    self.settings.rotation = self.settings.rotation.next();
-                    self.last_uploaded_seq = 0;
-                }
-                if ui.small_button("OCR").on_hover_text("Scan text (Ctrl+Shift+O)").clicked() {
-                    self.trigger_ocr();
-                }
-                let mute_lbl = if self.settings.audio_muted { "Muted" } else { "Audio" };
-                if ui.small_button(mute_lbl).clicked() {
-                    self.settings.audio_muted = !self.settings.audio_muted;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Stop").color(palette.danger).size(11.5))
-                                .corner_radius(CornerRadius::same(8)),
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(pill_rect.shrink2(Vec2::new(10.0, 5.0))),
+            |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if dock_button(ui, "Home", false, self.control_capable, palette)
+                        .on_hover_text("Home (Ctrl+H)")
+                        .on_disabled_hover_text(
+                            "Enable Remote Control (HID) in Style to use Home",
                         )
                         .clicked()
                     {
-                        let _ = self.backend.cmd_tx.send(BackendCommand::Disconnect);
+                        let _ = self.backend.cmd_tx.send(BackendCommand::Input(
+                            InputCommand::KeyPress(SystemKey::Home),
+                        ));
                     }
+
+                    if dock_button(ui, "Lock", false, self.control_capable, palette)
+                        .on_hover_text("Lock Screen (Ctrl+L)")
+                        .on_disabled_hover_text(
+                            "Enable Remote Control (HID) in Style to use Lock",
+                        )
+                        .clicked()
+                    {
+                        let _ = self.backend.cmd_tx.send(BackendCommand::Input(
+                            InputCommand::KeyPress(SystemKey::Lock),
+                        ));
+                    }
+
+                    let rotated = self.settings.rotation != Rotation::Deg0;
+                    if dock_button(
+                        ui,
+                        &format!("{}°", self.settings.rotation.degrees()),
+                        rotated,
+                        true,
+                        palette,
+                    )
+                    .on_hover_text("Rotate 90° clockwise")
+                    .clicked()
+                    {
+                        self.settings.rotation = self.settings.rotation.next();
+                        self.last_uploaded_seq = 0;
+                    }
+
+                    let ocr_open = self.drawer == ActiveDrawer::Ocr;
+                    if dock_button(ui, "OCR", ocr_open, true, palette)
+                        .on_hover_text("Scan screen text (Ctrl+Shift+O)")
+                        .clicked()
+                    {
+                        self.trigger_ocr();
+                    }
+
+                    let mute_btn = if self.settings.audio_muted {
+                        ui.add(
+                            egui::Button::new(
+                                RichText::new("Muted")
+                                    .size(tokens::text::BODY)
+                                    .strong()
+                                    .color(palette.warning),
+                            )
+                            .fill(palette.warning_soft)
+                            .stroke(Stroke::new(1.0, palette.warning))
+                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                            .min_size(Vec2::new(50.0, 26.0)),
+                        )
+                    } else {
+                        dock_button(ui, "Audio", false, true, palette)
+                    };
+                    if mute_btn
+                        .on_hover_text("Toggle PC audio mute")
+                        .clicked()
+                    {
+                        self.settings.audio_muted = !self.settings.audio_muted;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Stop")
+                                        .size(tokens::text::BODY)
+                                        .strong()
+                                        .color(palette.danger),
+                                )
+                                .fill(palette.danger_soft)
+                                .stroke(Stroke::new(1.0, palette.danger))
+                                .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                .min_size(Vec2::new(50.0, 26.0)),
+                            )
+                            .on_hover_text("Stop mirroring session")
+                            .clicked()
+                        {
+                            let _ = self.backend.cmd_tx.send(BackendCommand::Disconnect);
+                        }
+                    });
                 });
-            });
-        });
+            },
+        );
     }
 }
 
@@ -1018,6 +1180,7 @@ impl eframe::App for ScreenXApp {
                 // Optional right slide-over drawer (OCR / PIN / Display)
                 let mut run_ocr = false;
                 let mut restart_airplay = false;
+                let mut close_drawer = false;
                 let mut bitrate_changed: Option<u32> = None;
                 let mut remote_control_changed: Option<bool> = None;
                 let mut pending_inputs = Vec::new();
@@ -1025,12 +1188,12 @@ impl eframe::App for ScreenXApp {
                 if self.drawer != ActiveDrawer::None {
                     egui::Panel::right("screenx-drawer")
                         .resizable(false)
-                        .exact_size(275.0)
+                        .exact_size(tokens::layout::DRAWER_W)
                         .frame(
                             Frame::new()
                                 .fill(palette.surface_bg)
                                 .stroke(Stroke::new(1.0, palette.border))
-                                .inner_margin(Margin::same(14)),
+                                .inner_margin(Margin::same(tokens::space::LG as i8)),
                         )
                         .show(ui, |ui| match self.drawer {
                             ActiveDrawer::Ocr => {
@@ -1039,8 +1202,10 @@ impl eframe::App for ScreenXApp {
                                     &palette,
                                     &self.ocr_result,
                                     self.ocr_busy,
+                                    self.control_capable,
                                     &mut self.ocr_show_overlay,
                                     &mut run_ocr,
+                                    &mut close_drawer,
                                     &mut pending_inputs,
                                     &mut self.toast,
                                 );
@@ -1051,6 +1216,7 @@ impl eframe::App for ScreenXApp {
                                     &palette,
                                     &mut self.pin_state,
                                     self.control_capable,
+                                    &mut close_drawer,
                                     &mut pending_inputs,
                                     &mut self.toast,
                                 );
@@ -1065,10 +1231,15 @@ impl eframe::App for ScreenXApp {
                                     &mut restart_airplay,
                                     &mut bitrate_changed,
                                     &mut remote_control_changed,
+                                    &mut close_drawer,
                                 );
                             }
                             ActiveDrawer::None => {}
                         });
+                }
+
+                if close_drawer {
+                    self.drawer = ActiveDrawer::None;
                 }
 
                 if let Some(mbps) = bitrate_changed {
@@ -1118,49 +1289,49 @@ impl eframe::App for ScreenXApp {
                     self.draw_idle_home(ui, &palette);
                 }
 
-                // Floating bottom-anchored toast notification with clean wrapping & dismiss
+                // Floating bottom-anchored toast notification with theme-aware semantic tokens
                 let mut dismiss_toast = false;
                 if let Some((msg, when)) = self.toast.clone() {
-                    if when.elapsed() < Duration::from_secs(5) {
+                    if when.elapsed() < Duration::from_secs(6) {
+                        let display_msg = sanitize_toast_message(&msg);
                         let bottom_offset = if self.connected_name.is_some() {
-                            -68.0
+                            -(tokens::layout::DOCK_CLEARANCE + 12.0)
                         } else {
                             -22.0
                         };
-                        let max_w = (ui.max_rect().width() - 48.0).clamp(240.0, 520.0);
+                        let max_w = (ui.max_rect().width() - 48.0).clamp(240.0, 440.0);
                         egui::Area::new(egui::Id::unique("screenx-toast"))
                             .order(egui::Order::Foreground)
                             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, bottom_offset))
                             .show(&ctx, |ui| {
                                 Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(22, 24, 30, 242))
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                                    ))
-                                    .corner_radius(CornerRadius::same(12))
-                                    .inner_margin(Margin::symmetric(14, 9))
+                                    .fill(palette.toast_bg)
+                                    .stroke(Stroke::new(1.0, palette.border_strong))
+                                    .corner_radius(CornerRadius::same(tokens::radius::LG))
+                                    .inner_margin(Margin::symmetric(14, 10))
                                     .show(ui, |ui| {
                                         ui.set_max_width(max_w);
-                                        ui.horizontal(|ui| {
-                                            ui.add(
+                                        ui.horizontal_top(|ui| {
+                                            ui.add_sized(
+                                                Vec2::new((max_w - 34.0).max(160.0), 0.0),
                                                 egui::Label::new(
-                                                    RichText::new(&msg)
-                                                        .size(12.0)
-                                                        .color(Color32::from_rgb(240, 244, 252)),
+                                                    RichText::new(&display_msg)
+                                                        .size(tokens::text::BODY)
+                                                        .color(palette.toast_fg),
                                                 )
                                                 .wrap(),
                                             );
-                                            ui.add_space(6.0);
                                             if ui
                                                 .add(
                                                     egui::Button::new(
                                                         RichText::new("×")
-                                                            .size(13.0)
+                                                            .size(14.0)
+                                                            .strong()
                                                             .color(palette.text_secondary),
                                                     )
                                                     .frame(false),
                                                 )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
                                                 dismiss_toast = true;
@@ -1185,28 +1356,135 @@ impl eframe::App for ScreenXApp {
     }
 }
 
+fn sanitize_toast_message(raw: &str) -> String {
+    let mut cleaned = raw.trim().to_string();
+
+    // If a raw CoreDevice / plist debug dump ever slips through, extract only NSLocalizedDescription
+    let marker = "\"NSLocalizedDescription\": String(\"";
+    if let Some(start) = cleaned.find(marker) {
+        let rest = &cleaned[start + marker.len()..];
+        let mut desc = String::new();
+        let mut escaped = false;
+        for ch in rest.chars() {
+            if escaped {
+                desc.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                break;
+            } else {
+                desc.push(ch);
+            }
+        }
+        if !desc.is_empty() {
+            let prefix = cleaned
+                .split(':')
+                .next()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && p.len() <= 40 && !p.contains("Dictionary"));
+            cleaned = match prefix {
+                Some(p) => format!("{p}: {desc}"),
+                None => desc,
+            };
+        }
+    } else if let Some(idx) = cleaned.find("Dictionary({") {
+        let prefix = cleaned[..idx].trim().trim_end_matches(':').trim();
+        if !prefix.is_empty() {
+            cleaned = prefix.to_string();
+        }
+    }
+
+    // Collapse newlines & repeated spaces so toasts stay crisp and compact
+    let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_CHARS: usize = 200;
+    if compact.chars().count() > MAX_CHARS {
+        let mut truncated: String = compact.chars().take(MAX_CHARS - 1).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        compact
+    }
+}
+
 fn pill_button(
     ui: &mut egui::Ui,
     label: &str,
     active: bool,
     palette: &MacPalette,
 ) -> egui::Response {
-    let fill = if active {
-        palette.accent
+    let (fill, stroke, text_col) = if active {
+        (
+            palette.accent,
+            Stroke::new(1.0, palette.accent),
+            Color32::WHITE,
+        )
     } else {
-        palette.pill_bg
-    };
-    let text_col = if active {
-        Color32::WHITE
-    } else {
-        palette.text_primary
+        (
+            palette.pill_bg,
+            Stroke::new(1.0, palette.border),
+            palette.text_primary,
+        )
     };
     ui.add(
-        egui::Button::new(RichText::new(label).size(11.5).strong().color(text_col))
-            .fill(fill)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(Vec2::new(42.0, 24.0)),
+        egui::Button::new(
+            RichText::new(label)
+                .size(tokens::text::CAPTION)
+                .strong()
+                .color(text_col),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(tokens::radius::MD))
+        .min_size(Vec2::new(46.0, 26.0)),
     )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn dock_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    palette: &MacPalette,
+) -> egui::Response {
+    let (fill, stroke, text_col) = if !enabled {
+        (
+            palette.surface_bg,
+            Stroke::new(1.0, palette.border),
+            palette.text_muted,
+        )
+    } else if active {
+        (
+            palette.accent,
+            Stroke::new(1.0, palette.accent),
+            Color32::WHITE,
+        )
+    } else {
+        (
+            palette.control_bg,
+            Stroke::new(1.0, palette.border),
+            palette.text_primary,
+        )
+    };
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            RichText::new(label)
+                .size(tokens::text::BODY)
+                .strong()
+                .color(text_col),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(tokens::radius::MD))
+        .min_size(Vec2::new(48.0, 26.0)),
+    );
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::NotAllowed)
+    }
 }
 
 fn unrotate_coords(rx: f32, ry: f32, rot: Rotation) -> (f32, f32) {

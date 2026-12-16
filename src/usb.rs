@@ -216,8 +216,9 @@ pub async fn run_usb_session(
                 warn!("CoreDevice USB mirroring failed: {e:#}");
                 // On iOS 17+, do NOT mask the real error behind legacy screenshotr
                 if info.major_ios >= 17 {
+                    let clean_msg = format_concise_usb_error(&e);
                     let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                        "USB Mirroring (iOS {}): {e:#}",
+                        "USB Mirroring (iOS {}): {clean_msg}",
                         info.ios_version
                     )));
                     let _ = event_tx.send(BackendEvent::Disconnected);
@@ -248,6 +249,44 @@ pub async fn run_usb_session(
         )));
     }
     let _ = event_tx.send(BackendEvent::Disconnected);
+}
+
+fn format_concise_usb_error(err: &anyhow::Error) -> String {
+    let raw = format!("{err:#}");
+    if let Some(desc) = extract_plist_string_value(&raw, "NSLocalizedDescription") {
+        if raw.contains("code\": Integer(9021)") || desc.contains("iOS 27.0") {
+            return format!("{desc} Gunakan Wi-Fi AirPlay untuk iOS/iPadOS di bawah 27.");
+        }
+        return desc;
+    }
+    if let Some(idx) = raw.find("Dictionary({") {
+        let prefix = raw[..idx].trim().trim_end_matches(':').trim();
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    raw
+}
+
+fn extract_plist_string_value(raw: &str, key: &str) -> Option<String> {
+    let marker = format!("\"{key}\": String(\"");
+    let start = raw.find(&marker)? + marker.len();
+    let rest = &raw[start..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
 }
 
 async fn fetch_device_basic_info(provider: &UsbmuxdProvider, udid: &str) -> DeviceBasicInfo {

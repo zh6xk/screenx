@@ -18,11 +18,9 @@ use idevice::{
             display_stream::{
                 CallInfoBlob, DisplayServiceClient, HevcDepacketizer, ReportBlock, RtpPacket,
                 SenderReport, build_frame_ack, build_keyframe_request, build_liveness, build_rctl,
-                build_start_audio_parameters, build_start_video_parameters, is_rtcp,
-                negotiation::{
-                    NEGOTIATOR_MODE_COREDEVICE_AUDIO, NEGOTIATOR_MODE_COREDEVICE_SCREEN,
-                    SCREEN_HEVC_FLS,
-                },
+                build_screen_audio_offer, build_start_audio_parameters,
+                build_start_video_parameters, is_rtcp,
+                negotiation::{NEGOTIATOR_MODE_COREDEVICE_SCREEN, SCREEN_HEVC_FLS},
             },
             hid::{KeyboardUsage, UniversalHidServiceClient},
         },
@@ -30,6 +28,7 @@ use idevice::{
         lockdown::LockdownClient,
         mobile_image_mounter::ImageMounter,
         screenshotr::ScreenshotService,
+        springboardservices::{InterfaceOrientation, SpringBoardServicesClient},
         wda::WdaClient,
     },
     tcp::handle::AdapterHandle,
@@ -39,8 +38,8 @@ use tracing::{debug, info, warn};
 
 use crate::audio::AudioPlayer;
 use crate::state::{
-    BackendEvent, ConnectionTransport, DiscoveredDevice, FrameStore, InputCommand, SystemKey,
-    VideoFrame,
+    BackendEvent, ConnectionTransport, DiscoveredDevice, FrameStore, InputCommand, Rotation,
+    SystemKey, VideoFrame,
 };
 use crate::video::HevcPipeDecoder;
 
@@ -69,20 +68,32 @@ struct DeviceBasicInfo {
 }
 
 /// Discover all iPhones and iPads currently connected via USB (`usbmuxd`).
-pub async fn discover_usb_devices() -> Vec<DiscoveredDevice> {
+/// Reuses cached metadata for already-seen UDIDs so `lockdownd` TLS handshakes are never
+/// opened repeatedly on the iPhone every 2 seconds!
+pub async fn discover_usb_devices_cached(
+    cache: &mut std::collections::HashMap<String, DiscoveredDevice>,
+) -> Vec<DiscoveredDevice> {
     let addr = default_usbmuxd_addr();
     let Ok(mut conn) = addr.connect(1).await else {
+        cache.clear();
         return Vec::new();
     };
     let Ok(devices) = conn.get_devices().await else {
         return Vec::new();
     };
 
+    let mut active_udids = std::collections::HashSet::new();
     let mut out = Vec::new();
     for dev in devices {
         if dev.connection_type != Connection::Usb {
             continue;
         }
+        active_udids.insert(dev.udid.clone());
+        if let Some(existing) = cache.get(&dev.udid) {
+            out.push(existing.clone());
+            continue;
+        }
+
         let provider = UsbmuxdProvider {
             addr: addr.clone(),
             tag: 1,
@@ -125,17 +136,26 @@ pub async fn discover_usb_devices() -> Vec<DiscoveredDevice> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        out.push(DiscoveredDevice {
-            id: dev.udid,
+        let entry = DiscoveredDevice {
+            id: dev.udid.clone(),
             name,
             model,
             ios_version,
             transport: ConnectionTransport::Usb,
             paired,
             supports_control: major_ios >= 17 || paired,
-        });
+        };
+        cache.insert(dev.udid, entry.clone());
+        out.push(entry);
     }
+    cache.retain(|k, _| active_udids.contains(k));
     out
+}
+
+#[allow(dead_code)]
+pub async fn discover_usb_devices() -> Vec<DiscoveredDevice> {
+    let mut cache = std::collections::HashMap::new();
+    discover_usb_devices_cached(&mut cache).await
 }
 
 /// Run an active USB mirroring + remote control session for a given device UDID.
@@ -559,7 +579,7 @@ async fn try_coredevice_session(
     // 1. Start AUDIO stream FIRST with its own distinct call_id & sender_port 50000
     // (shares `client_session_id` with video so both run concurrently without colliding!)
     let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-    let audio_offer = build_high_bitrate_audio_offer(&audio_call_id, &call_info, target_bps)
+    let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info)
         .context("Failed to build CoreDevice audio offer")?;
     let audio_params = build_start_audio_parameters(
         &client_ip,
@@ -713,6 +733,48 @@ async fn try_coredevice_session(
         run_coredevice_audio_loop(audio_udp, audio_player, audio_frames, audio_stop).await;
     });
 
+    // Open ONE persistent SpringBoardServices connection (zero repeated TLS handshakes!)
+    // to track native iOS UIInterfaceOrientation automatically (Portrait <-> Landscape PUBG).
+    let orient_task = match SpringBoardServicesClient::connect(provider).await {
+        Ok(mut sb) => {
+            let orient_stop = Arc::clone(&stop_flag);
+            let orient_frames = Arc::clone(&frames);
+            Some(tokio::spawn(async move {
+                let mut last_rot: Option<Rotation> = None;
+                while !orient_stop.load(Ordering::Relaxed) {
+                    let resp = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        sb.get_interface_orientation(),
+                    )
+                    .await;
+                    let Ok(Ok(orient)) = resp else {
+                        break;
+                    };
+                    let mapped = match orient {
+                        InterfaceOrientation::Portrait => Some(Rotation::Deg0),
+                        InterfaceOrientation::PortraitUpsideDown => Some(Rotation::Deg180),
+                        InterfaceOrientation::LandscapeRight => Some(Rotation::Deg270),
+                        InterfaceOrientation::LandscapeLeft => Some(Rotation::Deg90),
+                        InterfaceOrientation::Unknown => None,
+                    };
+                    if let Some(rot) = mapped {
+                        if last_rot != Some(rot) {
+                            last_rot = Some(rot);
+                            info!("iOS Auto-Rotation detected: {:?} ({orient:?})", rot);
+                            orient_frames.report_cvo_rotation(rot);
+                            orient_frames.request_repaint();
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
+            }))
+        }
+        Err(e) => {
+            debug!("SpringBoard orientation service unavailable (using visual auto-rotate): {e}");
+            None
+        }
+    };
+
     let mut depacketizer = HevcDepacketizer::new();
 
     let our_ssrc: u32 = 0x1234_5678;
@@ -770,7 +832,11 @@ async fn try_coredevice_session(
 
                     depacketizer.push(rtp.sequence_number, rtp.timestamp, rtp.payload);
                     if rtp.marker {
-                        // Push completed frame to GPU decoder IMMEDIATELY before any ACK/bookkeeping!
+                        // ACK completed frame back to iPhone FIRST so iOS ProMotion 120Hz never stalls on USB backpressure!
+                        if let Some(pport) = peer_video_port {
+                            let ack = build_frame_ack(our_ssrc, rtp.timestamp);
+                            let _ = video_udp.send_to(pport, ack).await;
+                        }
                         let annex_b = depacketizer.take_output();
                         if !annex_b.is_empty() {
                             if let Err(e) = decoder.push_nal(annex_b) {
@@ -780,10 +846,6 @@ async fn try_coredevice_session(
                         frames.record_received_bytes(frame_bytes_acc);
                         frame_bytes_acc = 0;
                         frames_seen = frames_seen.wrapping_add(1);
-                        if let Some(pport) = peer_video_port {
-                            let ack = build_frame_ack(our_ssrc, rtp.timestamp);
-                            let _ = video_udp.send_to(pport, ack).await;
-                        }
                         do_housekeeping = true;
                     }
                 }
@@ -868,6 +930,9 @@ async fn try_coredevice_session(
         }
     }
 
+    if let Some(ot) = orient_task {
+        ot.abort();
+    }
     audio_task.abort();
     audio.flush();
     let _ = display.stop_media_stream().await;
@@ -917,7 +982,7 @@ async fn run_coredevice_audio_loop(
                         for pair in rtp.payload.chunks_exact(2) {
                             pcm.push(i16::from_be_bytes([pair[0], pair[1]]));
                         }
-                        audio.push_pcm_i16_stereo(&pcm);
+                        audio.push_pcm_i16_stereo_at_rate(&pcm, 48_000);
                         frames.set_audio_active(true);
                     }
                     continue;
@@ -928,13 +993,12 @@ async fn run_coredevice_audio_loop(
                 if rtp_forwarder.is_none() {
                     if let Some(fwd) = spawn_rtp_audio_decoder(
                         rtp.payload_type,
-                        audio.sample_rate,
                         Arc::clone(&audio),
                         Arc::clone(&frames),
                         Arc::clone(&stop_flag),
                     ) {
                         info!(
-                            "Started CoreDevice 48kHz Stereo AAC-ELD audio decoder (PT={}, out={} Hz)",
+                            "Started ultra-low-latency CoreDevice 48kHz Stereo AAC-ELD decoder (PT={}, WASAPI={} Hz)",
                             rtp.payload_type, audio.sample_rate
                         );
                         rtp_forwarder = Some(fwd);
@@ -974,7 +1038,6 @@ async fn run_coredevice_audio_loop(
 
 fn spawn_rtp_audio_decoder(
     payload_type: u8,
-    out_sample_rate: u32,
     audio: Arc<AudioPlayer>,
     frames: Arc<FrameStore>,
     stop_flag: Arc<AtomicBool>,
@@ -1009,6 +1072,7 @@ fn spawn_rtp_audio_decoder(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    // Low-latency RTP demuxing with proper SDP probe headroom & 4-byte stereo alignment
     let mut child = cmd
         .args([
             "-hide_banner",
@@ -1016,16 +1080,24 @@ fn spawn_rtp_audio_decoder(
             "error",
             "-threads",
             "1",
+            "-fflags",
+            "+nobuffer",
+            "-flags",
+            "+low_delay",
+            "-max_delay",
+            "0",
+            "-reorder_queue_size",
+            "16",
+            "-listen_timeout",
+            "86400",
             "-protocol_whitelist",
             "file,udp,rtp",
             "-probesize",
-            "2048",
+            "4096",
             "-analyzeduration",
             "0",
             "-avioflags",
             "direct",
-            "-flags",
-            "+low_delay",
             "-i",
         ])
         .arg(&sdp_path)
@@ -1033,7 +1105,7 @@ fn spawn_rtp_audio_decoder(
             "-ac",
             "2",
             "-ar",
-            &out_sample_rate.to_string(),
+            "48000",
             "-flush_packets",
             "1",
             "-f",
@@ -1050,19 +1122,35 @@ fn spawn_rtp_audio_decoder(
     std::thread::Builder::new()
         .name("coredevice-audio-pcm".into())
         .spawn(move || {
-            let mut buf = [0u8; 4096];
+            // Strict 4-byte (L i16 + R i16) remainder carry buffer so partial Win32 pipe reads
+            // NEVER drop an odd byte (which would swap i16 endianness into white-noise crash!)
+            // and NEVER abort on 1..=3 byte chunks.
+            let mut raw_buf = [0u8; 4096];
+            let mut carry = [0u8; 4];
+            let mut carry_len = 0usize;
+
             while !stop_flag.load(Ordering::Relaxed) {
-                match stdout.read(&mut buf) {
-                    Ok(n) if n >= 4 => {
-                        let even = n - (n % 2);
-                        let mut pcm = Vec::with_capacity(even / 2);
-                        for pair in buf[..even].chunks_exact(2) {
-                            pcm.push(i16::from_le_bytes([pair[0], pair[1]]));
+                match stdout.read(&mut raw_buf[carry_len..]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        raw_buf[..carry_len].copy_from_slice(&carry[..carry_len]);
+                        let total = carry_len + n;
+                        let aligned = total & !3;
+                        carry_len = total - aligned;
+                        carry[..carry_len].copy_from_slice(&raw_buf[aligned..total]);
+
+                        if aligned >= 4 {
+                            let mut pcm = Vec::with_capacity(aligned / 2);
+                            for frame4 in raw_buf[..aligned].chunks_exact(4) {
+                                pcm.push(i16::from_le_bytes([frame4[0], frame4[1]]));
+                                pcm.push(i16::from_le_bytes([frame4[2], frame4[3]]));
+                            }
+                            audio.push_pcm_i16_stereo_at_rate(&pcm, 48_000);
+                            frames.set_audio_active(true);
                         }
-                        audio.push_pcm_i16_stereo(&pcm);
-                        frames.set_audio_active(true);
                     }
-                    _ => break,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
         })
@@ -1403,7 +1491,7 @@ fn write_high_bitrate_tail(e: &mut PbEncoder, ntp_time: u64, target_bps: u64) {
     param(e, 0, target_bps, Some(0x20000));
     param(e, 4, target_kbps, None);
     param(e, 0, target_bps, Some(0x100000));
-    param(e, 1, target_kbps, None);
+    param(e, 1, 299, None);
     param(e, 0, target_bps, Some(0x80000));
     e.uint_field(13, ntp_time);
     e.uint_field(14, 2);
@@ -1498,25 +1586,13 @@ fn build_high_bitrate_video_offer(
     wrap_offer_plist(call_id, call_info, &e.buf, negotiator_mode)
 }
 
+#[allow(dead_code)]
 fn build_high_bitrate_audio_offer(
     call_id: &str,
     call_info: &CallInfoBlob,
-    target_bps: u64,
+    _target_bps: u64,
 ) -> Result<Vec<u8>> {
-    let session_id = uuid::Uuid::new_v4().as_u128() as u32;
-    let mut e = PbEncoder::default();
-    e.uint_field(1, 1);
-    e.uint_field(2, 1);
-    e.message_field(3, |m| {
-        m.uint_field(1, session_id as u64);
-        m.uint_field(2, 0);
-        m.uint_field(3, 0);
-        m.uint_field(4, 24_191);
-        m.uint_field(5, 0);
-        m.uint_field(6, 0);
-    });
-    write_high_bitrate_tail(&mut e, current_ntp_timestamp(), target_bps);
-    wrap_offer_plist(call_id, call_info, &e.buf, NEGOTIATOR_MODE_COREDEVICE_AUDIO)
+    Ok(build_screen_audio_offer(call_id, call_info)?)
 }
 
 #[cfg(test)]
@@ -1988,5 +2064,156 @@ mod bitrate_probe {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn probe_live_audio_orientation_and_mask() {
+        let devs = discover_usb_devices().await;
+        let Some(dev) = devs.first() else {
+            println!("No USB device attached");
+            return;
+        };
+        let mut conn = UsbmuxdConnection::default().await.unwrap();
+        let udev = conn.get_device(&dev.id).await.unwrap();
+        let provider = UsbmuxdProvider {
+            addr: default_usbmuxd_addr(),
+            tag: 109,
+            udid: udev.udid.clone(),
+            device_id: udev.device_id,
+            label: "ScreenX-Diag".into(),
+        };
+        let (mut handle, mut rsd, client_ip, server_ip) =
+            open_coredevice_tunnel(&provider).await.unwrap();
+
+        println!("=== RSD SERVICES ===");
+        for (k, v) in rsd.services.iter() {
+            if k.contains("display") || k.contains("screen") || k.contains("audio") || k.contains("orient") || k.contains("hid") {
+                println!("  {k} => port={} features={:?}", v.port, v.features);
+            }
+        }
+
+        let mut display =
+            DisplayServiceClient::<Box<dyn idevice::ReadWrite + 'static>>::connect_rsd(
+                &mut handle,
+                &mut rsd,
+            )
+            .await
+            .unwrap();
+
+        if let Ok(support) = display.get_media_support_info().await {
+            println!("=== MEDIA SUPPORT INFO ===\n{support:#?}");
+        }
+        if let Ok(status) = display.get_media_stream_server_status().await {
+            println!("=== ACTIVE SERVER STATUS ===\n{status:#?}");
+        }
+
+        let _ = display.stop_media_stream().await;
+
+        let audio_udp = handle.bind_udp(0).await.unwrap();
+        let video_udp = handle.bind_udp(0).await.unwrap();
+        let call_info = CallInfoBlob {
+            call_id: 0,
+            client_version: 1,
+            device_type: "Mac17,7".into(),
+            framework_version: "2205.3.1".into(),
+            os_version: "25F71".into(),
+            device_name: None,
+            audio_device_uid: None,
+        };
+        let session_id = uuid::Uuid::new_v4();
+        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let audio_offer =
+            build_high_bitrate_audio_offer(&audio_call_id, &call_info, 20_000_000).unwrap();
+        let audio_params = build_start_audio_parameters(
+            &client_ip,
+            audio_udp.local_port(),
+            &server_ip,
+            50000,
+            audio_offer,
+            140,
+            session_id,
+        );
+        let audio_ans = display.start_media_stream(audio_params).await.unwrap();
+        println!("=== AUDIO START RESPONSE ===\n{audio_ans:#?}");
+        if let Some(ans_bytes) = audio_ans
+            .as_dictionary()
+            .and_then(|d| d.get("negotiatorAnswer"))
+            .and_then(|v| v.as_data())
+        {
+            if let Ok(blob) = idevice::services::core_device::display_stream::parse_answer_media_blob(ans_bytes) {
+                println!("=== PARSED AUDIO ANSWER BLOB ===\n{blob:#?}");
+            }
+        }
+
+        let video_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let video_offer = build_high_bitrate_video_offer(
+            &video_call_id,
+            &call_info,
+            0x12345678,
+            20_000_000,
+            NEGOTIATOR_MODE_COREDEVICE_SCREEN_HIGH_BITRATE,
+        )
+        .unwrap();
+        let video_params = build_start_video_parameters(
+            &client_ip,
+            video_udp.local_port(),
+            &server_ip,
+            50001,
+            video_offer,
+            140,
+            1,
+            session_id,
+        );
+        let video_ans = display.start_media_stream(video_params).await.unwrap();
+        println!("=== VIDEO START RESPONSE ===\n{video_ans:#?}");
+        if let Some(ans_bytes) = video_ans
+            .as_dictionary()
+            .and_then(|d| d.get("negotiatorAnswer"))
+            .and_then(|v| v.as_data())
+        {
+            if let Ok(blob) = idevice::services::core_device::display_stream::parse_answer_media_blob(ans_bytes) {
+                println!("=== PARSED VIDEO ANSWER BLOB ===\n{blob:#?}");
+            }
+        }
+
+        // Capture 10 video RTP packets & 10 audio RTP packets
+        let t0 = Instant::now();
+        let mut v_logged = 0;
+        let mut a_logged = 0;
+        while t0.elapsed() < Duration::from_millis(1500) && (v_logged < 8 || a_logged < 8) {
+            if v_logged < 8 {
+                if let Ok(Ok(dg)) = tokio::time::timeout(Duration::from_millis(10), video_udp.recv()).await {
+                    if !is_rtcp(&dg.data) {
+                        if let Some(rtp) = RtpPacket::parse(&dg.data) {
+                            println!(
+                                "VIDEO RTP #{v_logged}: pt={} seq={} ts={} marker={} ext_prof=0x{:04X} ext={:02X?} len={}",
+                                rtp.payload_type, rtp.sequence_number, rtp.timestamp, rtp.marker,
+                                rtp.ext_profile, rtp.ext_data, rtp.payload.len()
+                            );
+                            v_logged += 1;
+                        }
+                    } else {
+                        println!("VIDEO RTCP: len={} first16={:02X?}", dg.data.len(), &dg.data[..dg.data.len().min(16)]);
+                    }
+                }
+            }
+            if a_logged < 8 {
+                if let Ok(Ok(dg)) = tokio::time::timeout(Duration::from_millis(10), audio_udp.recv()).await {
+                    if !is_rtcp(&dg.data) {
+                        if let Some(rtp) = RtpPacket::parse(&dg.data) {
+                            println!(
+                                "AUDIO RTP #{a_logged}: pt={} seq={} ts={} marker={} ext_prof=0x{:04X} ext={:02X?} len={} head={:02X?}",
+                                rtp.payload_type, rtp.sequence_number, rtp.timestamp, rtp.marker,
+                                rtp.ext_profile, rtp.ext_data, rtp.payload.len(),
+                                &rtp.payload[..rtp.payload.len().min(16)]
+                            );
+                            a_logged += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = display.stop_media_stream().await;
     }
 }

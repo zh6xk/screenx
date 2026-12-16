@@ -4,9 +4,11 @@ mod airplay;
 mod audio;
 mod backend;
 mod ocr;
+mod recorder;
 mod state;
 mod ui;
 mod usb;
+mod vcam;
 mod video;
 mod window_fx;
 
@@ -26,6 +28,9 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
+    // Auto-register ScreenX Virtual Camera & ScreenX Virtual Audio in HKCU (no Admin required)
+    let _ = vcam::ensure_vcam_registered();
+
     let settings = DisplaySettings::default();
     let frames = FrameStore::new();
     let audio = Arc::new(AudioPlayer::new());
@@ -39,8 +44,25 @@ fn main() -> eframe::Result<()> {
         settings.remote_control_enabled,
     );
 
+    let default_setup = match eframe::egui_wgpu::WgpuSetup::without_display_handle() {
+        eframe::egui_wgpu::WgpuSetup::CreateNew(mut create_new) => {
+            // Lock to native Windows DirectX 12 only so Vulkan/OpenGL ICDs (~200+ MB driver commit) are never loaded.
+            create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            let base_desc_fn = create_new.device_descriptor;
+            create_new.device_descriptor = Arc::new(move |adapter| {
+                let mut desc = (base_desc_fn)(adapter);
+                desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+                desc
+            });
+            eframe::egui_wgpu::WgpuSetup::CreateNew(create_new)
+        }
+        other => other,
+    };
+
     let native_options = eframe::NativeOptions {
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: default_setup,
             surface: eframe::egui_wgpu::SurfaceConfig {
                 present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
                 desired_maximum_frame_latency: Some(1),
@@ -49,8 +71,8 @@ fn main() -> eframe::Result<()> {
         },
         viewport: ViewportBuilder::default()
             .with_title("ScreenX")
-            .with_inner_size([460.0, 860.0])
-            .with_min_inner_size([360.0, 560.0])
+            .with_inner_size([880.0, 620.0])
+            .with_min_inner_size([360.0, 460.0])
             .with_decorations(false)
             .with_transparent(true),
         ..Default::default()

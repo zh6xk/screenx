@@ -492,7 +492,7 @@ async fn run_audio_listener(
                     for pair in payload.chunks_exact(2) {
                         pcm.push(i16::from_be_bytes([pair[0], pair[1]]));
                     }
-                    audio.push_pcm_i16_stereo(&pcm);
+                    audio.push_pcm_i16_stereo_at_rate(&pcm, 44_100);
                     frames.set_audio_active(true);
                 }
             }

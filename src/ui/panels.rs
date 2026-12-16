@@ -1,8 +1,13 @@
+use std::time::Instant;
+
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::ocr;
 use crate::state::{DisplaySettings, GlassStyle, InputCommand, OcrResult, ScaleMode};
-use crate::ui::theme::{MacPalette, drawer_header, section_card, segment_button, tokens};
+use crate::ui::theme::{
+    MacPalette, drawer_header, ink_pill_button, section_card, segment_button, semibold,
+    tactile_pill_slider, tokens,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveDrawer {
@@ -12,107 +17,138 @@ pub enum ActiveDrawer {
     Display,
 }
 
-#[derive(Default)]
 pub struct PinHelperState {
     pub digits: String,
     pub alphanumeric: bool,
+    pub show_digits: bool,
     pub remember_in_session: bool,
     pub saved_session_pin: Option<String>,
-    pub show_digits: bool,
 }
 
-/// Renders the OCR Copy & Paste side drawer.
+impl Default for PinHelperState {
+    fn default() -> Self {
+        Self {
+            digits: String::new(),
+            alphanumeric: false,
+            show_digits: false,
+            remember_in_session: false,
+            saved_session_pin: None,
+        }
+    }
+}
+
+/// Renders the Windows WinRT OCR & Clipboard Bridge inspector panel.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_ocr_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
     ocr_result: &Option<OcrResult>,
     ocr_busy: bool,
     control_capable: bool,
+    filter_query: &str,
     show_overlay: &mut bool,
     on_run_ocr: &mut bool,
+    show_close: bool,
     on_close: &mut bool,
     on_send_input: &mut Vec<InputCommand>,
-    toast: &mut Option<(String, std::time::Instant)>,
+    toast: &mut Option<(String, Instant)>,
 ) {
-    drawer_header(ui, palette, "OCR Copy & Paste", on_close);
+    drawer_header(
+        ui,
+        palette,
+        "OCR & Clipboard",
+        "Extract clickable text from the live frame",
+        show_close,
+        on_close,
+    );
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             section_card(ui, palette, Some("SCREEN CAPTURE"), |ui| {
-                let scan_btn = ui.add_enabled(
-                    !ocr_busy,
-                    egui::Button::new(
-                        RichText::new(if ocr_busy {
-                            "Scanning..."
-                        } else {
-                            "Scan Screen (Ctrl+Shift+O)"
-                        })
-                        .size(tokens::text::LABEL)
-                        .strong()
-                        .color(Color32::WHITE),
-                    )
-                    .fill(if ocr_busy {
-                        palette.control_bg
-                    } else {
-                        palette.accent
-                    })
-                    .stroke(Stroke::NONE)
-                    .corner_radius(CornerRadius::same(tokens::radius::MD))
-                    .min_size(Vec2::new(ui.available_width(), 32.0)),
-                );
-                if scan_btn.clicked() {
+                if ocr_busy {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Scanning frame with Windows OCR...")
+                                .size(tokens::text::BODY)
+                                .color(palette.text_secondary),
+                        );
+                    });
+                } else if ink_pill_button(
+                    ui,
+                    "Scan Current Frame (Ctrl+Shift+O)",
+                    palette,
+                    Vec2::new(ui.available_width(), 34.0),
+                )
+                .clicked()
+                {
                     *on_run_ocr = true;
                 }
 
                 ui.add_space(tokens::space::XS);
-                ui.checkbox(show_overlay, "Highlight detected text on screen");
+                ui.checkbox(show_overlay, "Highlight detected text boxes on stage");
             });
 
             ui.add_space(tokens::space::SM);
 
             section_card(ui, palette, Some("CLIPBOARD BRIDGE"), |ui| {
                 ui.horizontal(|ui| {
-                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(80.0);
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(84.0);
                     let paste_btn = ui
                         .add_enabled(
                             control_capable,
-                            egui::Button::new(
-                                RichText::new("PC -> iPhone").size(tokens::text::BODY),
-                            )
-                            .min_size(Vec2::new(half_w, 28.0)),
+                            egui::Button::new(semibold(
+                                "PC -> iPhone",
+                                tokens::text::BODY,
+                                if control_capable {
+                                    Color32::WHITE
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .fill(if control_capable {
+                                palette.accent
+                            } else {
+                                palette.control_bg
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                            .min_size(Vec2::new(half_w, 30.0)),
                         )
-                        .on_hover_text(if control_capable {
-                            "Send Windows clipboard text to iPhone"
-                        } else {
-                            "Enable Remote Control (HID) in Style to type clipboard text"
-                        });
+                        .on_hover_text("Send Windows clipboard text to iPhone")
+                        .on_disabled_hover_text(
+                            "Enable Remote Control (HID) in Style to type clipboard text",
+                        );
+
                     if paste_btn.clicked() {
                         match ocr::read_from_clipboard() {
                             Ok(text) if !text.is_empty() => {
                                 on_send_input.push(InputCommand::SetDeviceClipboard(text.clone()));
                                 on_send_input.push(InputCommand::TypeText(text));
-                                *toast = Some((
-                                    "Sent PC clipboard to iPhone".into(),
-                                    std::time::Instant::now(),
-                                ));
+                                *toast =
+                                    Some(("Sent PC clipboard to iPhone".into(), Instant::now()));
                             }
                             _ => {
-                                *toast = Some((
-                                    "Windows clipboard is empty".into(),
-                                    std::time::Instant::now(),
-                                ));
+                                *toast =
+                                    Some(("Windows clipboard is empty".into(), Instant::now()));
                             }
                         }
                     }
 
                     if ui
                         .add(
-                            egui::Button::new(
-                                RichText::new("Pull iPhone").size(tokens::text::BODY),
-                            )
-                            .min_size(Vec2::new(half_w, 28.0)),
+                            egui::Button::new(semibold(
+                                "Pull iPhone",
+                                tokens::text::BODY,
+                                palette.text_primary,
+                            ))
+                            .fill(palette.control_bg)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                            .min_size(Vec2::new(half_w, 30.0)),
                         )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text("Fetch iOS pasteboard to Windows clipboard (CoreDevice)")
                         .clicked()
                     {
@@ -123,26 +159,12 @@ pub fn draw_ocr_drawer(
 
             ui.add_space(tokens::space::MD);
 
-            if ocr_busy {
-                section_card(ui, palette, None, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("Running Windows native OCR...")
-                                .size(tokens::text::BODY)
-                                .color(palette.text_secondary),
-                        );
-                    });
-                });
-                return;
-            }
-
             let Some(res) = ocr_result else {
                 section_card(ui, palette, None, |ui| {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Click 'Scan Screen' or press Ctrl+Shift+O to extract clickable text directly from the mirrored iPhone frame.",
+                                "Start mirroring or launch 60fps Live Preview, then click 'Scan Current Frame' to extract text.",
                             )
                             .size(tokens::text::BODY)
                             .color(palette.text_secondary),
@@ -168,18 +190,21 @@ pub fn draw_ocr_drawer(
                     if !res.full_text.is_empty()
                         && ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new("Copy All")
-                                        .size(tokens::text::CAPTION)
-                                        .strong(),
-                                )
-                                .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                .min_size(Vec2::new(62.0, 22.0)),
+                                egui::Button::new(semibold(
+                                    "Copy All",
+                                    tokens::text::CAPTION,
+                                    palette.accent,
+                                ))
+                                .fill(palette.accent_soft)
+                                .stroke(Stroke::new(1.0, palette.accent))
+                                .corner_radius(CornerRadius::same(tokens::radius::PILL))
+                                .min_size(Vec2::new(68.0, 24.0)),
                             )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                     {
                         if ocr::copy_to_clipboard(&res.full_text).is_ok() {
-                            *toast = Some(("Copied all OCR text".into(), std::time::Instant::now()));
+                            *toast = Some(("Copied all OCR text".into(), Instant::now()));
                         }
                     }
                 });
@@ -187,10 +212,17 @@ pub fn draw_ocr_drawer(
 
             ui.add_space(tokens::space::SM);
 
-            if res.lines.is_empty() {
+            let q = filter_query.trim().to_lowercase();
+            let filtered: Vec<_> = res
+                .lines
+                .iter()
+                .filter(|l| q.is_empty() || l.text.to_lowercase().contains(&q))
+                .collect();
+
+            if filtered.is_empty() {
                 section_card(ui, palette, None, |ui| {
                     ui.label(
-                        RichText::new("No readable text detected on the current frame.")
+                        RichText::new("No matching text lines on the current frame.")
                             .size(tokens::text::BODY)
                             .color(palette.text_secondary),
                     );
@@ -198,12 +230,13 @@ pub fn draw_ocr_drawer(
                 return;
             }
 
-            for line in &res.lines {
+            for line in filtered {
                 Frame::new()
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(tokens::radius::MD))
-                    .inner_margin(Margin::symmetric(10, 7))
+                    .shadow(palette.soft_tile_shadow())
+                    .corner_radius(CornerRadius::same(tokens::radius::LG))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(
@@ -217,18 +250,23 @@ pub fn draw_ocr_drawer(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add(
-                                        egui::Button::new(
-                                            RichText::new("Copy").size(tokens::text::CAPTION),
-                                        )
+                                        egui::Button::new(semibold(
+                                            "Copy",
+                                            tokens::text::MICRO,
+                                            palette.text_primary,
+                                        ))
+                                        .fill(palette.control_bg)
+                                        .stroke(Stroke::new(1.0, palette.border))
                                         .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .min_size(Vec2::new(44.0, 22.0)),
+                                        .min_size(Vec2::new(48.0, 24.0)),
                                     )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     if ocr::copy_to_clipboard(&line.text).is_ok() {
                                         *toast = Some((
                                             format!("Copied: {}", line.text),
-                                            std::time::Instant::now(),
+                                            Instant::now(),
                                         ));
                                     }
                                 }
@@ -240,17 +278,25 @@ pub fn draw_ocr_drawer(
         });
 }
 
-/// Renders the macOS-style PIN Unlock Helper drawer.
+/// Renders the tactile Soft-UI PIN Unlock keypad inspector.
 pub fn draw_pin_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
     pin: &mut PinHelperState,
     control_capable: bool,
+    show_close: bool,
     on_close: &mut bool,
     on_send_input: &mut Vec<InputCommand>,
-    toast: &mut Option<(String, std::time::Instant)>,
+    toast: &mut Option<(String, Instant)>,
 ) {
-    drawer_header(ui, palette, "PIN Unlock Helper", on_close);
+    drawer_header(
+        ui,
+        palette,
+        "PIN Unlock Helper",
+        "Send iOS lock-screen passcode over USB HID",
+        show_close,
+        on_close,
+    );
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -259,21 +305,20 @@ pub fn draw_pin_drawer(
                 Frame::new()
                     .fill(palette.warning_soft)
                     .stroke(Stroke::new(1.0, palette.warning))
-                    .corner_radius(CornerRadius::same(tokens::radius::MD))
-                    .inner_margin(Margin::same(10))
+                    .corner_radius(CornerRadius::same(tokens::radius::LG))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Remote Input Disabled")
-                                .size(tokens::text::BODY)
-                                .strong()
-                                .color(palette.warning),
-                        );
+                        ui.label(semibold(
+                            "Remote Input Disabled",
+                            tokens::text::BODY,
+                            palette.warning,
+                        ));
                         ui.add_space(2.0);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(
-                                    "Enable 'Remote control (PC mouse/keyboard HID)' in Style over USB to send passcodes. AirPlay sessions are view-only.",
+                                    "Enable 'Remote control (PC mouse/keyboard)' in Style over USB to send passcodes. AirPlay sessions are view-only.",
                                 )
                                 .size(tokens::text::CAPTION)
                                 .color(palette.text_primary),
@@ -284,39 +329,45 @@ pub fn draw_pin_drawer(
                 ui.add_space(tokens::space::SM);
             }
 
-            // Passcode preview box
-            section_card(ui, palette, Some("PASSCODE"), |ui| {
-                if pin.alphanumeric {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut pin.digits)
-                            .password(!pin.show_digits)
-                            .hint_text("Enter alphanumeric passcode...")
-                            .desired_width(f32::INFINITY),
-                    );
-                } else {
-                    let display = if pin.digits.is_empty() {
-                        "• • • • • •".to_string()
-                    } else if pin.show_digits {
-                        pin.digits.clone()
-                    } else {
-                        "● ".repeat(pin.digits.len()).trim().to_string()
-                    };
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            RichText::new(display)
-                                .size(20.0)
-                                .strong()
-                                .color(if pin.digits.is_empty() {
-                                    palette.text_muted
-                                } else {
-                                    palette.text_primary
-                                }),
-                        );
+            section_card(ui, palette, Some("PASSCODE PAD"), |ui| {
+                Frame::new()
+                    .fill(palette.control_bg)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .corner_radius(CornerRadius::same(tokens::radius::LG))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        if pin.alphanumeric {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut pin.digits)
+                                    .password(!pin.show_digits)
+                                    .hint_text("Enter alphanumeric passcode...")
+                                    .desired_width(f32::INFINITY),
+                            );
+                        } else {
+                            let display = if pin.digits.is_empty() {
+                                "•  •  •  •  •  •".to_string()
+                            } else if pin.show_digits {
+                                pin.digits.clone()
+                            } else {
+                                "●  ".repeat(pin.digits.len()).trim().to_string()
+                            };
+                            ui.centered_and_justified(|ui| {
+                                ui.label(semibold(
+                                    display,
+                                    20.0,
+                                    if pin.digits.is_empty() {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text_primary
+                                    },
+                                ));
+                            });
+                        }
                     });
-                }
 
                 if !pin.alphanumeric {
-                    ui.add_space(tokens::space::SM);
+                    ui.add_space(tokens::space::MD);
                     let rows = [
                         ["1", "2", "3"],
                         ["4", "5", "6"],
@@ -329,12 +380,17 @@ pub fn draw_pin_drawer(
                             for label in row {
                                 if ui
                                     .add_sized(
-                                        Vec2::new(btn_w, 36.0),
-                                        egui::Button::new(
-                                            RichText::new(label).size(14.5).strong(),
-                                        )
-                                        .corner_radius(CornerRadius::same(tokens::radius::MD)),
+                                        Vec2::new(btn_w, 38.0),
+                                        egui::Button::new(semibold(
+                                            label,
+                                            tokens::text::SECTION,
+                                            palette.text_primary,
+                                        ))
+                                        .fill(palette.subcard_bg)
+                                        .stroke(Stroke::new(1.0, palette.border_strong))
+                                        .corner_radius(CornerRadius::same(tokens::radius::LG)),
                                     )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     match label {
@@ -361,40 +417,38 @@ pub fn draw_pin_drawer(
                 let unlock_btn = ui
                     .add_enabled(
                         can_send,
-                        egui::Button::new(
-                            RichText::new("Unlock Device")
-                                .size(tokens::text::LABEL)
-                                .strong()
-                                .color(if can_send {
-                                    Color32::WHITE
-                                } else {
-                                    palette.text_muted
-                                }),
-                        )
+                        egui::Button::new(semibold(
+                            "Unlock Device",
+                            tokens::text::LABEL,
+                            if can_send {
+                                Color32::WHITE
+                            } else {
+                                palette.text_muted
+                            },
+                        ))
                         .fill(if can_send {
                             palette.accent
                         } else {
                             palette.control_bg
                         })
                         .stroke(Stroke::NONE)
-                        .min_size(Vec2::new(ui.available_width(), 34.0))
-                        .corner_radius(CornerRadius::same(tokens::radius::MD)),
+                        .min_size(Vec2::new(ui.available_width(), 36.0))
+                        .corner_radius(CornerRadius::same(tokens::radius::PILL)),
                     )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_disabled_hover_text(if !control_capable {
                         "Requires Remote Control (HID) over USB"
                     } else {
                         "Enter a passcode first"
                     });
+
                 if unlock_btn.clicked() {
                     let code = pin.digits.clone();
                     if pin.remember_in_session {
                         pin.saved_session_pin = Some(code.clone());
                     }
                     on_send_input.push(InputCommand::UnlockPin(code));
-                    *toast = Some((
-                        "Sent PIN unlock sequence".into(),
-                        std::time::Instant::now(),
-                    ));
+                    *toast = Some(("Sent PIN unlock sequence".into(), Instant::now()));
                     if !pin.remember_in_session {
                         pin.digits.clear();
                     }
@@ -405,31 +459,38 @@ pub fn draw_pin_drawer(
                     if ui
                         .add_enabled(
                             control_capable,
-                            egui::Button::new("Quick Unlock (Saved Session PIN)")
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
+                            egui::Button::new(semibold(
+                                "Quick Unlock (Session PIN)",
+                                tokens::text::BODY,
+                                palette.ink_fg,
+                            ))
+                            .fill(palette.ink_bg)
+                            .corner_radius(CornerRadius::same(tokens::radius::PILL))
+                            .min_size(Vec2::new(ui.available_width(), 32.0)),
                         )
                         .clicked()
                     {
                         on_send_input.push(InputCommand::UnlockPin(saved));
-                        *toast = Some(("Sent saved session PIN".into(), std::time::Instant::now()));
+                        *toast = Some(("Sent saved session PIN".into(), Instant::now()));
                     }
                 }
             });
 
             ui.add_space(tokens::space::SM);
 
-            section_card(ui, palette, Some("OPTIONS"), |ui| {
+            section_card(ui, palette, Some("SECURITY OPTIONS"), |ui| {
                 ui.checkbox(&mut pin.alphanumeric, "Alphanumeric passcode");
-                ui.checkbox(&mut pin.show_digits, "Show characters");
+                ui.checkbox(&mut pin.show_digits, "Show typed characters");
                 ui.checkbox(
                     &mut pin.remember_in_session,
-                    "Remember in memory (this session only)",
+                    "Remember in RAM (this session only)",
                 );
             });
         });
 }
 
-/// Renders the Display & Appearance settings drawer.
+/// Renders the Ceramic / Frosted Glass, HEVC Bitrate, HID & Audio settings panel.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_display_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
@@ -439,48 +500,58 @@ pub fn draw_display_drawer(
     restart_airplay: &mut bool,
     bitrate_changed: &mut Option<u32>,
     remote_control_changed: &mut Option<bool>,
+    show_close: bool,
     on_close: &mut bool,
 ) {
-    drawer_header(ui, palette, "Style & Settings", on_close);
+    drawer_header(
+        ui,
+        palette,
+        "Style & Stream",
+        "Ceramic surfaces, frosted glass & HEVC pipeline",
+        show_close,
+        on_close,
+    );
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Appearance & Window Material
-            section_card(ui, palette, Some("APPEARANCE"), |ui| {
+            section_card(ui, palette, Some("APPEARANCE & MATERIAL"), |ui| {
                 ui.label(
-                    RichText::new("Theme")
+                    RichText::new("Color Mode")
                         .size(tokens::text::CAPTION)
                         .color(palette.text_secondary),
                 );
                 ui.horizontal(|ui| {
                     let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(80.0);
-                    if segment_button(ui, "Dark", settings.dark_mode, palette, half_w).clicked()
-                        && !settings.dark_mode
-                    {
-                        settings.dark_mode = true;
-                        *effects_dirty = true;
-                    }
-                    if segment_button(ui, "Light", !settings.dark_mode, palette, half_w).clicked()
+                    if segment_button(ui, "Ceramic Light", !settings.dark_mode, palette, half_w)
+                        .clicked()
                         && settings.dark_mode
                     {
                         settings.dark_mode = false;
+                        *effects_dirty = true;
+                    }
+                    if segment_button(ui, "Obsidian Dark", settings.dark_mode, palette, half_w)
+                        .clicked()
+                        && !settings.dark_mode
+                    {
+                        settings.dark_mode = true;
                         *effects_dirty = true;
                     }
                 });
 
                 ui.add_space(tokens::space::SM);
                 ui.label(
-                    RichText::new("Window Material (Win 10/11)")
+                    RichText::new("Window Backdrop (Win 10/11 DWM)")
                         .size(tokens::text::CAPTION)
                         .color(palette.text_secondary),
                 );
                 ui.horizontal(|ui| {
-                    let third_w = ((ui.available_width() - tokens::space::SM * 2.0) / 3.0).max(58.0);
+                    let third_w =
+                        ((ui.available_width() - tokens::space::SM * 2.0) / 3.0).max(58.0);
                     for (style, label) in [
                         (GlassStyle::FrostedAcrylic, "Frosted"),
                         (GlassStyle::FrostedMica, "Mica"),
-                        (GlassStyle::Solid, "Solid"),
+                        (GlassStyle::Solid, "Ceramic"),
                     ] {
                         if segment_button(
                             ui,
@@ -499,47 +570,47 @@ pub fn draw_display_drawer(
                 });
 
                 if settings.glass_style != GlassStyle::Solid {
-                    ui.add_space(tokens::space::XS);
+                    ui.add_space(tokens::space::SM);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Glass Tint")
+                            RichText::new("Frosted Tint")
                                 .size(tokens::text::CAPTION)
                                 .color(palette.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{:.0}%",
-                                    settings.glass_opacity * 100.0
-                                ))
-                                .size(tokens::text::CAPTION)
-                                .color(palette.text_secondary),
-                            );
+                            ui.label(semibold(
+                                format!("{:.0}%", settings.glass_opacity * 100.0),
+                                tokens::text::CAPTION,
+                                palette.text_primary,
+                            ));
                         });
                     });
-                    ui.add(
-                        egui::Slider::new(&mut settings.glass_opacity, 0.30..=0.95)
-                            .show_value(false),
+                    tactile_pill_slider(
+                        ui,
+                        &mut settings.glass_opacity,
+                        0.35..=0.98,
+                        true,
+                        palette,
                     );
                 }
             });
 
             ui.add_space(tokens::space::SM);
 
-            // 2. USB Performance & Remote Control
-            section_card(ui, palette, Some("USB STREAM & CONTROL"), |ui| {
+            section_card(ui, palette, Some("USB HEVC & REMOTE HID"), |ui| {
                 ui.label(
-                    RichText::new("Video Bitrate (HEVC)")
+                    RichText::new("Hardware HEVC Bitrate Cap")
                         .size(tokens::text::CAPTION)
                         .color(palette.text_secondary),
                 );
                 ui.horizontal(|ui| {
-                    let qtr_w = ((ui.available_width() - tokens::space::SM * 3.0) / 4.0).max(46.0);
+                    let qtr_w =
+                        ((ui.available_width() - tokens::space::SM * 3.0) / 4.0).max(46.0);
                     for (mbps, label, tip) in [
-                        (6u32, "6M", "Hemat daya & paling adem (maks 6 Mbps)"),
-                        (25, "25M", "Gaming seimbang — tajam & ringan untuk HP (20–25 Mbps)"),
-                        (40, "40M", "Kualitas tinggi (20–40 Mbps)"),
-                        (60, "60M", "Kualitas maksimal iPhone (20–60 Mbps)"),
+                        (12u32, "12M", "Ultra-cool battery saver (12 Mbps)"),
+                        (20, "20M ★", "PUBG 120Hz Sweet Spot — tajam & dingin (20 Mbps)"),
+                        (30, "30M", "High clarity studio quality (30 Mbps)"),
+                        (45, "45M", "Maximum USB bitrate (45 Mbps)"),
                     ] {
                         if segment_button(
                             ui,
@@ -562,10 +633,10 @@ pub fn draw_display_drawer(
                 if ui
                     .checkbox(
                         &mut settings.remote_control_enabled,
-                        "Remote control (PC mouse/keyboard)",
+                        "Remote control (PC mouse & keyboard HID)",
                     )
                     .on_hover_text(
-                        "Matikan (default) agar AssistiveTouch iPhone tetap normal dan tidak berubah jadi kursor lingkaran bertitik.",
+                        "Off by default so iPhone AssistiveTouch stays normal without showing a dotted pointer.",
                     )
                     .changed()
                 {
@@ -574,9 +645,9 @@ pub fn draw_display_drawer(
                 ui.add(
                     egui::Label::new(
                         RichText::new(if settings.remote_control_enabled {
-                            "HID aktif: klik, ketik & PIN dari PC tersedia."
+                            "HID Active: click, drag, type & PIN unlock enabled."
                         } else {
-                            "View Only: AssistiveTouch iPhone tetap normal."
+                            "View Only: iPhone AssistiveTouch remains native."
                         })
                         .size(tokens::text::CAPTION)
                         .color(palette.text_muted),
@@ -587,61 +658,51 @@ pub fn draw_display_drawer(
 
             ui.add_space(tokens::space::SM);
 
-            // 3. Stage Presentation
-            section_card(ui, palette, Some("STAGE & WINDOW"), |ui| {
-                ui.label(
-                    RichText::new("Screen Scaling")
-                        .size(tokens::text::CAPTION)
-                        .color(palette.text_secondary),
-                );
+            section_card(ui, palette, Some("STAGE PRESENTATION"), |ui| {
+                settings.scale_mode = ScaleMode::Fit;
                 ui.horizontal(|ui| {
-                    let third_w = ((ui.available_width() - tokens::space::SM * 2.0) / 3.0).max(58.0);
-                    for (mode, label) in [
-                        (ScaleMode::Fit, "Fit"),
-                        (ScaleMode::Fill, "Fill"),
-                        (ScaleMode::ActualSize, "1:1"),
-                    ] {
-                        if segment_button(
-                            ui,
-                            label,
-                            settings.scale_mode == mode,
-                            palette,
-                            third_w,
-                        )
-                        .clicked()
-                        {
-                            settings.scale_mode = mode;
-                        }
-                    }
+                    ui.label(
+                        RichText::new("Viewport Scaling")
+                            .size(tokens::text::CAPTION)
+                            .color(palette.text_secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(semibold(
+                            "Auto-Fit (Terkunci Proporsional)",
+                            tokens::text::CAPTION,
+                            palette.accent,
+                        ));
+                    });
                 });
 
                 ui.add_space(tokens::space::SM);
-                ui.checkbox(&mut settings.show_bezel, "Show iPhone / iPad bezel");
-                ui.checkbox(&mut settings.always_on_top, "Always on top");
-                ui.checkbox(&mut settings.show_stats_hud, "Show 60fps & codec HUD");
+                ui.checkbox(&mut settings.always_on_top, "Pin window always on top");
+                ui.checkbox(&mut settings.show_stats_hud, "Show live FPS & bitrate pill");
             });
 
             ui.add_space(tokens::space::SM);
 
-            // 4. Audio & AirPlay
-            section_card(ui, palette, Some("AUDIO & AIRPLAY"), |ui| {
+            section_card(ui, palette, Some("AUDIO & AIRPLAY NODE"), |ui| {
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut settings.audio_muted, "Mute");
+                    ui.checkbox(&mut settings.audio_muted, "Mute PC Audio");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(if settings.audio_muted {
+                        ui.label(semibold(
+                            if settings.audio_muted {
                                 "Muted".to_string()
                             } else {
                                 format!("{:.0}%", settings.audio_volume * 100.0)
-                            })
-                            .size(tokens::text::CAPTION)
-                            .color(palette.text_secondary),
-                        );
+                            },
+                            tokens::text::CAPTION,
+                            palette.text_primary,
+                        ));
                     });
                 });
-                ui.add_enabled(
+                tactile_pill_slider(
+                    ui,
+                    &mut settings.audio_volume,
+                    0.0..=1.0,
                     !settings.audio_muted,
-                    egui::Slider::new(&mut settings.audio_volume, 0.0..=1.0).show_value(false),
+                    palette,
                 );
 
                 ui.add_space(tokens::space::SM);
@@ -653,17 +714,9 @@ pub fn draw_display_drawer(
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(airplay_name_draft)
-                            .desired_width((ui.available_width() - 68.0).max(100.0)),
+                            .desired_width((ui.available_width() - 74.0).max(100.0)),
                     );
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Apply").size(tokens::text::BODY).strong(),
-                            )
-                            .min_size(Vec2::new(56.0, 26.0)),
-                        )
-                        .clicked()
-                    {
+                    if ink_pill_button(ui, "Apply", palette, Vec2::new(62.0, 28.0)).clicked() {
                         settings.airplay_name = airplay_name_draft.trim().to_string();
                         *restart_airplay = true;
                     }

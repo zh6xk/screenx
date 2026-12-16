@@ -2,26 +2,25 @@
 name = "screenx"
 version = "0.1.0"
 edition = "2024"
-description = "Fast, lightweight native Rust iOS screen mirroring app for Windows 10 & 11 with a macOS-style frosted UI"
+description = "Fast, ultra-lightweight native Rust iOS screen mirroring studio for Windows 10 & 11"
 
 [dependencies]
-# Native GUI & GPU rendering (no browser/WebView)
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "accesskit", "persistence"] }
-egui = "0.38"
+# Native GUI & GPU rendering (zero bundled fonts/WebView; uses native Windows Segoe UI + DX12)
+eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
+egui = { version = "0.38", default-features = false }
 window-vibrancy = "0.8"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 
-# Async runtime & networking
-tokio = { version = "1", features = ["full"] }
-futures = "0.3"
+# Lean async runtime & networking (only required modules)
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1.10"
 
 # iOS USB communication (usbmuxd, lockdown, CoreDevice, DDI mounter, AMFI, screenshotr, WDA)
-idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "pair", "rsd", "core_device", "core_device_proxy", "display_stream", "screenshotr", "tunnel_tcp_stack", "wda", "mobile_image_mounter", "amfi", "tss"] }
+idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "pair", "rsd", "core_device", "core_device_proxy", "display_stream", "screenshotr", "springboardservices", "tunnel_tcp_stack", "wda", "mobile_image_mounter", "amfi", "tss"] }
 
 # AirPlay mDNS announcement & crypto
 mdns-sd = "0.23"
@@ -39,7 +38,7 @@ cpal = "0.18"
 # Clipboard & utilities
 arboard = "3.7"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 anyhow = "1"
 thiserror = "2"
 parking_lot = "0.12"
@@ -59,12 +58,18 @@ windows = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Security",
     "Win32_System_Pipes",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[profile.dev]
+debug = 0
+strip = "debuginfo"
+
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "s"
+lto = true
 codegen-units = 1
-strip = true
+panic = "abort"
+strip = "symbols"

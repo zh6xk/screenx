@@ -43,11 +43,23 @@ impl VideoFrame {
     }
 }
 
+#[derive(Default)]
+struct AutoRotationState {
+    committed: Option<Rotation>,
+    candidate: Option<Rotation>,
+    streak: u8,
+    pending_for_ui: Option<Rotation>,
+    cvo_seen: bool,
+}
+
 /// Shared latest-frame slot so the UI always renders the freshest frame with zero queueing lag.
 pub struct FrameStore {
     latest: Mutex<Option<Arc<VideoFrame>>>,
     stats: Mutex<StreamStats>,
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
+    recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
+    auto_rot: Mutex<AutoRotationState>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -73,11 +85,28 @@ impl FrameStore {
             latest: Mutex::new(None),
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
+            vcam_tap: Mutex::new(None),
+            recorder_tap: Mutex::new(None),
+            auto_rot: Mutex::new(AutoRotationState::default()),
         })
     }
 
     pub fn set_repaint_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
         *self.repaint_cb.lock() = Some(Box::new(cb));
+    }
+
+    pub fn set_vcam_tap(&self, tap: Option<Sender<Arc<VideoFrame>>>) {
+        *self.vcam_tap.lock() = tap;
+    }
+
+    pub fn set_recorder_tap(&self, tap: Option<Sender<Arc<VideoFrame>>>) {
+        *self.recorder_tap.lock() = tap;
+    }
+
+    pub fn request_repaint(&self) {
+        if let Some(cb) = self.repaint_cb.lock().as_ref() {
+            cb();
+        }
     }
 
     pub fn push_frame(&self, frame: VideoFrame, codec: &str, transport: &str) {
@@ -97,12 +126,25 @@ impl FrameStore {
             }
             stats.width = frame.width;
             stats.height = frame.height;
-            stats.codec = codec.to_string();
-            stats.transport = transport.to_string();
+            if stats.codec != codec {
+                stats.codec = codec.to_string();
+            }
+            if stats.transport != transport {
+                stats.transport = transport.to_string();
+            }
             stats.frames_received += 1;
             stats.last_frame_time = Some(now);
         }
-        *self.latest.lock() = Some(Arc::new(frame));
+
+        let arc_frame = Arc::new(frame);
+        if let Some(tx) = self.vcam_tap.lock().as_ref() {
+            let _ = tx.try_send(Arc::clone(&arc_frame));
+        }
+        if let Some(tx) = self.recorder_tap.lock().as_ref() {
+            let _ = tx.try_send(Arc::clone(&arc_frame));
+        }
+        *self.latest.lock() = Some(arc_frame);
+
         if let Some(cb) = self.repaint_cb.lock().as_ref() {
             cb();
         }
@@ -114,12 +156,48 @@ impl FrameStore {
 
     pub fn clear(&self) {
         *self.latest.lock() = None;
+        *self.auto_rot.lock() = AutoRotationState::default();
         let mut stats = self.stats.lock();
         stats.fps = 0.0;
         stats.bitrate_mbps = 0.0;
         stats.bytes_window = 0;
         stats.bitrate_window_start = None;
         stats.last_frame_time = None;
+    }
+
+    /// Report hardware RTP CVO orientation (highest priority, immediate commit).
+    pub fn report_cvo_rotation(&self, rot: Rotation) {
+        let mut ar = self.auto_rot.lock();
+        ar.cvo_seen = true;
+        if ar.committed != Some(rot) {
+            ar.committed = Some(rot);
+            ar.candidate = Some(rot);
+            ar.streak = 2;
+            ar.pending_for_ui = Some(rot);
+        }
+    }
+
+    /// Report visually detected orientation from iOS Home Indicator / aspect ratio (2-hit hysteresis).
+    pub fn report_visual_rotation(&self, rot: Rotation) {
+        let mut ar = self.auto_rot.lock();
+        if ar.cvo_seen {
+            return;
+        }
+        if ar.candidate == Some(rot) {
+            ar.streak = ar.streak.saturating_add(1);
+        } else {
+            ar.candidate = Some(rot);
+            ar.streak = 1;
+        }
+        if ar.streak >= 2 && ar.committed != Some(rot) {
+            ar.committed = Some(rot);
+            ar.pending_for_ui = Some(rot);
+        }
+    }
+
+    /// Drain a newly committed auto-rotation transition so the UI updates Stage, VCam, and Recorder.
+    pub fn take_pending_auto_rotation(&self) -> Option<Rotation> {
+        self.auto_rot.lock().pending_for_ui.take()
     }
 
     pub fn record_received_bytes(&self, bytes: usize) {
@@ -181,11 +259,8 @@ pub enum ConnectionTransport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GlassStyle {
-    /// Windows 10 & 11 frosted Acrylic blur
     FrostedAcrylic,
-    /// Windows 11 Mica desktop-tinted backdrop
     FrostedMica,
-    /// Crisp opaque macOS surface
     Solid,
 }
 
@@ -224,45 +299,86 @@ impl Rotation {
     }
 }
 
+/// Audio source mode for MP4 screen recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RecordMicMode {
+    /// Pure iPhone game/system audio only.
+    #[default]
+    PhoneOnly,
+    /// iPhone audio mixed with Laptop Microphone.
+    LaptopMic,
+    /// iPhone audio mixed with Phone/Headset external mic (or pure iPhone audio if none attached).
+    PhoneMic,
+}
+
+impl RecordMicMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::PhoneOnly => Self::LaptopMic,
+            Self::LaptopMic => Self::PhoneMic,
+            Self::PhoneMic => Self::PhoneOnly,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PhoneOnly => "Audio HP Saja",
+            Self::LaptopMic => "+ Mic Laptop",
+            Self::PhoneMic => "+ Mic HP",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PhoneOnly => "Audio HP",
+            Self::LaptopMic => "Mic Laptop",
+            Self::PhoneMic => "Mic HP",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplaySettings {
     pub dark_mode: bool,
     pub glass_style: GlassStyle,
-    /// Background tint alpha (0.25..=1.0)
     pub glass_opacity: f32,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
     pub show_bezel: bool,
     pub always_on_top: bool,
     pub show_stats_hud: bool,
     pub scale_mode: ScaleMode,
     pub rotation: Rotation,
-    /// Target USB CoreDevice HEVC bitrate in Mbps (6..=60, default 40 Mbps).
+    /// Sweet-spot 20 Mbps default keeps iOS ProMotion 120Hz cool during PUBG Mobile while staying sharp.
     pub video_bitrate_mbps: u32,
-    /// Attach CoreDevice Universal HID for PC mouse/keyboard control.
-    /// Off by default so iOS does not switch AssistiveTouch into virtual pointer mode.
     pub remote_control_enabled: bool,
     pub audio_muted: bool,
     pub audio_volume: f32,
     pub airplay_name: String,
     pub airplay_enabled: bool,
+    #[serde(default)]
+    pub record_mic_mode: RecordMicMode,
 }
 
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
-            glass_style: GlassStyle::FrostedAcrylic,
-            glass_opacity: 0.78,
-            show_bezel: true,
+            glass_style: GlassStyle::FrostedMica,
+            glass_opacity: 0.94,
+            sidebar_collapsed: false,
+            show_bezel: false,
             always_on_top: false,
             show_stats_hud: false,
             scale_mode: ScaleMode::Fit,
             rotation: Rotation::Deg0,
-            video_bitrate_mbps: 40,
+            video_bitrate_mbps: 20,
             remote_control_enabled: false,
             audio_muted: false,
-            audio_volume: 0.85,
+            audio_volume: 0.90,
             airplay_name: "ScreenX".to_string(),
             airplay_enabled: true,
+            record_mic_mode: RecordMicMode::PhoneOnly,
         }
     }
 }
@@ -290,26 +406,16 @@ pub struct OcrResult {
     pub duration_ms: u64,
 }
 
-/// Commands sent from UI to the active iOS input/control backend.
 #[derive(Debug, Clone)]
 pub enum InputCommand {
-    /// Pointer down at normalized screen coordinates (0.0..=1.0).
     PointerDown { x: f32, y: f32 },
-    /// Pointer drag/move at normalized screen coordinates (0.0..=1.0).
     PointerMove { x: f32, y: f32 },
-    /// Pointer release (ends active drag state).
     PointerUp,
-    /// Trackpad/mouse wheel scroll delta.
     Scroll { dx: f32, dy: f32 },
-    /// Type UTF-8 text string (also used for Paste and alphanumeric PINs).
     TypeText(String),
-    /// Press a hardware/system key.
     KeyPress(SystemKey),
-    /// Send a numeric PIN unlock sequence (taps lock screen keypad or types digits).
     UnlockPin(String),
-    /// Push text to the iOS device clipboard (CoreDevice Pasteboard or WDA).
     SetDeviceClipboard(String),
-    /// Pull text from the iOS device clipboard.
     PullDeviceClipboard,
 }
 
@@ -327,7 +433,6 @@ pub enum SystemKey {
     ArrowRight,
 }
 
-/// Backend status events sent to the UI.
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
     DevicesUpdated(Vec<DiscoveredDevice>),
@@ -347,7 +452,6 @@ pub enum BackendEvent {
     DeviceClipboardReceived(String),
 }
 
-/// Control messages from UI to the backend orchestrator.
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ConnectUsb(String),

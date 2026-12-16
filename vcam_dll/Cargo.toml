@@ -1,0 +1,18 @@
+[package]
+name = "screenx_vcam"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight pure-Rust DirectShow Virtual Camera & iPhone-Only Virtual Audio filter for ScreenX"
+
+[lib]
+name = "screenx_vcam"
+crate-type = ["cdylib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+

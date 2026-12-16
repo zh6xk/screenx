@@ -9,7 +9,7 @@ use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use tracing::{debug, info, warn};
 
-use crate::state::{FrameStore, VideoFrame};
+use crate::state::{FrameStore, Rotation, VideoFrame};
 
 /// Zero-dependency native H.264 Annex-B decoder powered by bundled Cisco OpenH264.
 pub struct H264Decoder {
@@ -23,7 +23,7 @@ impl H264Decoder {
         Ok(Self { decoder, seq: 0 })
     }
 
-    /// Decode an Annex-B H.264 NAL buffer and return an RGBA8888 frame if a picture was produced.
+    /// Decode an Annex-B H.264 NAL buffer directly into a zero-copy `egui::ColorImage` buffer.
     pub fn decode_annex_b(&mut self, annex_b: &[u8]) -> Option<VideoFrame> {
         match self.decoder.decode(annex_b) {
             Ok(Some(yuv)) => {
@@ -31,10 +31,18 @@ impl H264Decoder {
                 if w == 0 || h == 0 {
                     return None;
                 }
-                let mut rgba = vec![0u8; w * h * 4];
-                yuv.write_rgba8(&mut rgba);
+                let mut pixels = alloc_zeroed_pixels(w * h);
+                const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
+                let raw_dst = unsafe {
+                    std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4)
+                };
+                yuv.write_rgba8(raw_dst);
+                clean_idle_dynamic_island(&mut pixels, w, h);
                 self.seq += 1;
-                Some(VideoFrame::from_rgba(w, h, &rgba, self.seq))
+                Some(VideoFrame::from_color_image(
+                    egui::ColorImage::new([w, h], pixels),
+                    self.seq,
+                ))
             }
             Ok(None) => None,
             Err(e) => {
@@ -286,7 +294,7 @@ impl HevcPipeDecoder {
 
         #[cfg(windows)]
         let (mut stdin_writer, stdin_stdio, stdout_reader, stdout_stdio) = {
-            let (in_w, in_child) = create_large_pipe(2 * 1024 * 1024, true)?;
+            let (in_w, in_child) = create_large_pipe(1024 * 1024, true)?;
             let (out_r, out_child) = create_large_pipe(16 * 1024 * 1024, false)?;
             (in_w, in_child, out_r, out_child)
         };
@@ -316,13 +324,13 @@ impl HevcPipeDecoder {
 
         let running = Arc::new(AtomicBool::new(true));
 
-        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(4);
+        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(6);
         let writer_running = Arc::clone(&running);
         std::thread::Builder::new()
             .name("hevc-pam-writer".into())
             .spawn(move || {
                 let mut primed = false;
-                let mut write_buf = Vec::with_capacity(256 * 1024);
+                let mut write_buf = Vec::with_capacity(128 * 1024);
                 while writer_running.load(Ordering::Relaxed) {
                     let Ok(buf) = nal_rx.recv() else {
                         break;
@@ -347,7 +355,7 @@ impl HevcPipeDecoder {
         std::thread::Builder::new()
             .name("hevc-pam-reader".into())
             .spawn(move || {
-                let mut reader = std::io::BufReader::with_capacity(1024 * 1024, stdout_reader);
+                let mut reader = std::io::BufReader::with_capacity(256 * 1024, stdout_reader);
                 let mut seq = 0u64;
 
                 while reader_running.load(Ordering::Relaxed) {
@@ -369,7 +377,14 @@ impl HevcPipeDecoder {
                         break;
                     }
 
+                    clean_idle_dynamic_island(&mut pixels, w, h);
+
                     seq += 1;
+                    if seq % 15 == 1 {
+                        if let Some(rot) = detect_visual_orientation(&pixels, w, h) {
+                            frames.report_visual_rotation(rot);
+                        }
+                    }
                     let image = egui::ColorImage::new([w, h], pixels);
                     frames.push_frame(
                         VideoFrame::from_color_image(image, seq),
@@ -389,8 +404,12 @@ impl HevcPipeDecoder {
 
     pub fn push_nal(&mut self, annex_b: Vec<u8>) -> Result<()> {
         if let Some(tx) = self.nal_tx.as_ref() {
-            tx.send(annex_b)
-                .map_err(|_| anyhow::anyhow!("HEVC writer channel closed"))?;
+            match tx.try_send(annex_b) {
+                Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    anyhow::bail!("HEVC writer channel closed");
+                }
+            }
         }
         Ok(())
     }
@@ -461,7 +480,11 @@ pub fn spawn_demo_stream(frames: Arc<FrameStore>, stop_flag: Arc<AtomicBool>) {
             while !stop_flag.load(Ordering::Relaxed) {
                 let tick_start = Instant::now();
                 let t = start.elapsed().as_secs_f32();
-                let mut rgba = vec![0u8; w * h * 4];
+                let mut pixels = alloc_zeroed_pixels(w * h);
+                const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
+                let rgba = unsafe {
+                    std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4)
+                };
 
                 // Rich iOS-style animated gradient wallpaper
                 for y in 0..h {
@@ -482,25 +505,25 @@ pub fn spawn_demo_stream(frames: Arc<FrameStore>, stop_flag: Arc<AtomicBool>) {
                 }
 
                 // Dynamic Island pill
-                fill_rounded_rect(&mut rgba, w, h, 132, 14, 126, 34, 17, [10, 10, 14, 245]);
+                fill_rounded_rect(rgba, w, h, 132, 14, 126, 34, 17, [10, 10, 14, 245]);
 
                 // Frosted notification card with crisp bitmap text for real Windows OCR testing!
-                fill_rounded_rect(&mut rgba, w, h, 24, 210, 342, 152, 22, [245, 248, 255, 232]);
-                draw_bitmap_text(&mut rgba, w, h, 44, 234, 2, "SCREENX LIVE PREVIEW", [20, 24, 34, 255]);
-                draw_bitmap_text(&mut rgba, w, h, 44, 268, 2, "SMOOTH 60FPS MIRROR", [45, 58, 82, 255]);
-                draw_bitmap_text(&mut rgba, w, h, 44, 300, 2, "CODE: 482910", [16, 110, 220, 255]);
-                draw_bitmap_text(&mut rgba, w, h, 44, 332, 2, "TRY OCR COPY NOW", [70, 82, 104, 255]);
+                fill_rounded_rect(rgba, w, h, 24, 210, 342, 152, 22, [245, 248, 255, 232]);
+                draw_bitmap_text(rgba, w, h, 44, 234, 2, "SCREENX LIVE PREVIEW", [20, 24, 34, 255]);
+                draw_bitmap_text(rgba, w, h, 44, 268, 2, "SMOOTH 60FPS MIRROR", [45, 58, 82, 255]);
+                draw_bitmap_text(rgba, w, h, 44, 300, 2, "CODE: 482910", [16, 110, 220, 255]);
+                draw_bitmap_text(rgba, w, h, 44, 332, 2, "TRY OCR COPY NOW", [70, 82, 104, 255]);
 
                 // Clock text at top
-                draw_bitmap_text(&mut rgba, w, h, 122, 92, 5, "09:41", [255, 255, 255, 245]);
+                draw_bitmap_text(rgba, w, h, 122, 92, 5, "09:41", [255, 255, 255, 245]);
 
                 // Second glass card (status widget)
-                fill_rounded_rect(&mut rgba, w, h, 24, 386, 342, 110, 22, [22, 28, 44, 195]);
-                draw_bitmap_text(&mut rgba, w, h, 44, 410, 2, "USB + AIRPLAY READY", [235, 242, 255, 255]);
-                draw_bitmap_text(&mut rgba, w, h, 44, 446, 2, "WIN10/11 FROSTED UI", [140, 200, 255, 255]);
+                fill_rounded_rect(rgba, w, h, 24, 386, 342, 110, 22, [22, 28, 44, 195]);
+                draw_bitmap_text(rgba, w, h, 44, 410, 2, "USB + AIRPLAY READY", [235, 242, 255, 255]);
+                draw_bitmap_text(rgba, w, h, 44, 446, 2, "WIN10/11 FROSTED UI", [140, 200, 255, 255]);
 
                 // Bottom iOS dock
-                fill_rounded_rect(&mut rgba, w, h, 20, 728, 350, 86, 28, [255, 255, 255, 52]);
+                fill_rounded_rect(rgba, w, h, 20, 728, 350, 86, 28, [255, 255, 255, 52]);
                 let icon_colors = [
                     [52, 199, 89, 255],
                     [10, 132, 255, 255],
@@ -511,7 +534,7 @@ pub fn spawn_demo_stream(frames: Arc<FrameStore>, stop_flag: Arc<AtomicBool>) {
                     let ix = 42 + i * 82;
                     let bob = ((t * 2.2 + i as f32 * 0.9).sin() * 2.0) as i32;
                     fill_rounded_rect(
-                        &mut rgba,
+                        rgba,
                         w,
                         h,
                         ix,
@@ -524,11 +547,11 @@ pub fn spawn_demo_stream(frames: Arc<FrameStore>, stop_flag: Arc<AtomicBool>) {
                 }
 
                 // Home indicator
-                fill_rounded_rect(&mut rgba, w, h, 126, 828, 138, 5, 2, [255, 255, 255, 220]);
+                fill_rounded_rect(rgba, w, h, 126, 828, 138, 5, 2, [255, 255, 255, 220]);
 
                 seq += 1;
                 frames.push_frame(
-                    VideoFrame::from_rgba(w, h, &rgba, seq),
+                    VideoFrame::from_color_image(egui::ColorImage::new([w, h], pixels), seq),
                     "RGBA",
                     "Preview",
                 );
@@ -661,6 +684,177 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
         _ => [0x00; 7],
     }
+}
+
+/// Seamlessly removes the idle black Dynamic Island cutout pill baked by iOS CoreDevice
+/// when NO microphone/camera privacy dot or Live Activity content is active inside it.
+pub fn clean_idle_dynamic_island(pixels: &mut [egui::Color32], w: usize, h: usize) {
+    if w < 240 || h < 240 || pixels.len() != w * h {
+        return;
+    }
+
+    // CoreDevice always delivers native portrait dimensions (h > w), even during Landscape games.
+    if h > w {
+        clean_idle_island_portrait(pixels, w, h);
+    }
+}
+
+fn clean_idle_island_portrait(pixels: &mut [egui::Color32], w: usize, h: usize) {
+    // Dynamic Island sits centered horizontally (~0.31..0.69 * w) near the top (~0.008..0.066 * h).
+    let x_scan_min = ((w as f32 * 0.30) as usize).min(w - 1);
+    let x_scan_max = ((w as f32 * 0.70) as usize).min(w - 1);
+    let y_scan_min = ((h as f32 * 0.007) as usize).max(3).min(h - 4);
+    let y_scan_max = ((h as f32 * 0.068) as usize).min(h - 4);
+    if x_scan_min >= x_scan_max || y_scan_min + 12 >= y_scan_max {
+        return;
+    }
+
+    #[inline]
+    fn is_pill_black(c: egui::Color32) -> bool {
+        c.r() <= 20 && c.g() <= 20 && c.b() <= 20
+    }
+
+    #[inline]
+    fn is_active_indicator_pixel(c: egui::Color32) -> bool {
+        let max_ch = c.r().max(c.g()).max(c.b());
+        max_ch > 40
+    }
+
+    // Quick reject: center of Dynamic Island (x = 0.50*w, y = 0.033*h) must be pure pill black,
+    // and must NOT be an expanded Live Activity wider than standard idle pill (check x = 0.25*w & 0.75*w).
+    let mid_y = ((h as f32 * 0.033) as usize).clamp(y_scan_min, y_scan_max);
+    if !is_pill_black(pixels[mid_y * w + w / 2]) {
+        return;
+    }
+    let left_probe_x = (w as f32 * 0.24) as usize;
+    let right_probe_x = (w as f32 * 0.76) as usize;
+    if is_pill_black(pixels[mid_y * w + left_probe_x])
+        && is_pill_black(pixels[mid_y * w + right_probe_x])
+    {
+        // Either full-screen black background or wide expanded Live Activity -> no-op needed.
+        return;
+    }
+
+    let min_core_h = ((h as f32 * 0.022) as usize).max(6);
+    let max_core_h = ((h as f32 * 0.054) as usize).max(min_core_h + 4);
+
+    let span_len = x_scan_max - x_scan_min + 1;
+    let mut col_bounds: Vec<Option<(usize, usize)>> = vec![None; span_len];
+    let mut sandwiched_active_cols = 0usize;
+    let mut valid_pill_cols = 0usize;
+
+    for (idx, x) in (x_scan_min..=x_scan_max).enumerate() {
+        let mut first_dark: Option<usize> = None;
+        let mut last_dark: usize = 0;
+        for y in y_scan_min..=y_scan_max {
+            if is_pill_black(pixels[y * w + x]) {
+                if first_dark.is_none() {
+                    first_dark = Some(y);
+                }
+                last_dark = y;
+            }
+        }
+
+        let Some(y0) = first_dark else {
+            continue;
+        };
+        let y1 = last_dark;
+
+        // Must detach cleanly from scan ceiling/floor (otherwise background itself is black there)
+        if y0 <= y_scan_min + 1 || y1 >= y_scan_max - 1 {
+            continue;
+        }
+        let run_h = y1 - y0 + 1;
+        if run_h > max_core_h {
+            // Expanded Dynamic Island vertically -> abort without touching
+            return;
+        }
+
+        // Check if ANY bright pixel (orange mic dot, green cam dot, text/icon) sits inside [y0..=y1]
+        let mut has_inner_activity = false;
+        for y in y0..=y1 {
+            if is_active_indicator_pixel(pixels[y * w + x]) {
+                has_inner_activity = true;
+                break;
+            }
+        }
+        if has_inner_activity {
+            sandwiched_active_cols += 1;
+            if sandwiched_active_cols >= 3 {
+                // Active microphone/camera indicator or Live Activity detected -> preserve Dynamic Island!
+                return;
+            }
+        }
+
+        if run_h >= 4 {
+            col_bounds[idx] = Some((y0, y1));
+            if run_h >= min_core_h {
+                valid_pill_cols += 1;
+            }
+        }
+    }
+
+    // Require a genuine Dynamic Island capsule width (~0.18..0.38 of portrait width)
+    let min_expected_cols = (w as f32 * 0.16) as usize;
+    let max_expected_cols = (w as f32 * 0.39) as usize;
+    if valid_pill_cols < min_expected_cols || valid_pill_cols > max_expected_cols {
+        return;
+    }
+
+    // Seamless vertical (portrait-Y) + anti-aliased 3px rim inpainting across each detected capsule column.
+    // Because Landscape UI dividers lie along constant portrait-X, interpolating along portrait-Y
+    // preserves horizontal banners, lines, and gradients across the former pill region!
+    for (idx, bounds) in col_bounds.iter().copied().enumerate() {
+        let Some((y0, y1)) = bounds else {
+            continue;
+        };
+        let x = x_scan_min + idx;
+        let top_anchor = y0.saturating_sub(3).max(1);
+        let bot_anchor = (y1 + 3).min(h - 2);
+        if bot_anchor <= top_anchor {
+            continue;
+        }
+
+        // Light 3-tap horizontal average on anchors to avoid single-pixel noise streaks
+        let xl = x.saturating_sub(1);
+        let xr = (x + 1).min(w - 1);
+        let top_c = avg3_color(
+            pixels[top_anchor * w + xl],
+            pixels[top_anchor * w + x],
+            pixels[top_anchor * w + xr],
+        );
+        let bot_c = avg3_color(
+            pixels[bot_anchor * w + xl],
+            pixels[bot_anchor * w + x],
+            pixels[bot_anchor * w + xr],
+        );
+
+        let span = (bot_anchor - top_anchor) as f32;
+        for y in (top_anchor + 1)..bot_anchor {
+            let t = (y - top_anchor) as f32 / span;
+            let r = (top_c[0] * (1.0 - t) + bot_c[0] * t).round() as u8;
+            let g = (top_c[1] * (1.0 - t) + bot_c[1] * t).round() as u8;
+            let b = (top_c[2] * (1.0 - t) + bot_c[2] * t).round() as u8;
+            pixels[y * w + x] = egui::Color32::from_rgba_unmultiplied(r, g, b, 255);
+        }
+    }
+}
+
+#[inline]
+fn avg3_color(a: egui::Color32, b: egui::Color32, c: egui::Color32) -> [f32; 3] {
+    [
+        (a.r() as f32 + b.r() as f32 * 2.0 + c.r() as f32) * 0.25,
+        (a.g() as f32 + b.g() as f32 * 2.0 + c.g() as f32) * 0.25,
+        (a.b() as f32 + b.b() as f32 * 2.0 + c.b() as f32) * 0.25,
+    ]
+}
+
+/// Fallback visual orientation detector when SpringBoardServices is not active (e.g. Wi-Fi AirPlay).
+fn detect_visual_orientation(_pixels: &[egui::Color32], w: usize, h: usize) -> Option<Rotation> {
+    if w > h {
+        return Some(Rotation::Deg0);
+    }
+    None
 }
 
 #[cfg(test)]

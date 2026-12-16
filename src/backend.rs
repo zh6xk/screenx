@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -8,9 +9,10 @@ use tracing::info;
 use crate::airplay::run_airplay_receiver;
 use crate::audio::AudioPlayer;
 use crate::state::{
-    BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, FrameStore, InputCommand,
+    BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
+    FrameStore, InputCommand,
 };
-use crate::usb::{discover_usb_devices, run_usb_session};
+use crate::usb::{discover_usb_devices_cached, run_usb_session};
 use crate::video::spawn_demo_stream;
 
 /// Spawns the async background orchestrator that manages USB discovery, USB mirroring,
@@ -28,8 +30,12 @@ pub fn start_backend(
 
     std::thread::Builder::new()
         .name("screenx-backend".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()
                 .expect("Failed to start Tokio runtime");
@@ -60,12 +66,29 @@ async fn backend_loop(
     cmd_rx: Receiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
-    // 1. Periodic USB device poller
+    // Pause USB background polling completely while an active USB stream is running
+    // so iPhone ProMotion 120Hz gaming never gets interrupted by lockdownd queries!
+    let usb_session_busy = Arc::new(AtomicBool::new(false));
+
+    // 1. Cached USB device poller (only runs when NOT actively mirroring over USB)
     let poll_events = event_tx.clone();
+    let poll_frames = Arc::clone(&frames);
+    let poll_busy = Arc::clone(&usb_session_busy);
     tokio::spawn(async move {
+        let mut cache: HashMap<String, DiscoveredDevice> = HashMap::new();
+        let mut last_ids: Vec<String> = Vec::new();
+        let mut first_scan = true;
         loop {
-            let devices = discover_usb_devices().await;
-            let _ = poll_events.send(BackendEvent::DevicesUpdated(devices));
+            if !poll_busy.load(Ordering::Relaxed) {
+                let devices = discover_usb_devices_cached(&mut cache).await;
+                let current_ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
+                if first_scan || current_ids != last_ids {
+                    first_scan = false;
+                    last_ids = current_ids;
+                    let _ = poll_events.send(BackendEvent::DevicesUpdated(devices));
+                    poll_frames.request_repaint();
+                }
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     });
@@ -99,10 +122,12 @@ async fn backend_loop(
                     let (in_tx, in_rx) = unbounded::<InputCommand>();
                     active_stop = Some(Arc::clone(&stop));
                     active_input_tx = Some(in_tx);
+                    usb_session_busy.store(true, Ordering::Relaxed);
 
                     let f = Arc::clone(&frames);
                     let au = Arc::clone(&audio);
                     let ev = event_tx.clone();
+                    let busy_flag = Arc::clone(&usb_session_busy);
                     let mbps = target_bitrate_mbps;
                     let hid_on = remote_control_enabled;
                     let rt_handle = tokio::runtime::Handle::current();
@@ -112,12 +137,12 @@ async fn backend_loop(
                             rt_handle.block_on(run_usb_session(
                                 udid, f, au, mbps, hid_on, in_rx, ev, stop,
                             ));
+                            busy_flag.store(false, Ordering::Relaxed);
                         })
                         .ok();
                 }
                 BackendCommand::SetBitrateMbps(mbps) => {
                     target_bitrate_mbps = mbps.clamp(6, 60);
-                    // If a USB mirroring session is currently active, seamlessly re-negotiate at the new bitrate!
                     if let Some(udid) = active_usb_udid.clone() {
                         if active_stop.is_some() {
                             stop_active(&mut active_stop, &mut active_input_tx, &frames);
@@ -126,10 +151,12 @@ async fn backend_loop(
                             let (in_tx, in_rx) = unbounded::<InputCommand>();
                             active_stop = Some(Arc::clone(&stop));
                             active_input_tx = Some(in_tx);
+                            usb_session_busy.store(true, Ordering::Relaxed);
 
                             let f = Arc::clone(&frames);
                             let au = Arc::clone(&audio);
                             let ev = event_tx.clone();
+                            let busy_flag = Arc::clone(&usb_session_busy);
                             let new_mbps = target_bitrate_mbps;
                             let hid_on = remote_control_enabled;
                             let rt_handle = tokio::runtime::Handle::current();
@@ -139,6 +166,7 @@ async fn backend_loop(
                                     rt_handle.block_on(run_usb_session(
                                         udid, f, au, new_mbps, hid_on, in_rx, ev, stop,
                                     ));
+                                    busy_flag.store(false, Ordering::Relaxed);
                                 })
                                 .ok();
                         }
@@ -154,10 +182,12 @@ async fn backend_loop(
                             let (in_tx, in_rx) = unbounded::<InputCommand>();
                             active_stop = Some(Arc::clone(&stop));
                             active_input_tx = Some(in_tx);
+                            usb_session_busy.store(true, Ordering::Relaxed);
 
                             let f = Arc::clone(&frames);
                             let au = Arc::clone(&audio);
                             let ev = event_tx.clone();
+                            let busy_flag = Arc::clone(&usb_session_busy);
                             let mbps = target_bitrate_mbps;
                             let hid_on = remote_control_enabled;
                             let rt_handle = tokio::runtime::Handle::current();
@@ -167,6 +197,7 @@ async fn backend_loop(
                                     rt_handle.block_on(run_usb_session(
                                         udid, f, au, mbps, hid_on, in_rx, ev, stop,
                                     ));
+                                    busy_flag.store(false, Ordering::Relaxed);
                                 })
                                 .ok();
                         }
@@ -174,12 +205,15 @@ async fn backend_loop(
                 }
                 BackendCommand::Disconnect => {
                     active_usb_udid = None;
+                    usb_session_busy.store(false, Ordering::Relaxed);
                     stop_active(&mut active_stop, &mut active_input_tx, &frames);
                     audio.flush();
                     let _ = event_tx.send(BackendEvent::Disconnected);
+                    frames.request_repaint();
                 }
                 BackendCommand::StartDemo => {
                     active_usb_udid = None;
+                    usb_session_busy.store(false, Ordering::Relaxed);
                     stop_active(&mut active_stop, &mut active_input_tx, &frames);
                     let stop = Arc::new(AtomicBool::new(false));
                     active_stop = Some(Arc::clone(&stop));
@@ -189,6 +223,7 @@ async fn backend_loop(
                         transport: ConnectionTransport::Demo,
                         control_capable: true,
                     });
+                    frames.request_repaint();
                 }
                 BackendCommand::RestartAirPlay(new_name) => {
                     airplay_stop.store(true, Ordering::Relaxed);

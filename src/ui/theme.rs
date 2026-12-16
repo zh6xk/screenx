@@ -1,76 +1,174 @@
+#![allow(dead_code)]
+
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
 use egui::{
-    Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2, Visuals,
+    Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout,
+    Margin, Mesh, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui,
+    Vec2, Visuals,
 };
 
 use crate::state::{DisplaySettings, GlassStyle};
 
-/// Layer 1: Primitive Design Tokens (4/8px spacing rhythm, corner radii, typography scale).
+/// Layer 1: Primitive Design Tokens (4/8px spatial rhythm, squircle radii, desktop typography).
 pub mod tokens {
-    /// Consistent 4px/8px spatial rhythm.
     pub mod space {
         pub const XS: f32 = 4.0;
         pub const SM: f32 = 8.0;
         pub const MD: f32 = 12.0;
         pub const LG: f32 = 16.0;
-        pub const XL: f32 = 24.0;
+        pub const XL: f32 = 22.0;
     }
 
-    /// Consistent border-radius hierarchy.
     pub mod radius {
-        pub const SM: u8 = 6;
-        pub const MD: u8 = 8;
-        pub const LG: u8 = 12;
-        pub const CARD: u8 = 14;
-        pub const PILL: u8 = 18;
+        pub const SM: u8 = 8;
+        pub const MD: u8 = 10;
+        pub const LG: u8 = 14;
+        pub const CARD: u8 = 18;
+        pub const HERO: u8 = 20;
+        pub const PILL: u8 = 22;
     }
 
-    /// Modular desktop utility typography scale.
     pub mod text {
-        pub const CAPTION: f32 = 11.0;
-        pub const BODY: f32 = 12.0;
+        pub const MICRO: f32 = 10.5;
+        pub const CAPTION: f32 = 11.5;
+        pub const BODY: f32 = 12.5;
         pub const LABEL: f32 = 13.0;
-        pub const SECTION: f32 = 13.5;
-        pub const TITLE: f32 = 15.5;
-        pub const HEADING: f32 = 17.0;
-        pub const DISPLAY: f32 = 22.0;
+        pub const SECTION: f32 = 14.0;
+        pub const TITLE: f32 = 16.0;
+        pub const HEADING: f32 = 18.5;
+        pub const KPI: f32 = 23.0;
     }
 
-    /// Fixed chrome dimensions.
     pub mod layout {
-        pub const TITLEBAR_H: f32 = 42.0;
-        pub const DRAWER_W: f32 = 296.0;
-        pub const DOCK_H: f32 = 38.0;
-        pub const DOCK_CLEARANCE: f32 = 60.0;
+        pub const SIDEBAR_W: f32 = 238.0;
+        pub const SIDEBAR_RAIL_W: f32 = 74.0;
+        pub const TOPBAR_H: f32 = 58.0;
+        pub const INSPECTOR_W: f32 = 308.0;
+        pub const DOCK_H: f32 = 44.0;
+        pub const DOCK_CLEARANCE: f32 = 66.0;
     }
 }
 
-/// Layer 2: Semantic Theme Tokens mapped cleanly for Dark & Light modes with frosted glass support.
+/// Installs native Windows geometric UI fonts (Segoe UI Regular + Semibold) with zero bundled font bloat.
+/// Reuses the single loaded Regular font for Monospace fallback so no extra font atlas is allocated in RAM.
+pub fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let fonts_dir = std::path::Path::new(&windir).join("Fonts");
+
+    let regular_bytes = ["segoeui.ttf", "arial.ttf", "tahoma.ttf"]
+        .into_iter()
+        .find_map(|name| std::fs::read(fonts_dir.join(name)).ok());
+
+    if let Some(bytes) = regular_bytes {
+        fonts.font_data.insert(
+            "segoe_regular".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+    }
+
+    let semibold_bytes = ["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf"]
+        .into_iter()
+        .find_map(|name| std::fs::read(fonts_dir.join(name)).ok());
+
+    let mut semibold_chain = Vec::with_capacity(2);
+    if let Some(bytes) = semibold_bytes {
+        fonts.font_data.insert(
+            "segoe_semibold".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        semibold_chain.push("segoe_semibold".to_owned());
+    }
+
+    if fonts.font_data.contains_key("segoe_regular") {
+        fonts.families.insert(
+            FontFamily::Proportional,
+            vec!["segoe_regular".to_owned()],
+        );
+        fonts
+            .families
+            .insert(FontFamily::Monospace, vec!["segoe_regular".to_owned()]);
+        semibold_chain.push("segoe_regular".to_owned());
+    } else if !semibold_chain.is_empty() {
+        fonts
+            .families
+            .insert(FontFamily::Proportional, semibold_chain.clone());
+        fonts
+            .families
+            .insert(FontFamily::Monospace, semibold_chain.clone());
+    }
+
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semibold_chain);
+
+    ctx.set_fonts(fonts);
+}
+
+pub fn semibold_family() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+pub fn semibold(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, semibold_family()))
+        .color(color)
+}
+
+/// Layer 2: Semantic Ceramic & Frosted Bento Palette (Light default + Dark counterpart).
 #[derive(Clone, Copy)]
 pub struct MacPalette {
-    // Surfaces (ordered from back to front elevation)
+    pub dark_mode: bool,
+
+    // Layered surfaces
     pub window_bg: Color32,
-    pub chrome_bg: Color32,
+    pub sidebar_bg: Color32,
+    pub sidebar_border: Color32,
+    pub topbar_bg: Color32,
     pub surface_bg: Color32,
     pub card_bg: Color32,
+    pub subcard_bg: Color32,
     pub control_bg: Color32,
     pub control_hover: Color32,
     pub pill_bg: Color32,
 
-    // Borders & dividers
+    // Soft pastel & hero gradient tokens
+    pub hero_grad_start: Color32,
+    pub hero_grad_end: Color32,
+    pub hero_wave_a: Color32,
+    pub hero_wave_b: Color32,
+    pub pastel_mint_top: Color32,
+    pub pastel_mint_bottom: Color32,
+    pub pastel_lavender_tl: Color32,
+    pub pastel_lavender_br: Color32,
+
+    // High-contrast tactile obsidian ink pills & sliders
+    pub ink_bg: Color32,
+    pub ink_fg: Color32,
+
+    // Hairlines & shadows
     pub border: Color32,
     pub border_strong: Color32,
+    pub shadow_color: Color32,
 
-    // Foreground text (WCAG AA >= 4.5:1 on paired surfaces)
+    // Typography
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
 
-    // Brand & semantic accents
+    // Royal Blue, Indigo, Mint-Teal & Coral accents
     pub accent: Color32,
     pub accent_soft: Color32,
+    pub accent_indigo: Color32,
+    pub accent_indigo_soft: Color32,
+    pub accent_teal: Color32,
     pub focus_ring: Color32,
+    pub badge_coral: Color32,
+    pub amber_highlight: Color32,
 
-    // Status tokens + soft tinted fills
+    // Semantic status tokens
     pub success: Color32,
     pub success_soft: Color32,
     pub warning: Color32,
@@ -78,7 +176,7 @@ pub struct MacPalette {
     pub danger: Color32,
     pub danger_soft: Color32,
 
-    // Overlay / stage tokens
+    // Stage / overlay tokens
     pub bezel_fill: Color32,
     pub bezel_stroke: Color32,
     pub hud_bg: Color32,
@@ -93,90 +191,151 @@ impl MacPalette {
     pub fn from_settings(s: &DisplaySettings) -> Self {
         let alpha_scale = match s.glass_style {
             GlassStyle::Solid => 1.0,
-            GlassStyle::FrostedAcrylic => s.glass_opacity.clamp(0.30, 0.96),
-            GlassStyle::FrostedMica => (s.glass_opacity * 0.90).clamp(0.28, 0.94),
+            GlassStyle::FrostedAcrylic => s.glass_opacity.clamp(0.35, 0.98),
+            GlassStyle::FrostedMica => (s.glass_opacity * 0.92).clamp(0.32, 0.96),
         };
-        let a = |base: u8| -> u8 { ((base as f32) * alpha_scale).clamp(28.0, 255.0) as u8 };
+        let a = |base: u8| -> u8 { ((base as f32) * alpha_scale).clamp(48.0, 255.0) as u8 };
 
         if s.dark_mode {
             Self {
-                // Deep charcoal layered surfaces so floating chrome & cards separate cleanly
-                window_bg: Color32::from_rgba_unmultiplied(18, 20, 25, a(236)),
-                chrome_bg: Color32::from_rgba_unmultiplied(24, 26, 33, a(242)),
-                surface_bg: Color32::from_rgba_unmultiplied(28, 31, 39, a(242)),
-                card_bg: Color32::from_rgba_unmultiplied(36, 39, 49, a(232)),
-                control_bg: Color32::from_rgba_unmultiplied(46, 50, 62, a(235)),
-                control_hover: Color32::from_rgba_unmultiplied(60, 66, 82, 245),
-                pill_bg: Color32::from_rgba_unmultiplied(46, 50, 62, a(235)),
+                dark_mode: true,
+                window_bg: Color32::from_rgba_unmultiplied(15, 19, 28, a(238)),
+                sidebar_bg: Color32::from_rgba_unmultiplied(20, 26, 38, a(228)),
+                sidebar_border: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                topbar_bg: Color32::from_rgba_unmultiplied(19, 24, 35, a(235)),
+                surface_bg: Color32::from_rgba_unmultiplied(23, 29, 42, a(242)),
+                card_bg: Color32::from_rgba_unmultiplied(27, 34, 49, 246),
+                subcard_bg: Color32::from_rgba_unmultiplied(33, 41, 59, 244),
+                control_bg: Color32::from_rgba_unmultiplied(38, 47, 66, 240),
+                control_hover: Color32::from_rgba_unmultiplied(50, 61, 84, 250),
+                pill_bg: Color32::from_rgba_unmultiplied(36, 44, 62, 236),
 
-                border: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 48),
+                hero_grad_start: Color32::from_rgb(26, 37, 64),
+                hero_grad_end: Color32::from_rgb(33, 43, 78),
+                hero_wave_a: Color32::from_rgba_unmultiplied(99, 102, 241, 34),
+                hero_wave_b: Color32::from_rgba_unmultiplied(45, 212, 191, 26),
+                pastel_mint_top: Color32::from_rgb(20, 54, 52),
+                pastel_mint_bottom: Color32::from_rgb(26, 36, 51),
+                pastel_lavender_tl: Color32::from_rgb(24, 52, 58),
+                pastel_lavender_br: Color32::from_rgb(44, 38, 78),
 
-                text_primary: Color32::from_rgb(245, 247, 252),
-                text_secondary: Color32::from_rgb(174, 181, 196),
-                text_muted: Color32::from_rgb(130, 137, 152),
+                ink_bg: Color32::from_rgb(241, 245, 249),
+                ink_fg: Color32::from_rgb(15, 23, 42),
 
-                accent: Color32::from_rgb(10, 132, 255),
-                accent_soft: Color32::from_rgba_unmultiplied(10, 132, 255, 48),
-                focus_ring: Color32::from_rgb(90, 174, 255),
+                border: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 70),
 
-                success: Color32::from_rgb(52, 211, 102),
-                success_soft: Color32::from_rgba_unmultiplied(52, 211, 102, 34),
-                warning: Color32::from_rgb(255, 204, 18),
-                warning_soft: Color32::from_rgba_unmultiplied(255, 184, 0, 34),
-                danger: Color32::from_rgb(255, 84, 73),
-                danger_soft: Color32::from_rgba_unmultiplied(255, 69, 58, 38),
+                text_primary: Color32::from_rgb(244, 247, 252),
+                text_secondary: Color32::from_rgb(163, 174, 194),
+                text_muted: Color32::from_rgb(118, 130, 152),
 
-                bezel_fill: Color32::from_rgb(14, 15, 18),
-                bezel_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 46),
-                hud_bg: Color32::from_rgba_unmultiplied(14, 16, 22, 218),
-                hud_fg: Color32::from_rgb(236, 244, 255),
-                toast_bg: Color32::from_rgba_unmultiplied(22, 25, 33, 246),
+                accent: Color32::from_rgb(45, 130, 254),
+                accent_soft: Color32::from_rgba_unmultiplied(45, 130, 254, 42),
+                accent_indigo: Color32::from_rgb(112, 108, 255),
+                accent_indigo_soft: Color32::from_rgba_unmultiplied(112, 108, 255, 46),
+                accent_teal: Color32::from_rgb(45, 212, 191),
+                focus_ring: Color32::from_rgb(96, 165, 250),
+                badge_coral: Color32::from_rgb(244, 63, 94),
+                amber_highlight: Color32::from_rgb(251, 191, 36),
+
+                success: Color32::from_rgb(52, 211, 153),
+                success_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 34),
+                warning: Color32::from_rgb(251, 191, 36),
+                warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 34),
+                danger: Color32::from_rgb(248, 113, 113),
+                danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 36),
+
+                bezel_fill: Color32::from_rgb(13, 15, 20),
+                bezel_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 44),
+                hud_bg: Color32::from_rgba_unmultiplied(15, 20, 30, 226),
+                hud_fg: Color32::from_rgb(241, 245, 249),
+                toast_bg: Color32::from_rgba_unmultiplied(24, 31, 46, 248),
                 toast_fg: Color32::from_rgb(244, 247, 252),
-                ocr_fill: Color32::from_rgba_unmultiplied(10, 132, 255, 36),
-                ocr_fill_hover: Color32::from_rgba_unmultiplied(10, 132, 255, 92),
+                ocr_fill: Color32::from_rgba_unmultiplied(45, 130, 254, 40),
+                ocr_fill_hover: Color32::from_rgba_unmultiplied(45, 130, 254, 96),
             }
         } else {
+            // Airy Ceramic Soft-UI + Frosted macOS Sidebar + Cool Periwinkle Bento Palette
             Self {
-                window_bg: Color32::from_rgba_unmultiplied(240, 242, 247, a(240)),
-                chrome_bg: Color32::from_rgba_unmultiplied(248, 249, 252, a(244)),
-                surface_bg: Color32::from_rgba_unmultiplied(250, 251, 254, a(244)),
-                card_bg: Color32::from_rgba_unmultiplied(255, 255, 255, a(246)),
-                control_bg: Color32::from_rgba_unmultiplied(232, 235, 242, a(240)),
-                control_hover: Color32::from_rgba_unmultiplied(218, 223, 234, 248),
-                pill_bg: Color32::from_rgba_unmultiplied(232, 235, 242, a(240)),
+                dark_mode: false,
+                window_bg: Color32::from_rgba_unmultiplied(235, 240, 249, a(248)),
+                sidebar_bg: Color32::from_rgba_unmultiplied(228, 236, 249, a(224)),
+                sidebar_border: Color32::from_rgba_unmultiplied(255, 255, 255, 220),
+                topbar_bg: Color32::from_rgba_unmultiplied(248, 250, 255, a(244)),
+                surface_bg: Color32::from_rgba_unmultiplied(241, 245, 252, a(248)),
+                card_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 254),
+                subcard_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 248),
+                control_bg: Color32::from_rgba_unmultiplied(236, 241, 249, 248),
+                control_hover: Color32::from_rgba_unmultiplied(224, 232, 245, 254),
+                pill_bg: Color32::from_rgba_unmultiplied(237, 242, 250, 248),
 
-                border: Color32::from_rgba_unmultiplied(15, 23, 42, 26),
-                border_strong: Color32::from_rgba_unmultiplied(15, 23, 42, 46),
+                hero_grad_start: Color32::from_rgb(230, 239, 255),
+                hero_grad_end: Color32::from_rgb(216, 230, 255),
+                hero_wave_a: Color32::from_rgba_unmultiplied(88, 80, 236, 36),
+                hero_wave_b: Color32::from_rgba_unmultiplied(37, 122, 253, 40),
+                pastel_mint_top: Color32::from_rgb(212, 246, 234),
+                pastel_mint_bottom: Color32::from_rgb(245, 252, 249),
+                pastel_lavender_tl: Color32::from_rgb(212, 245, 237),
+                pastel_lavender_br: Color32::from_rgb(223, 217, 255),
 
-                text_primary: Color32::from_rgb(20, 24, 34),
-                text_secondary: Color32::from_rgb(82, 90, 108),
-                text_muted: Color32::from_rgb(112, 120, 136),
+                ink_bg: Color32::from_rgb(17, 24, 39),
+                ink_fg: Color32::WHITE,
 
-                accent: Color32::from_rgb(0, 118, 245),
-                accent_soft: Color32::from_rgba_unmultiplied(0, 118, 245, 32),
-                focus_ring: Color32::from_rgb(0, 118, 245),
+                border: Color32::from_rgba_unmultiplied(15, 23, 42, 24),
+                border_strong: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
+                shadow_color: Color32::from_rgba_unmultiplied(15, 23, 42, 20),
 
-                success: Color32::from_rgb(24, 154, 62),
-                success_soft: Color32::from_rgba_unmultiplied(24, 154, 62, 26),
-                warning: Color32::from_rgb(186, 114, 0),
-                warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 30),
-                danger: Color32::from_rgb(220, 38, 38),
-                danger_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 26),
+                text_primary: Color32::from_rgb(15, 23, 42),
+                text_secondary: Color32::from_rgb(71, 85, 105),
+                text_muted: Color32::from_rgb(100, 116, 139),
 
-                bezel_fill: Color32::from_rgb(20, 22, 26),
-                bezel_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 56),
-                hud_bg: Color32::from_rgba_unmultiplied(20, 24, 32, 214),
-                hud_fg: Color32::from_rgb(244, 248, 255),
-                toast_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 248),
-                toast_fg: Color32::from_rgb(20, 24, 34),
-                ocr_fill: Color32::from_rgba_unmultiplied(0, 118, 245, 32),
-                ocr_fill_hover: Color32::from_rgba_unmultiplied(0, 118, 245, 86),
+                accent: Color32::from_rgb(37, 122, 253),
+                accent_soft: Color32::from_rgba_unmultiplied(37, 122, 253, 26),
+                accent_indigo: Color32::from_rgb(88, 80, 236),
+                accent_indigo_soft: Color32::from_rgba_unmultiplied(88, 80, 236, 30),
+                accent_teal: Color32::from_rgb(20, 184, 166),
+                focus_ring: Color32::from_rgb(37, 122, 253),
+                badge_coral: Color32::from_rgb(244, 63, 94),
+                amber_highlight: Color32::from_rgb(217, 119, 6),
+
+                success: Color32::from_rgb(16, 163, 108),
+                success_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 26),
+                warning: Color32::from_rgb(202, 120, 4),
+                warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 28),
+                danger: Color32::from_rgb(225, 45, 57),
+                danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 24),
+
+                bezel_fill: Color32::from_rgb(18, 21, 28),
+                bezel_stroke: Color32::from_rgba_unmultiplied(15, 23, 42, 48),
+                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 236),
+                hud_fg: Color32::from_rgb(15, 23, 42),
+                toast_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 250),
+                toast_fg: Color32::from_rgb(15, 23, 42),
+                ocr_fill: Color32::from_rgba_unmultiplied(37, 122, 253, 30),
+                ocr_fill_hover: Color32::from_rgba_unmultiplied(37, 122, 253, 82),
             }
         }
     }
 
-    /// Apply Layer 2 + Layer 3 visuals and spatial tokens globally to egui.
+    pub fn card_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 5],
+            blur: 16,
+            spread: 0,
+            color: self.shadow_color,
+        }
+    }
+
+    pub fn soft_tile_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 2],
+            blur: 8,
+            spread: 0,
+            color: self.shadow_color,
+        }
+    }
+
     pub fn apply_to_egui(&self, ctx: &egui::Context, dark_mode: bool) {
         let mut visuals = if dark_mode {
             Visuals::dark()
@@ -185,27 +344,25 @@ impl MacPalette {
         };
 
         visuals.panel_fill = Color32::TRANSPARENT;
-        visuals.window_fill = self.surface_bg;
+        visuals.window_fill = self.card_bg;
         visuals.window_stroke = Stroke::new(1.0, self.border);
         visuals.window_corner_radius = CornerRadius::same(tokens::radius::CARD);
+        visuals.window_shadow = self.card_shadow();
         visuals.extreme_bg_color = self.card_bg;
         visuals.faint_bg_color = self.control_bg;
 
-        // Non-interactive surfaces & labels
         visuals.widgets.noninteractive.bg_fill = self.card_bg;
         visuals.widgets.noninteractive.weak_bg_fill = self.surface_bg;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(tokens::radius::MD);
 
-        // Default interactive controls
         visuals.widgets.inactive.bg_fill = self.control_bg;
         visuals.widgets.inactive.weak_bg_fill = self.control_bg;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(tokens::radius::MD);
 
-        // Hover state: crisp elevation & stronger hairline without layout shift
         visuals.widgets.hovered.bg_fill = self.control_hover;
         visuals.widgets.hovered.weak_bg_fill = self.control_hover;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border_strong);
@@ -213,7 +370,6 @@ impl MacPalette {
         visuals.widgets.hovered.corner_radius = CornerRadius::same(tokens::radius::MD);
         visuals.widgets.hovered.expansion = 0.0;
 
-        // Active / pressed state
         visuals.widgets.active.bg_fill = self.accent;
         visuals.widgets.active.weak_bg_fill = self.accent;
         visuals.widgets.active.bg_stroke = Stroke::new(1.0, self.focus_ring);
@@ -221,18 +377,15 @@ impl MacPalette {
         visuals.widgets.active.corner_radius = CornerRadius::same(tokens::radius::MD);
         visuals.widgets.active.expansion = 0.0;
 
-        // Open / selected menu state
         visuals.widgets.open.bg_fill = self.accent_soft;
         visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.accent);
         visuals.widgets.open.corner_radius = CornerRadius::same(tokens::radius::MD);
 
-        // Selection & keyboard focus ring
         visuals.selection.bg_fill = self.accent;
         visuals.selection.stroke = Stroke::new(1.5, self.focus_ring);
 
         ctx.set_visuals(visuals);
 
-        // Apply consistent 4/8px spacing rhythm globally
         let active_theme = if dark_mode {
             egui::Theme::Dark
         } else {
@@ -241,80 +394,682 @@ impl MacPalette {
         ctx.style_mut_of(active_theme, |style| {
             style.spacing.item_spacing = Vec2::new(tokens::space::SM, tokens::space::SM);
             style.spacing.button_padding = Vec2::new(10.0, 5.0);
-            style.spacing.interact_size = Vec2::new(36.0, 26.0);
+            style.spacing.interact_size = Vec2::new(36.0, 28.0);
             style.spacing.slider_width = 160.0;
-            style.interaction.tooltip_delay = 0.25;
+            style.interaction.tooltip_delay = 0.22;
         });
     }
 }
 
-/// Layer 3: Reusable grouped card container with consistent padding, radius, and hairline border.
+/// Crisp geometric vector icon set drawn natively with `egui::Painter` (zero emoji reliance).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiIcon {
+    Dashboard,
+    PhoneStage,
+    Usb,
+    AirPlay,
+    Ocr,
+    Keypad,
+    Sliders,
+    Sun,
+    Moon,
+    Sparkle,
+    Play,
+    Stop,
+    Home,
+    Lock,
+    Rotate,
+    AudioOn,
+    AudioMute,
+    PinTop,
+    Search,
+    ChevronLeft,
+    ChevronRight,
+    Plus,
+    Record,
+    Camera,
+    Mic,
+    Fullscreen,
+}
+
+pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let sw = (s * 0.11).clamp(1.35, 2.0);
+    let stroke = Stroke::new(sw, color);
+
+    match icon {
+        UiIcon::Dashboard => {
+            let gap = s * 0.08;
+            let cell = (s * 0.68 - gap) * 0.5;
+            let start = c - Vec2::splat(s * 0.34);
+            for row in 0..2 {
+                for col in 0..2 {
+                    let min = start + Vec2::new(col as f32 * (cell + gap), row as f32 * (cell + gap));
+                    let r = Rect::from_min_size(min, Vec2::splat(cell));
+                    if row == 0 && col == 0 {
+                        painter.rect_filled(r, CornerRadius::same(2), color);
+                    } else {
+                        painter.rect_stroke(r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+                    }
+                }
+            }
+        }
+        UiIcon::PhoneStage => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 0.48, s * 0.76));
+            painter.rect_stroke(r, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.10, r.top() + s * 0.11),
+                    Pos2::new(c.x + s * 0.10, r.top() + s * 0.11),
+                ],
+                Stroke::new(sw * 0.9, color),
+            );
+            painter.circle_filled(Pos2::new(c.x, r.bottom() - s * 0.12), sw * 0.75, color);
+        }
+        UiIcon::Usb => {
+            let top = Pos2::new(c.x, c.y - s * 0.34);
+            let bot = Pos2::new(c.x, c.y + s * 0.34);
+            painter.line_segment([top, bot], stroke);
+            painter.circle_filled(bot, sw * 1.15, color);
+            // Trident branches
+            let mid = Pos2::new(c.x, c.y + s * 0.08);
+            let left = Pos2::new(c.x - s * 0.22, c.y - s * 0.10);
+            let right = Pos2::new(c.x + s * 0.22, c.y - s * 0.04);
+            painter.line_segment([mid, left], stroke);
+            painter.circle_filled(left, sw * 0.95, color);
+            painter.line_segment([Pos2::new(c.x, c.y + s * 0.16), right], stroke);
+            painter.rect_filled(
+                Rect::from_center_size(right, Vec2::splat(sw * 1.8)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        UiIcon::AirPlay => {
+            let r = Rect::from_center_size(
+                Pos2::new(c.x, c.y - s * 0.05),
+                Vec2::new(s * 0.74, s * 0.52),
+            );
+            painter.rect_stroke(r, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            let tri = vec![
+                Pos2::new(c.x, c.y + s * 0.10),
+                Pos2::new(c.x + s * 0.19, c.y + s * 0.35),
+                Pos2::new(c.x - s * 0.19, c.y + s * 0.35),
+            ];
+            painter.add(Shape::convex_polygon(tri, color, Stroke::NONE));
+        }
+        UiIcon::Ocr => {
+            let ext = s * 0.33;
+            let arm = s * 0.15;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * ext, c.y + sy * ext);
+                painter.line_segment([corner, Pos2::new(corner.x - sx * arm, corner.y)], stroke);
+                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * arm)], stroke);
+            }
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.18, c.y - s * 0.07), Pos2::new(c.x + s * 0.18, c.y - s * 0.07)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.18, c.y + s * 0.09), Pos2::new(c.x + s * 0.10, c.y + s * 0.09)],
+                stroke,
+            );
+        }
+        UiIcon::Keypad => {
+            let step = s * 0.22;
+            for row in -1..=1 {
+                for col in -1..=1 {
+                    painter.circle_filled(
+                        Pos2::new(c.x + col as f32 * step, c.y + row as f32 * step),
+                        (sw * 0.95).max(1.5),
+                        color,
+                    );
+                }
+            }
+        }
+        UiIcon::Sliders => {
+            for (idx, knob_t) in [(-1.0f32, 0.28f32), (0.0, 0.72), (1.0, 0.42)] {
+                let y = c.y + idx * s * 0.22;
+                let x0 = c.x - s * 0.32;
+                let x1 = c.x + s * 0.32;
+                painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+                let kx = x0 + (x1 - x0) * knob_t;
+                painter.circle_filled(Pos2::new(kx, y), sw * 1.25, color);
+            }
+        }
+        UiIcon::Sun => {
+            painter.circle_stroke(c, s * 0.18, stroke);
+            for i in 0..8 {
+                let ang = (i as f32 / 8.0) * TAU;
+                let p0 = c + Vec2::angled(ang) * (s * 0.26);
+                let p1 = c + Vec2::angled(ang) * (s * 0.36);
+                painter.line_segment([p0, p1], stroke);
+            }
+        }
+        UiIcon::Moon => {
+            let mut pts = Vec::with_capacity(18);
+            let r = s * 0.30;
+            for i in 0..=14 {
+                let ang = 0.65 + (i as f32 / 14.0) * 4.3;
+                pts.push(c + Vec2::angled(ang) * r);
+            }
+            painter.add(Shape::line(pts, stroke));
+        }
+        UiIcon::Sparkle => {
+            let outer = s * 0.34;
+            let inner = s * 0.11;
+            let mut pts = Vec::with_capacity(8);
+            for i in 0..8 {
+                let ang = (i as f32 / 8.0) * TAU - std::f32::consts::FRAC_PI_2;
+                let rad = if i % 2 == 0 { outer } else { inner };
+                pts.push(c + Vec2::angled(ang) * rad);
+            }
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        UiIcon::Play => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.18, c.y - s * 0.26),
+                Pos2::new(c.x + s * 0.26, c.y),
+                Pos2::new(c.x - s * 0.18, c.y + s * 0.26),
+            ];
+            painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        UiIcon::Stop => {
+            let r = Rect::from_center_size(c, Vec2::splat(s * 0.44));
+            painter.rect_filled(r, CornerRadius::same(3), color);
+        }
+        UiIcon::Home => {
+            let roof = vec![
+                Pos2::new(c.x - s * 0.32, c.y - s * 0.02),
+                Pos2::new(c.x, c.y - s * 0.30),
+                Pos2::new(c.x + s * 0.32, c.y - s * 0.02),
+            ];
+            painter.add(Shape::line(roof, stroke));
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.22, c.y - s * 0.04),
+                Pos2::new(c.x + s * 0.22, c.y + s * 0.30),
+            );
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+        }
+        UiIcon::Lock => {
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.24, c.y - s * 0.02),
+                Pos2::new(c.x + s * 0.24, c.y + s * 0.32),
+            );
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            let mut shackle = Vec::with_capacity(11);
+            let sc = Pos2::new(c.x, c.y - s * 0.02);
+            for i in 0..=10 {
+                let ang = std::f32::consts::PI + (i as f32 / 10.0) * std::f32::consts::PI;
+                shackle.push(sc + Vec2::angled(ang) * (s * 0.15));
+            }
+            painter.add(Shape::line(shackle, stroke));
+        }
+        UiIcon::Rotate => {
+            let mut arc = Vec::with_capacity(15);
+            let r = s * 0.28;
+            for i in 0..=14 {
+                let ang = -1.2 + (i as f32 / 14.0) * 4.5;
+                arc.push(c + Vec2::angled(ang) * r);
+            }
+            if let Some(&tip) = arc.last() {
+                painter.line_segment([tip, tip + Vec2::new(-s * 0.13, -s * 0.05)], stroke);
+                painter.line_segment([tip, tip + Vec2::new(s * 0.03, -s * 0.14)], stroke);
+            }
+            painter.add(Shape::line(arc, stroke));
+        }
+        UiIcon::AudioOn | UiIcon::AudioMute => {
+            let cone = vec![
+                Pos2::new(c.x - s * 0.28, c.y - s * 0.10),
+                Pos2::new(c.x - s * 0.14, c.y - s * 0.10),
+                Pos2::new(c.x + s * 0.04, c.y - s * 0.26),
+                Pos2::new(c.x + s * 0.04, c.y + s * 0.26),
+                Pos2::new(c.x - s * 0.14, c.y + s * 0.10),
+                Pos2::new(c.x - s * 0.28, c.y + s * 0.10),
+            ];
+            painter.add(Shape::convex_polygon(cone, color, Stroke::NONE));
+            if icon == UiIcon::AudioOn {
+                let mut wave = Vec::with_capacity(9);
+                for i in 0..=8 {
+                    let ang = -0.75 + (i as f32 / 8.0) * 1.5;
+                    wave.push(Pos2::new(c.x + s * 0.06, c.y) + Vec2::angled(ang) * (s * 0.22));
+                }
+                painter.add(Shape::line(wave, stroke));
+            } else {
+                painter.line_segment(
+                    [Pos2::new(c.x + s * 0.13, c.y - s * 0.12), Pos2::new(c.x + s * 0.31, c.y + s * 0.12)],
+                    stroke,
+                );
+                painter.line_segment(
+                    [Pos2::new(c.x + s * 0.31, c.y - s * 0.12), Pos2::new(c.x + s * 0.13, c.y + s * 0.12)],
+                    stroke,
+                );
+            }
+        }
+        UiIcon::PinTop => {
+            painter.circle_stroke(Pos2::new(c.x, c.y - s * 0.10), s * 0.16, stroke);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + s * 0.06), Pos2::new(c.x, c.y + s * 0.34)],
+                stroke,
+            );
+        }
+        UiIcon::Search => {
+            let sc = Pos2::new(c.x - s * 0.05, c.y - s * 0.05);
+            painter.circle_stroke(sc, s * 0.22, stroke);
+            painter.line_segment(
+                [sc + Vec2::splat(s * 0.16), Pos2::new(c.x + s * 0.30, c.y + s * 0.30)],
+                stroke,
+            );
+        }
+        UiIcon::ChevronLeft => {
+            let pts = vec![
+                Pos2::new(c.x + s * 0.12, c.y - s * 0.24),
+                Pos2::new(c.x - s * 0.14, c.y),
+                Pos2::new(c.x + s * 0.12, c.y + s * 0.24),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        UiIcon::ChevronRight => {
+            let pts = vec![
+                Pos2::new(c.x - s * 0.12, c.y - s * 0.24),
+                Pos2::new(c.x + s * 0.14, c.y),
+                Pos2::new(c.x - s * 0.12, c.y + s * 0.24),
+            ];
+            painter.add(Shape::line(pts, stroke));
+        }
+        UiIcon::Plus => {
+            painter.line_segment(
+                [Pos2::new(c.x - s * 0.24, c.y), Pos2::new(c.x + s * 0.24, c.y)],
+                stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - s * 0.24), Pos2::new(c.x, c.y + s * 0.24)],
+                stroke,
+            );
+        }
+        UiIcon::Record => {
+            painter.circle_stroke(c, s * 0.33, stroke);
+            painter.circle_filled(c, s * 0.18, color);
+        }
+        UiIcon::Camera => {
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.34, c.y - s * 0.20),
+                Pos2::new(c.x + s * 0.12, c.y + s * 0.20),
+            );
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            let lens = vec![
+                Pos2::new(c.x + s * 0.13, c.y - s * 0.08),
+                Pos2::new(c.x + s * 0.34, c.y - s * 0.20),
+                Pos2::new(c.x + s * 0.34, c.y + s * 0.20),
+                Pos2::new(c.x + s * 0.13, c.y + s * 0.08),
+            ];
+            painter.add(Shape::closed_line(lens, stroke));
+        }
+        UiIcon::Mic => {
+            let cap = Rect::from_center_size(
+                Pos2::new(c.x, c.y - s * 0.10),
+                Vec2::new(s * 0.24, s * 0.40),
+            );
+            painter.rect_stroke(cap, CornerRadius::same(4), stroke, StrokeKind::Inside);
+            let mut stand = Vec::with_capacity(11);
+            let sc = Pos2::new(c.x, c.y - s * 0.02);
+            for i in 0..=10 {
+                let ang = (i as f32 / 10.0) * std::f32::consts::PI;
+                stand.push(sc + Vec2::angled(ang) * (s * 0.23));
+            }
+            painter.add(Shape::line(stand, stroke));
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + s * 0.21), Pos2::new(c.x, c.y + s * 0.34)],
+                stroke,
+            );
+        }
+        UiIcon::Fullscreen => {
+            let ext = s * 0.32;
+            let arm = s * 0.15;
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = Pos2::new(c.x + sx * ext, c.y + sy * ext);
+                painter.line_segment([corner, Pos2::new(corner.x - sx * arm, corner.y)], stroke);
+                painter.line_segment([corner, Pos2::new(corner.x, corner.y - sy * arm)], stroke);
+            }
+        }
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
+        (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
+        (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
+        (a.a() as f32 * inv + b.a() as f32 * t).round() as u8,
+    )
+}
+
+/// Paints a smooth 4-corner bilinear gradient rounded rectangle on the GPU (`wgpu` triangle fan).
+pub fn paint_gradient_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    tl: Color32,
+    tr: Color32,
+    bl: Color32,
+    br: Color32,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let corners = [
+        (
+            Pos2::new(rect.right() - r, rect.top() + r),
+            -std::f32::consts::FRAC_PI_2,
+            0.0,
+        ),
+        (
+            Pos2::new(rect.right() - r, rect.bottom() - r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            Pos2::new(rect.left() + r, rect.bottom() - r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+        (
+            Pos2::new(rect.left() + r, rect.top() + r),
+            std::f32::consts::PI,
+            1.5 * std::f32::consts::PI,
+        ),
+    ];
+
+    let sample_color = |p: Pos2| -> Color32 {
+        let u = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let top = lerp_color(tl, tr, u);
+        let bot = lerp_color(bl, br, u);
+        lerp_color(top, bot, v)
+    };
+
+    let mut mesh = Mesh::default();
+    let center = rect.center();
+    mesh.colored_vertex(center, sample_color(center));
+
+    const STEPS: usize = 6;
+    let mut ring_count = 0u32;
+    for (cc, a0, a1) in corners {
+        for i in 0..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let ang = a0 + (a1 - a0) * t;
+            let p = cc + Vec2::angled(ang) * r;
+            mesh.colored_vertex(p, sample_color(p));
+            ring_count += 1;
+        }
+    }
+
+    for i in 0..ring_count {
+        let v1 = 1 + i;
+        let v2 = 1 + ((i + 1) % ring_count);
+        mesh.add_triangle(0, v1, v2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Decorative concentric periwinkle/sky arcs inside the top Dashboard Hero Banner.
+pub fn paint_hero_waves(painter: &egui::Painter, rect: Rect, wave_a: Color32, wave_b: Color32) {
+    let clipped = painter.with_clip_rect(rect);
+    let origin_a = Pos2::new(rect.right() - rect.width() * 0.22, rect.bottom() + 18.0);
+    let origin_b = Pos2::new(rect.right() - 28.0, rect.top() + 16.0);
+
+    for i in 0..7 {
+        let rad = 52.0 + i as f32 * 22.0;
+        clipped.circle_stroke(origin_a, rad, Stroke::new(1.6, wave_a));
+    }
+    for i in 0..5 {
+        let rad = 36.0 + i as f32 * 20.0;
+        clipped.circle_stroke(origin_b, rad, Stroke::new(1.5, wave_b));
+    }
+}
+
+/// Smooth spline curve + soft vertical gradient area fill (Framer / Bento analytics aesthetic).
+pub fn paint_area_sparkline(
+    painter: &egui::Painter,
+    rect: Rect,
+    samples: &[f32],
+    max_val: f32,
+    line_col: Color32,
+    fill_top: Color32,
+) {
+    if samples.len() < 2 || rect.width() < 12.0 || rect.height() < 12.0 {
+        return;
+    }
+    let max_v = max_val.max(1.0);
+    let pad_y = 6.0;
+    let top_y = rect.top() + pad_y;
+    let bot_y = rect.bottom() - 2.0;
+    let usable_h = (bot_y - top_y).max(8.0);
+
+    // Subtle horizontal grid hairlines
+    for frac in [0.25f32, 0.60, 0.95] {
+        let gy = top_y + usable_h * frac;
+        painter.line_segment(
+            [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
+            Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 34)),
+        );
+    }
+
+    let raw_pts: Vec<Pos2> = samples
+        .iter()
+        .enumerate()
+        .map(|(idx, &v)| {
+            let t = idx as f32 / (samples.len() - 1) as f32;
+            let norm = (v / max_v).clamp(0.04, 1.0);
+            Pos2::new(rect.left() + t * rect.width(), bot_y - norm * usable_h)
+        })
+        .collect();
+
+    // Smooth Catmull-Rom / cosine subdivision between consecutive samples
+    let mut smooth = Vec::with_capacity(raw_pts.len() * 4);
+    for pair in raw_pts.windows(2) {
+        let p0 = pair[0];
+        let p1 = pair[1];
+        for step in 0..4 {
+            let t = step as f32 / 4.0;
+            let st = (1.0 - (t * std::f32::consts::PI).cos()) * 0.5;
+            smooth.push(Pos2::new(
+                p0.x + (p1.x - p0.x) * t,
+                p0.y + (p1.y - p0.y) * st,
+            ));
+        }
+    }
+    if let Some(&last) = raw_pts.last() {
+        smooth.push(last);
+    }
+
+    // Vertical gradient mesh fill under the curve
+    let mut mesh = Mesh::default();
+    let clear = Color32::from_rgba_unmultiplied(fill_top.r(), fill_top.g(), fill_top.b(), 0);
+    for (i, &p) in smooth.iter().enumerate() {
+        let top_idx = (i * 2) as u32;
+        mesh.colored_vertex(p, fill_top);
+        mesh.colored_vertex(Pos2::new(p.x, bot_y), clear);
+        if i > 0 {
+            let prev_top = top_idx - 2;
+            let prev_bot = top_idx - 1;
+            mesh.add_triangle(prev_top, top_idx, prev_bot);
+            mesh.add_triangle(top_idx, top_idx + 1, prev_bot);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::line(smooth.clone(), Stroke::new(2.2, line_col)));
+
+    if let Some(&tip) = smooth.last() {
+        painter.circle_filled(tip, 4.2, Color32::WHITE);
+        painter.circle_stroke(tip, 4.2, Stroke::new(2.0, line_col));
+    }
+}
+
+/// Multi-segment rounded-cap donut chart (Royal Blue + Mint Teal on soft track).
+pub fn paint_donut_ring(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    thickness: f32,
+    primary_frac: f32,
+    secondary_frac: f32,
+    primary_col: Color32,
+    secondary_col: Color32,
+    track_col: Color32,
+) {
+    painter.circle_stroke(center, radius, Stroke::new(thickness, track_col));
+
+    let draw_arc = |start_frac: f32, sweep_frac: f32, col: Color32| {
+        let sweep = sweep_frac.clamp(0.0, 1.0);
+        if sweep <= 0.01 {
+            return;
+        }
+        let steps = ((sweep * 44.0).ceil() as usize).max(6);
+        let a0 = -std::f32::consts::FRAC_PI_2 + start_frac * TAU;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let ang = a0 + (i as f32 / steps as f32) * sweep * TAU;
+            pts.push(center + Vec2::angled(ang) * radius);
+        }
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            painter.circle_filled(first, thickness * 0.5, col);
+            painter.circle_filled(last, thickness * 0.5, col);
+        }
+        painter.add(Shape::line(pts, Stroke::new(thickness, col)));
+    };
+
+    let p = primary_frac.clamp(0.0, 0.92);
+    let s = secondary_frac.clamp(0.0, (0.94 - p).max(0.0));
+    draw_arc(0.0, p, primary_col);
+    if s > 0.02 {
+        draw_arc(p + 0.03, s, secondary_col);
+    }
+}
+
+/// Paints an elevated Ceramic card background with soft ambient drop shadow + crisp 1px border.
+pub fn paint_card_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: u8,
+    fill: Color32,
+    border: Color32,
+    shadow: Shadow,
+) {
+    let cr = CornerRadius::same(radius);
+    painter.add(shadow.as_shape(rect, cr));
+    painter.rect_filled(rect, cr, fill);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
+}
+
+/// Paints an elevated Pastel/Hero Gradient card background with soft ambient drop shadow + crisp 1px border.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_gradient_card_surface(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: u8,
+    tl: Color32,
+    tr: Color32,
+    bl: Color32,
+    br: Color32,
+    border: Color32,
+    shadow: Shadow,
+) {
+    let cr = CornerRadius::same(radius);
+    painter.add(shadow.as_shape(rect, cr));
+    paint_gradient_rounded_rect(painter, rect, radius as f32, tl, tr, bl, br);
+    painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
+}
+
+/// Layer 3: Ceramic elevated card with soft ambient drop shadow, guaranteed top-down vertical flow,
+/// and optional eyebrow heading.
 pub fn section_card(
     ui: &mut Ui,
     palette: &MacPalette,
     title: Option<&str>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
+    let outer_w = ui.available_width();
+    let inner_w = (outer_w - tokens::space::LG * 2.0).max(60.0);
     Frame::new()
         .fill(palette.card_bg)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(tokens::radius::LG))
-        .inner_margin(Margin::same(tokens::space::MD as i8))
+        .shadow(palette.card_shadow())
+        .corner_radius(CornerRadius::same(tokens::radius::CARD))
+        .inner_margin(Margin::same(tokens::space::LG as i8))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            if let Some(heading) = title {
+            ui.allocate_ui_with_layout(
+                Vec2::new(inner_w, 0.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(inner_w);
+                    if let Some(heading) = title {
+                        ui.label(semibold(
+                            heading,
+                            tokens::text::CAPTION,
+                            palette.text_secondary,
+                        ));
+                        ui.add_space(tokens::space::SM);
+                    }
+                    add_contents(ui);
+                },
+            );
+        });
+}
+
+/// Consistent panel header with optional close button (used when shown as a side inspector).
+pub fn drawer_header(
+    ui: &mut Ui,
+    palette: &MacPalette,
+    title: &str,
+    subtitle: &str,
+    show_close: bool,
+    on_close: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(semibold(title, tokens::text::TITLE, palette.text_primary));
+            if !subtitle.is_empty() {
                 ui.label(
-                    RichText::new(heading)
+                    RichText::new(subtitle)
                         .size(tokens::text::CAPTION)
-                        .strong()
                         .color(palette.text_secondary),
                 );
-                ui.add_space(tokens::space::XS);
             }
-            add_contents(ui);
         });
-}
-
-/// Layer 3: Consistent drawer header with title and close button.
-pub fn drawer_header(ui: &mut Ui, palette: &MacPalette, title: &str, on_close: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(title)
-                .size(tokens::text::TITLE)
-                .strong()
-                .color(palette.text_primary),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close_btn = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("×")
-                            .size(14.0)
-                            .strong()
-                            .color(palette.text_secondary),
+        if show_close {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let close_btn = ui
+                    .add(
+                        egui::Button::new(semibold("×", 14.0, palette.text_secondary))
+                            .fill(palette.control_bg)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(tokens::radius::SM))
+                            .min_size(Vec2::new(28.0, 28.0)),
                     )
-                    .fill(palette.control_bg)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(tokens::radius::SM))
-                    .min_size(Vec2::new(24.0, 24.0)),
-                )
-                .on_hover_text("Close panel (Esc)");
-            if close_btn.clicked() {
-                *on_close = true;
-            }
-        });
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Back to stage (Esc)");
+                if close_btn.clicked() {
+                    *on_close = true;
+                }
+            });
+        }
     });
-    ui.add_space(tokens::space::SM);
+    ui.add_space(tokens::space::MD);
 }
 
-/// Layer 3: Segmented option button with clear selected/unselected visual states.
+/// Segmented option pill with Royal Blue active state.
 pub fn segment_button(
     ui: &mut Ui,
     label: &str,
     selected: bool,
     palette: &MacPalette,
     min_w: f32,
-) -> egui::Response {
+) -> Response {
     let (fill, stroke, text_col) = if selected {
         (
             palette.accent,
@@ -329,15 +1084,175 @@ pub fn segment_button(
         )
     };
     ui.add(
-        egui::Button::new(RichText::new(label).size(tokens::text::BODY).strong().color(text_col))
+        egui::Button::new(semibold(label, tokens::text::BODY, text_col))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(tokens::radius::MD))
-            .min_size(Vec2::new(min_w, 26.0)),
+            .min_size(Vec2::new(min_w, 28.0)),
     )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Layer 3: Status pill badge combining dot + text (never color-only).
+/// High-contrast Obsidian Ink pill CTA button (inspired by Framer black action pills).
+pub fn ink_pill_button(ui: &mut Ui, label: &str, palette: &MacPalette, min_size: Vec2) -> Response {
+    ui.add(
+        egui::Button::new(semibold(label, tokens::text::BODY, palette.ink_fg))
+            .fill(palette.ink_bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(tokens::radius::PILL))
+            .min_size(min_size),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Clean ceramic rounded-square icon tile button with active Royal Blue / soft elevation.
+pub fn icon_tile_button(
+    ui: &mut Ui,
+    icon: UiIcon,
+    active: bool,
+    enabled: bool,
+    palette: &MacPalette,
+    size: f32,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        Vec2::splat(size),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let fill = if !enabled {
+        palette.surface_bg
+    } else if active {
+        palette.accent
+    } else if resp.hovered() {
+        palette.control_hover
+    } else {
+        palette.card_bg
+    };
+
+    let stroke = if active && enabled {
+        Stroke::new(1.0, palette.accent)
+    } else {
+        Stroke::new(1.0, palette.border_strong)
+    };
+
+    let icon_col = if !enabled {
+        palette.text_muted
+    } else if active {
+        Color32::WHITE
+    } else {
+        palette.text_primary
+    };
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(tokens::radius::MD), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(tokens::radius::MD),
+        stroke,
+        StrokeKind::Inside,
+    );
+    paint_icon(ui.painter(), rect.shrink(size * 0.23), icon, icon_col);
+
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::NotAllowed)
+    }
+}
+
+/// Tactile Soft-UI Capsule Slider: deep obsidian track + elevated white progress bar + crisp circular knob.
+pub fn tactile_pill_slider(
+    ui: &mut Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    enabled: bool,
+    palette: &MacPalette,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(0.0001);
+
+    let desired = Vec2::new(ui.available_width().max(110.0), 26.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        desired,
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    let mut changed = false;
+    if enabled && (resp.dragged() || resp.clicked()) {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let pad = 11.0;
+            let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0).max(1.0))
+                .clamp(0.0, 1.0);
+            let next = min + t * span;
+            if (next - *value).abs() > 0.001 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    let t = ((*value - min) / span).clamp(0.0, 1.0);
+    let track_h = 16.0;
+    let track_rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), track_h));
+    let track_col = if !enabled {
+        palette.control_bg
+    } else if palette.dark_mode {
+        Color32::from_rgb(13, 17, 26)
+    } else {
+        Color32::from_rgb(20, 26, 38)
+    };
+
+    ui.painter()
+        .rect_filled(track_rect, CornerRadius::same(8), track_col);
+
+    let pad = 10.0;
+    let knob_x = track_rect.left() + pad + t * (track_rect.width() - pad * 2.0).max(0.0);
+
+    let fill_col = if !enabled {
+        palette.text_muted
+    } else if palette.dark_mode {
+        palette.accent
+    } else {
+        Color32::WHITE
+    };
+    let fill_rect = Rect::from_min_max(
+        Pos2::new(track_rect.left() + 2.0, track_rect.top() + 2.0),
+        Pos2::new(knob_x.max(track_rect.left() + 10.0), track_rect.bottom() - 2.0),
+    );
+    ui.painter()
+        .rect_filled(fill_rect, CornerRadius::same(6), fill_col);
+
+    let knob_center = Pos2::new(knob_x, track_rect.center().y);
+    ui.painter().circle_filled(
+        knob_center + Vec2::new(0.0, 1.5),
+        9.5,
+        Color32::from_black_alpha(38),
+    );
+    ui.painter()
+        .circle_filled(knob_center, 9.0, Color32::WHITE);
+    ui.painter().circle_stroke(
+        knob_center,
+        9.0,
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(15, 23, 42, 36)),
+    );
+
+    if enabled {
+        let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    changed
+}
+
+/// Status pill badge combining left-aligned colored indicator dot + semibold caption text.
+/// Drawn atomically so `right_to_left` parent headers never invert the dot/label order.
 pub fn status_badge(
     ui: &mut Ui,
     label: &str,
@@ -345,22 +1260,28 @@ pub fn status_badge(
     bg_color: Color32,
     border_color: Color32,
 ) {
-    Frame::new()
-        .fill(bg_color)
-        .stroke(Stroke::new(1.0, border_color))
-        .corner_radius(CornerRadius::same(tokens::radius::PILL))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 3.2, dot_color);
-                ui.label(
-                    RichText::new(label)
-                        .size(tokens::text::CAPTION)
-                        .strong()
-                        .color(dot_color),
-                );
-            });
-        });
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::new(tokens::text::MICRO, semibold_family()),
+        dot_color,
+    );
+    let desired = Vec2::new(galley.size().x + 28.0, 24.0);
+    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
+    let cr = CornerRadius::same(tokens::radius::PILL);
+    ui.painter().rect_filled(rect, cr, bg_color);
+    ui.painter()
+        .rect_stroke(rect, cr, Stroke::new(1.0, border_color), StrokeKind::Inside);
+    ui.painter().circle_filled(
+        Pos2::new(rect.left() + 10.5, rect.center().y),
+        3.4,
+        dot_color,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.left() + 18.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        dot_color,
+    );
 }

@@ -42,9 +42,9 @@ pub fn apply_window_effects(frame: &eframe::Frame, style: GlassStyle, dark_mode:
     match style {
         GlassStyle::FrostedAcrylic => {
             let tint = if dark_mode {
-                Some((18, 20, 26, 155))
+                Some((15, 19, 28, 175))
             } else {
-                Some((244, 246, 250, 175))
+                Some((238, 243, 252, 185))
             };
             let _ = apply_acrylic(frame, tint);
         }
@@ -52,9 +52,9 @@ pub fn apply_window_effects(frame: &eframe::Frame, style: GlassStyle, dark_mode:
             if apply_mica(frame, Some(dark_mode)).is_err() {
                 // Windows 10 fallback when Mica is unavailable: use Acrylic
                 let tint = if dark_mode {
-                    Some((18, 20, 26, 155))
+                    Some((15, 19, 28, 175))
                 } else {
-                    Some((244, 246, 250, 175))
+                    Some((238, 243, 252, 185))
                 };
                 let _ = apply_acrylic(frame, tint);
             }
@@ -65,3 +65,17 @@ pub fn apply_window_effects(frame: &eframe::Frame, style: GlassStyle, dark_mode:
 
 #[cfg(not(windows))]
 pub fn apply_window_effects(_frame: &eframe::Frame, _style: GlassStyle, _dark_mode: bool) {}
+
+/// Gently asks the Windows kernel memory manager to reclaim transient working-set pages
+/// (such as one-time font parsing, shader compilation, or freed video buffers) without
+/// hurting active hot pages.
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}

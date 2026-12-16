@@ -6,6 +6,8 @@ mod audio;
 mod backend;
 mod ncm_net;
 mod ocr;
+mod playfair;
+mod playfair_tables;
 mod recorder;
 mod state;
 mod ui;

@@ -130,6 +130,8 @@ pub(crate) fn native_retina_max_dim_for_product_type(product_type: &str) -> u32 
 struct AirPlaySessionCrypto {
     srp_shared_key: Option<Vec<u8>>,
     verify_shared_key: Option<[u8; 32]>,
+    fp_m3: Option<[u8; 164]>,
+    fp_aes_key: Option<[u8; 16]>,
     shk_screen: Option<[u8; 32]>,
     shk_audio: Option<[u8; 32]>,
     aes_key: Option<[u8; 16]>,
@@ -149,6 +151,8 @@ impl Default for AirPlaySessionCrypto {
         Self {
             srp_shared_key: None,
             verify_shared_key: None,
+            fp_m3: None,
+            fp_aes_key: None,
             shk_screen: None,
             shk_audio: None,
             aes_key: None,
@@ -1064,6 +1068,7 @@ where
 {
     crypto.lock().peer_ip = Some(peer.ip());
     let mut pairing = RtspConnectionPairingState::new(service_name, mac);
+    let mut playfair = crate::playfair::PlayFairSession::new();
     let mut hap_cipher: Option<RtspControlCipher> = None;
     let mut pending_hap_key: Option<Vec<u8>> = None;
 
@@ -1169,15 +1174,13 @@ where
                     ("200 OK", Some("application/octet-stream"), out)
                 }
                 ("POST", "/fp-setup") | ("POST", "/fp-setup2") => {
-                    let resp = if body.len() >= 16 {
-                        let mut out = vec![0u8; 142];
-                        out[0..4].copy_from_slice(b"FPLY");
-                        out[4] = 3;
-                        out[5] = 1;
-                        out[6] = 2;
+                    let resp = if let Some(out) = playfair.handle_fp_setup(&body) {
+                        if let Some(m3) = playfair.m3 {
+                            crypto.lock().fp_m3 = Some(m3);
+                        }
                         out
                     } else {
-                        vec![0u8; 32]
+                        Vec::new()
                     };
                     ("200 OK", Some("application/octet-stream"), resp)
                 }
@@ -1297,6 +1300,9 @@ fn process_setup_request(
             iv.copy_from_slice(eiv);
             guard.aes_iv = Some(iv);
         }
+        if let Some(ekey) = req.get("ekey").and_then(|v| v.as_data()) {
+            apply_fairplay_ekey(ekey, &mut guard);
+        }
         if let Some(shk) = req.get("shk").and_then(|v| v.as_data())
             && shk.len() == 32
         {
@@ -1317,6 +1323,16 @@ fn process_setup_request(
                     .and_then(|v| v.as_unsigned_integer())
                     .unwrap_or(0);
 
+                if let Some(eiv) = sd.get("eiv").and_then(|v| v.as_data())
+                    && eiv.len() == 16
+                {
+                    let mut iv = [0u8; 16];
+                    iv.copy_from_slice(eiv);
+                    guard.aes_iv = Some(iv);
+                }
+                if let Some(ekey) = sd.get("ekey").and_then(|v| v.as_data()) {
+                    apply_fairplay_ekey(ekey, &mut guard);
+                }
                 if let Some(shk) = sd.get("shk").and_then(|v| v.as_data())
                     && shk.len() == 32
                 {
@@ -1731,10 +1747,29 @@ impl LockedScreenCipher {
         let sid = state.stream_connection_id;
         let mut aes_candidates: Vec<([u8; 16], [u8; 16])> = Vec::new();
 
-        // 1. Legacy / FairPlay / Shared-key derived AirPlayStreamKey + AirPlayStreamIV
-        if let (Some(k), Some(iv)) = (state.aes_key, state.aes_iv) {
-            aes_candidates.push(derive_airplay_mirror_key(&k, &iv, sid));
-            aes_candidates.push((k, iv));
+        // 1. FairPlay v3 / Legacy / Shared-key derived AirPlayStreamKey + AirPlayStreamIV
+        // Note: In AirPlay Mirroring (FairPlay v3), BOTH AirPlayStreamKey and AirPlayStreamIV
+        // hash the 16-byte eaes_key (`(&k, &k)`), NOT `eiv`!
+        if let Some(k) = state.aes_key {
+            aes_candidates.push(derive_airplay_mirror_key(&k, &k, sid));
+            if let Some(iv) = state.aes_iv {
+                aes_candidates.push(derive_airplay_mirror_key(&k, &iv, sid));
+                aes_candidates.push((k, iv));
+            }
+        }
+        if let Some(fp_k) = state.fp_aes_key {
+            if let Some(vk) = state.verify_shared_key {
+                let eaes = derive_fairplay_eaes_key(&fp_k, &vk);
+                aes_candidates.push(derive_airplay_mirror_key(&eaes, &eaes, sid));
+                if let Some(iv) = state.aes_iv {
+                    aes_candidates.push(derive_airplay_mirror_key(&eaes, &iv, sid));
+                }
+            }
+            aes_candidates.push(derive_airplay_mirror_key(&fp_k, &fp_k, sid));
+            if let Some(iv) = state.aes_iv {
+                aes_candidates.push(derive_airplay_mirror_key(&fp_k, &iv, sid));
+                aes_candidates.push((fp_k, iv));
+            }
         }
         if let Some(shk) = state.shk_screen {
             let mut k16 = [0u8; 16];
@@ -2362,15 +2397,25 @@ fn decrypt_airplay_audio_rtp(pkt: &[u8], state: &AirPlaySessionCrypto) -> Option
         }
     }
 
-    // 2. Legacy AES-128-CBC RTP audio (blocks of 16 bytes, trailing <16 remainder unencrypted)
-    if let (Some(k), Some(iv)) = (state.aes_key, state.aes_iv) {
+    // 2. FairPlay / Legacy AES-128-CBC RTP audio (blocks of 16 bytes, trailing <16 remainder unencrypted)
+    let cbc_key = state
+        .fp_aes_key
+        .map(|fp_k| {
+            if let Some(vk) = state.verify_shared_key {
+                derive_fairplay_eaes_key(&fp_k, &vk)
+            } else {
+                fp_k
+            }
+        })
+        .or(state.aes_key);
+    if let (Some(k), Some(iv)) = (cbc_key, state.aes_iv) {
         let mut out = body.to_vec();
         let aligned = (out.len() / 16) * 16;
         if aligned >= 16 {
-            let dec = Aes128CbcDec::new(&k.into(), &iv.into());
+            let mut dec = Aes128CbcDec::new(&k.into(), &iv.into());
             for blk in out[..aligned].chunks_exact_mut(16) {
                 let arr: &mut aes::cipher::generic_array::GenericArray<u8, _> = blk.into();
-                let _ = dec.clone().decrypt_block_mut(arr);
+                dec.decrypt_block_mut(arr);
             }
         }
         return Some(out);
@@ -2604,6 +2649,36 @@ pub(crate) fn build_airplay_info_plist(mac: &str, name: &str, max_dim: u32) -> V
     out
 }
 
+fn derive_fairplay_eaes_key(fp_aes_key: &[u8; 16], verify_shared_key: &[u8; 32]) -> [u8; 16] {
+    let mut h = Sha512::new();
+    h.update(fp_aes_key);
+    h.update(verify_shared_key);
+    let digest = h.finalize();
+    let mut eaes = [0u8; 16];
+    eaes.copy_from_slice(&digest[..16]);
+    eaes
+}
+
+fn apply_fairplay_ekey(ekey: &[u8], guard: &mut AirPlaySessionCrypto) {
+    if ekey.len() >= 72
+        && let Some(m3) = guard.fp_m3
+    {
+        let mut ct = [0u8; 72];
+        ct.copy_from_slice(&ekey[..72]);
+        let fp_key = crate::playfair::playfair_decrypt(&m3, &ct);
+        guard.fp_aes_key = Some(fp_key);
+        if let Some(vk) = guard.verify_shared_key {
+            guard.aes_key = Some(derive_fairplay_eaes_key(&fp_key, &vk));
+        } else {
+            guard.aes_key = Some(fp_key);
+        }
+    } else if ekey.len() == 16 {
+        let mut k = [0u8; 16];
+        k.copy_from_slice(ekey);
+        guard.aes_key = Some(k);
+    }
+}
+
 fn derive_airplay_mirror_key(
     aes_key: &[u8; 16],
     aes_iv: &[u8; 16],
@@ -2793,5 +2868,131 @@ mod tests {
         assert_eq!(f1_enc, f1_plain);
         assert!(locked.decrypt_next(&hdr, &mut f2_enc, 4));
         assert_eq!(f2_enc, f2_plain);
+    }
+
+    #[test]
+    fn test_fairplay_v3_end_to_end_setup_video_and_cbc_audio() {
+        use cbc::cipher::{BlockEncryptMut, KeyIvInit as CbcEncKeyIvInit};
+        type Aes128CbcEnc = cbc::Encryptor<Aes128>;
+
+        let crypto = Mutex::new(AirPlaySessionCrypto::default());
+        let (ev_tx, _ev_rx) = crossbeam_channel::unbounded();
+        let mut pf_sess = crate::playfair::PlayFairSession::new();
+
+        // 1. FairPlay /fp-setup M1 (mode 3) -> 142B M2
+        let mut m1 = [0u8; 16];
+        m1[0..4].copy_from_slice(b"FPLY");
+        m1[4..8].copy_from_slice(&[0x03, 0x01, 0x01, 0x00]);
+        m1[14] = 3;
+        let m2 = pf_sess.handle_fp_setup(&m1).expect("M2");
+        assert_eq!(m2.len(), 142);
+
+        // 2. FairPlay /fp-setup M3 (164B) -> 32B M4, saved into AirPlaySessionCrypto
+        let mut m3 = [0u8; 164];
+        m3[0..12].copy_from_slice(b"FPLY\x03\x01\x03\x00\x00\x00\x00\x94");
+        m3[12] = 3;
+        for (i, b) in m3[13..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(29).wrapping_add(11);
+        }
+        let m4 = pf_sess.handle_fp_setup(&m3).expect("M4");
+        assert_eq!(m4.len(), 32);
+        assert_eq!(&m4[12..32], &m3[144..164]);
+        crypto.lock().fp_m3 = pf_sess.m3;
+
+        // Simulate prior /pair-verify ECDH shared secret (32 bytes)
+        let verify_vk = [0x5Au8; 32];
+        crypto.lock().verify_shared_key = Some(verify_vk);
+
+        // 3. Phase 1 SETUP with 72B FairPlay `ekey` + 16B `eiv`
+        let mut ekey = [0u8; 72];
+        for (i, b) in ekey.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(13).wrapping_add(7);
+        }
+        let eiv = [0x3Cu8; 16];
+
+        let expected_fp_key = crate::playfair::playfair_decrypt(&m3, &ekey);
+        let expected_eaes = derive_fairplay_eaes_key(&expected_fp_key, &verify_vk);
+
+        let mut setup1 = plist::Dictionary::new();
+        setup1.insert("ekey".into(), plist::Value::Data(ekey.to_vec()));
+        setup1.insert("eiv".into(), plist::Value::Data(eiv.to_vec()));
+        setup1.insert("timingPort".into(), plist::Value::Integer(51234u64.into()));
+        let mut setup1_bytes = Vec::new();
+        plist::to_writer_binary(&mut setup1_bytes, &plist::Value::Dictionary(setup1)).unwrap();
+
+        let peer: SocketAddr = "192.168.252.2:55100".parse().unwrap();
+        let _ = process_setup_request(&setup1_bytes, peer, true, &crypto, &ev_tx);
+
+        // 4. Phase 2 SETUP for video stream (type=110) and audio stream (type=96)
+        let sid = 0x1122_3344_5566_7788u64;
+        let mut s_vid = plist::Dictionary::new();
+        s_vid.insert("type".into(), plist::Value::Integer(110u64.into()));
+        s_vid.insert("streamConnectionID".into(), plist::Value::Integer(sid.into()));
+        let mut s_aud = plist::Dictionary::new();
+        s_aud.insert("type".into(), plist::Value::Integer(96u64.into()));
+        s_aud.insert("ct".into(), plist::Value::Integer(1u64.into()));
+        s_aud.insert("sr".into(), plist::Value::Integer(48_000u64.into()));
+
+        let mut setup2 = plist::Dictionary::new();
+        setup2.insert(
+            "streams".into(),
+            plist::Value::Array(vec![
+                plist::Value::Dictionary(s_vid),
+                plist::Value::Dictionary(s_aud),
+            ]),
+        );
+        let mut setup2_bytes = Vec::new();
+        plist::to_writer_binary(&mut setup2_bytes, &plist::Value::Dictionary(setup2)).unwrap();
+        let _ = process_setup_request(&setup2_bytes, peer, true, &crypto, &ev_tx);
+
+        let snap = crypto.lock().clone();
+        assert_eq!(snap.fp_aes_key, Some(expected_fp_key));
+        assert_eq!(snap.aes_key, Some(expected_eaes));
+        assert_eq!(snap.aes_iv, Some(eiv));
+        assert_eq!(snap.stream_connection_id, sid);
+
+        // 5. Verify FairPlay v3 video decryption (:7100) where BOTH AirPlayStreamKey and AirPlayStreamIV hash `eaes`!
+        let (v_key, v_iv) = derive_airplay_mirror_key(&expected_eaes, &expected_eaes, sid);
+        let mut v_enc = Aes128Ctr::new(&v_key.into(), &v_iv.into());
+        let mut vf1_plain = vec![0, 0, 0, 17, 0x65, 0x88]; // H.264 IDR NAL (type 5)
+        vf1_plain.extend_from_slice(&[0x42; 15]);
+        let mut vf1_ct = vf1_plain.clone();
+        v_enc.apply_keystream(&mut vf1_ct);
+
+        let vf2_plain = vec![0, 0, 0, 9, 0x41, 0x9A, 1, 2, 3, 4, 5, 6, 7]; // H.264 non-IDR (type 1), unpadded stream
+        let mut vf2_ct = vf2_plain.clone();
+        v_enc.apply_keystream(&mut vf2_ct);
+
+        let hdr = [0u8; 128];
+        let mut v_cipher =
+            LockedScreenCipher::autodetect_and_decrypt(&snap, &hdr, &mut vf1_ct, 4)
+                .expect("FairPlay v3 video cipher lock");
+        assert_eq!(vf1_ct, vf1_plain);
+        assert!(v_cipher.decrypt_next(&hdr, &mut vf2_ct, 4));
+        assert_eq!(vf2_ct, vf2_plain);
+
+        // 6. Verify multi-block chained AES-128-CBC RTP audio decryption (:7010) + unencrypted trailing remainder
+        let mut audio_plain = Vec::with_capacity(53);
+        for i in 0..53u8 {
+            audio_plain.push(i.wrapping_mul(19).wrapping_add(3));
+        }
+        let mut audio_ct = audio_plain.clone();
+        let mut cbc_enc = Aes128CbcEnc::new(&expected_eaes.into(), &eiv.into());
+        for blk in audio_ct[..48].chunks_exact_mut(16) {
+            let arr: &mut aes::cipher::generic_array::GenericArray<u8, _> = blk.into();
+            cbc_enc.encrypt_block_mut(arr);
+        }
+        assert_ne!(&audio_ct[..48], &audio_plain[..48]);
+        assert_eq!(&audio_ct[48..], &audio_plain[48..]);
+
+        let mut rtp_pkt = vec![0x80, 0x60, 0x00, 0x01, 0, 0, 0, 160, 0x12, 0x34, 0x56, 0x78];
+        rtp_pkt.extend_from_slice(&audio_ct);
+
+        let dec_audio =
+            decrypt_airplay_audio_rtp(&rtp_pkt, &snap).expect("decrypt FairPlay CBC audio");
+        assert_eq!(
+            dec_audio, audio_plain,
+            "Multi-block AES-128-CBC chaining must recover all 3 blocks + 5-byte tail!"
+        );
     }
 }

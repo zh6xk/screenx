@@ -153,6 +153,7 @@ type FnUsbClaimInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnUsbReleaseInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnUsbSetAltInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnUsbClearHalt = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
+type FnUsbResetEp = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
 type FnUsbControlMsg =
     unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int, *mut u8, c_int, c_int) -> c_int;
 type FnUsbBulkWrite =
@@ -180,6 +181,7 @@ pub(crate) struct LibUsb0 {
     pub(crate) usb_set_altinterface: FnUsbSetAltInterface,
     #[allow(dead_code)]
     pub(crate) usb_clear_halt: FnUsbClearHalt,
+    pub(crate) usb_resetep: FnUsbResetEp,
     pub(crate) usb_control_msg: FnUsbControlMsg,
     pub(crate) usb_bulk_write: FnUsbBulkWrite,
     pub(crate) usb_bulk_read: FnUsbBulkRead,
@@ -232,6 +234,8 @@ pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
             .map_err(|e| e.to_string())?;
         let usb_clear_halt: FnUsbClearHalt =
             *lib.get(b"usb_clear_halt\0").map_err(|e| e.to_string())?;
+        let usb_resetep: FnUsbResetEp =
+            *lib.get(b"usb_resetep\0").map_err(|e| e.to_string())?;
         let usb_control_msg: FnUsbControlMsg =
             *lib.get(b"usb_control_msg\0").map_err(|e| e.to_string())?;
         let usb_bulk_write: FnUsbBulkWrite =
@@ -261,6 +265,7 @@ pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
             usb_release_interface,
             usb_set_altinterface,
             usb_clear_halt,
+            usb_resetep,
             usb_control_msg,
             usb_bulk_write,
             usb_bulk_read,
@@ -307,6 +312,7 @@ struct QtInterfaceSpec {
     alt_setting: u8,
     ep_in: u8,
     ep_out: u8,
+    max_packet_size: u16,
     mux_iface: Option<MuxInterfaceSpec>,
 }
 
@@ -458,6 +464,7 @@ unsafe fn probe_live_usb_descriptors(
                         alt_setting: alt_num,
                         ep_in: i,
                         ep_out: o,
+                        max_packet_size: if mps > 0 { mps } else { 512 },
                         mux_iface: None,
                     });
                 }
@@ -681,6 +688,7 @@ fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<Disco
                                             ptr::addr_of!((*alt_ptr).endpoint).read_unaligned();
                                         let mut ep_in = None;
                                         let mut ep_out = None;
+                                        let mut qt_mps = 512u16;
                                         if !ep_base.is_null() {
                                             for e_idx in 0..num_ep {
                                                 let ep_ptr = ep_base.add(e_idx);
@@ -689,6 +697,8 @@ fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<Disco
                                                         .read_unaligned();
                                                 let attr = ptr::addr_of!((*ep_ptr).bmAttributes)
                                                     .read_unaligned();
+                                                let mps = ptr::addr_of!((*ep_ptr).wMaxPacketSize)
+                                                    .read_unaligned();
                                                 if (attr & USB_ENDPOINT_TYPE_MASK)
                                                     == USB_ENDPOINT_TYPE_BULK
                                                 {
@@ -696,6 +706,9 @@ fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<Disco
                                                         ep_in.get_or_insert(addr);
                                                     } else {
                                                         ep_out.get_or_insert(addr);
+                                                        if mps > 0 {
+                                                            qt_mps = mps;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -707,6 +720,7 @@ fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<Disco
                                                 alt_setting: alt_num,
                                                 ep_in: ein,
                                                 ep_out: eout,
+                                                max_packet_size: qt_mps,
                                                 mux_iface: None,
                                             });
                                         }
@@ -839,18 +853,19 @@ const MAGIC_SYNC: u32 = 0x7379_6E63; // 'cnys'
 const MAGIC_RPLY: u32 = 0x7270_6C79; // 'ylpr'
 const MAGIC_ASYN: u32 = 0x6173_796E; // 'nysa'
 
-// SYNC subtypes
-const SYNC_OG: u32 = 0x676F_2120; // ' !og'
-const SYNC_CWPA: u32 = 0x6377_7061; // 'apwc'
-const SYNC_CVRP: u32 = 0x6376_7270; // 'prvc'
-const SYNC_CLOK: u32 = 0x636C_6F6B; // 'kolc'
-const SYNC_TIME: u32 = 0x7469_6D65; // 'emit'
-const SYNC_AFMT: u32 = 0x6166_6D74; // 'tmfa'
-const SYNC_SKEW: u32 = 0x736B_6577; // 'weks'
-const SYNC_STOP: u32 = 0x7374_6F70; // 'pots'
-const SYNC_CPRP: u32 = 0x6370_7270; // 'prpc'
-const SYNC_MPEC: u32 = 0x6D70_6563; // 'cepm'
-const SYNC_STAT: u32 = 0x7374_6174; // 'tats'
+// SYNC subtypes (little-endian 4CC matching CoreMedia & DouWan IRecorder::onSync)
+const SYNC_OG: u32 = 0x676F_2120; // ' !og' ('go! ')
+const SYNC_CWPA: u32 = 0x6377_7061; // 'apwc' ('cwpa')
+const SYNC_CVRP: u32 = 0x6376_7270; // 'prvc' ('cvrp')
+const SYNC_CLOK: u32 = 0x636C_6F6B; // 'kolc' ('clok')
+const SYNC_TIME: u32 = 0x7469_6D65; // 'emit' ('time')
+const SYNC_AFMT: u32 = 0x6166_6D74; // 'tmfa' ('afmt')
+const SYNC_SKEW: u32 = 0x736B_6577; // 'weks' ('skew')
+const SYNC_STOP: u32 = 0x7374_6F70; // 'pots' ('stop')
+const SYNC_CPRP: u32 = 0x6370_7270; // 'prpc' ('cprp')
+const SYNC_CEPM: u32 = 0x6365_706D; // 'mpec' ('cepm' = 0x6365706D in IRecorder::onSync!)
+const SYNC_MPEC_ALT: u32 = 0x6D70_6563;
+const SYNC_STAT: u32 = 0x7374_6174; // 'tats' ('stat')
 
 // ASYN subtypes
 const ASYN_FEED: u32 = 0x6665_6564; // 'deef' (video CMSampleBuffer)
@@ -865,6 +880,12 @@ const ASYN_SRAT: u32 = 0x7372_6174;
 const ASYN_TBAS: u32 = 0x7462_6173;
 const ASYN_TJMP: u32 = 0x746A_6D70;
 const ASYN_RELS: u32 = 0x7265_6C73;
+const ASYN_TSMU: u32 = 0x7473_6D75;
+const ASYN_UCLK: u32 = 0x7563_6C6B;
+const ASYN_BGNM: u32 = 0x6267_6E6D;
+const ASYN_ENDM: u32 = 0x656E_646D;
+const ASYN_AVPT: u32 = 0x6176_7074;
+const ASYN_IOUT: u32 = 0x696F_7574;
 
 // CoreMedia Dictionary & CMSampleBuffer tags
 const DICT_MAGIC: u32 = 0x6469_6374; // 'tcid'
@@ -890,10 +911,48 @@ const ASBD_MAGIC: u32 = 0x6173_6264; // 'dbsa'
 const CODEC_AVC1: u32 = 0x6176_6331; // '1cva'
 const CODEC_HVC1: u32 = 0x6876_6331; // '1cvh'
 const CODEC_HEV1: u32 = 0x6865_7631; // '1veh'
-const AUDIO_FMT_LPCM: u32 = 0x6C70_636D;
 
 const EMPTY_CFTYPE: u64 = 1;
 const NANOSECOND_SCALE: u32 = 1_000_000_000;
+
+const fn hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => panic!("invalid hex digit"),
+    }
+}
+
+const fn decode_const_hex<const N: usize>(hex: &[u8]) -> [u8; N] {
+    assert!(hex.len() == N * 2, "const hex length mismatch");
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = (hex_nibble(hex[i * 2]) << 4) | hex_nibble(hex[i * 2 + 1]);
+        i += 1;
+    }
+    out
+}
+
+/// Exact 321-byte (`0x141`) `ASYN HPA1` submagic + dictionary payload (`0x437C10` in `libairplay.dll`):
+/// `"BufferAheadInterval": 0.073`, `"deviceUID": "Valeria"`, `"ScreenLatency": 0.04`,
+/// `"formats": 48kHz 16-bit 2ch LPCM ASBD`, `"EDIDAC3Support": 0u32`, `"deviceName": "Valeria"`.
+const DOUWAN_HPA1_TEMPLATE_321: [u8; 321] = decode_const_hex(
+    b"316170683d01000074636964340000007679656b1b0000006b7274734275666665724168656164496e74657276616c1100000076626d6e06e4a59bc420b0b23f280000007679656b110000006b7274736465766963655549440f0000007672747356616c657269612e0000007679656b150000006b72747353637265656e4c6174656e63791100000076626d6e067b14ae47e17aa43f570000007679656b0f0000006b727473666f726d6174734000000076746164000000000070e7406d63706c0c000000040000000100000004000000020000001000000000000000000000000070e740000000000070e7402b0000007679656b160000006b72747345444944414333537570706f72740d00000076626d6e0300000000290000007679656b120000006b7274736465766963654e616d650f0000007672747356616c65726961",
+);
+
+/// Exact 250-byte (`0xFA`) `SYNC afmt` reply payload (`0x437D70` in `libairplay.dll`):
+/// `status = 0u32` + dictionary (`"Error": 0`, `"PreferredAudioChannelLayout"` stereo, `"DefaultAudioChannelLayout"` stereo).
+const DOUWAN_AFMT_REPLY_250: [u8; 250] = decode_const_hex(
+    b"00000000f600000074636964220000007679656b0d0000006b7274734572726f720d00000076626d6e0300000000670000007679656b230000006b727473507265666572726564417564696f4368616e6e656c4c61796f75743c0000007674616400000000000000000200000001000000000000000000000000000000000000000200000000000000000000000000000000000000650000007679656b210000006b72747344656661756c74417564696f4368616e6e656c4c61796f75743c0000007674616400000000000000000200000001000000000000000000000000000000000000000200000000000000000000000000000000000000",
+);
+
+/// Exact 1,570-byte (`0x622`) `SYNC cprp` reply payload (`0x437E90` in `libairplay.dll`):
+/// `status = 0u32` + `srp1` property header + all 21 `ImageQueue` / `VideoDecoder` performance keys.
+const DOUWAN_CPRP_REPLY_1570: [u8; 1570] = decode_const_hex(
+    b"000000000e0600000081741301000000000000000e06000074636964430000007679656b2e0000006b7274734e756d6265724f6654696d6573496d616765517565756554726f75626c6544657465637465640d00000076626d6e0300000000400000007679656b2b0000006b7274734e756d6265724f664672616d65734465636f6465644279566964656f4465636f6465720d00000076626d6e0300000000400000007679656b2b0000006b7274734e756d6265724f664672616d6573466c757368656446726f6d496d61676551756575650d00000076626d6e0300000000410000007679656b2c0000006b7274734e756d6265724f6643616c6c73546f47657451756575654f63637570616e6379496e666f0d00000076626d6e0300000000400000007679656b2b0000006b7274734e756d6265724f664672616d657344726f7070656446726f6d496d61676551756575650d00000076626d6e03000000003c0000007679656b270000006b7274734e756d6265724f664672616d65735374696c6c496e496d61676551756575650d00000076626d6e03000000004f0000007679656b3a0000006b7274734e756d6265724f664672616d65734e6f744164646564546f496d6167655175657565447565546f4c6174654172726976616c0d00000076626d6e0300000000420000007679656b2d0000006b7274734e756d6265724f6654696d65735175616c6974794f665365727669636544656772616465640d00000076626d6e0300000000480000007679656b330000006b7274734e756d6265724f66426c61636b4672616d657353796e74686573697a6564466f72456d7074794d656469610d00000076626d6e0300000000420000007679656b2d0000006b7274734e756d6265724f664672616d6573436f6e73756d656441744c6561737431366d734c6174650d00000076626d6e0300000000400000007679656b2b0000006b7274734e756d6265724f664672616d65735265706c616365644279426c61636b4672616d65730d00000076626d6e0300000000400000007679656b2b0000006b7274734e756d6265724f664672616d657344726f707065644279566964656f4465636f6465720d00000076626d6e03000000003f0000007679656b2a0000006b7274734e756d6265724f664672616d657352656a65637465644279496d61676551756575650d00000076626d6e03000000003a0000007679656b250000006b7274734e756d6265724f664672616d657352656379636c65644279466f7263650d00000076626d6e0300000000390000007679656b240000006b7274734e756d6265724f664465636f64654572726f72734e6f7469666965640d00000076626d6e0300000000420000007679656b2d0000006b7274734e756d6265724f6654696d65735175616c6974794f6653657276696365496d70726f7665640d00000076626d6e0300000000410000007679656b2c0000006b7274734e756d6265724f664672616d65734465636f646564496e48696768506f7765724d6f64650d00000076626d6e03000000003c0000007679656b270000006b7274734e756d6265724f664672616d65734465636f646564466f72436174636875700d00000076626d6e03000000003c0000007679656b270000006b727473576f7273745175616c6974794f6653657276696365546965724e756d6265720d00000076626d6e0300000000420000007679656b2d0000006b7274734e756d6265724f664672616d6573446973706c6179656446726f6d496d61676551756575650d00000076626d6e0300000000470000007679656b320000006b7274734e756d6265724f664672616d65734f7574707574546f6f4c617465466f7254696d656261736554696d650d00000076626d6e0300000000400000007679656b2b0000006b7274734e756d6265724f664672616d65734465636f646564496e4c6f77506f7765724d6f64650d00000076626d6e0300000000420000007679656b2d0000006b7274734e756d6265724f664672616d657344726f70706564496e466c75736848616e647368616b650d00000076626d6e0300000000330000007679656b220000006b7274735573696e6753616e64626f786564566964656f4465636f64657209000000766c756200",
+);
 
 #[derive(Clone, Copy, Debug, Default)]
 struct CmTime {
@@ -943,8 +1002,18 @@ impl CmClock {
             epoch: 0,
         }
     }
+
+    /// Replicates DouWan `IRecorder::getClockParts` (`0x093AC0`):
+    /// low u32 = `ns % 1_000_000_000`, high u32 = `ns / 1_000_000_000` (always non-zero).
+    fn host_clock_ref(&self) -> u64 {
+        let ns = (self.start.elapsed().as_nanos() as u64).max(1);
+        let secs = ns / 1_000_000_000;
+        let rem_ns = ns % 1_000_000_000;
+        (secs << 32) | rem_ns.max(1)
+    }
 }
 
+#[allow(dead_code)]
 enum DictVal<'a> {
     Bool(bool),
     U32(u32),
@@ -968,7 +1037,7 @@ fn serialize_string_dict(entries: &[(&str, DictVal<'_>)]) -> Vec<u8> {
         // Value
         match v {
             DictVal::Bool(b) => {
-                // Note: CoreMedia boolean value tag has length=9 (1 byte payload) in header!
+                // CoreMedia boolean value tag has length=9 (1 byte payload) in header!
                 kv.extend_from_slice(&9u32.to_le_bytes());
                 kv.extend_from_slice(&BULV_MAGIC.to_le_bytes());
                 kv.push(if *b { 1 } else { 0 });
@@ -1039,12 +1108,57 @@ fn build_clock_ref_reply(correlation_id: u64, clock_ref: u64) -> [u8; 28] {
     pkt
 }
 
-fn build_og_or_stop_reply(correlation_id: u64) -> [u8; 24] {
+/// Exact 24-byte `SYNC go! ` (`OG`) reply (`0x094B65` in `libairplay.dll`).
+fn build_og_reply(correlation_id: u64) -> [u8; 24] {
     let mut pkt = [0u8; 24];
     pkt[0..4].copy_from_slice(&24u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&MAGIC_RPLY.to_le_bytes());
     pkt[8..16].copy_from_slice(&correlation_id.to_le_bytes());
     pkt[16..24].copy_from_slice(&0u64.to_le_bytes());
+    pkt
+}
+
+/// Exact 28-byte `SYNC stop` reply (`0x094B1C` in `libairplay.dll`: `[28, 'ylpr', corr_id, 0u32, 0u64]`).
+fn build_stop_reply(correlation_id: u64) -> [u8; 28] {
+    let mut pkt = [0u8; 28];
+    pkt[0..4].copy_from_slice(&28u32.to_le_bytes());
+    pkt[4..8].copy_from_slice(&MAGIC_RPLY.to_le_bytes());
+    pkt[8..16].copy_from_slice(&correlation_id.to_le_bytes());
+    pkt[16..28].fill(0);
+    pkt
+}
+
+/// Exact 24-byte `SYNC stat` reply (`0x094B31` in `libairplay.dll`: `[24, 'ylpr', corr_id, 0u32, 4u32]`).
+fn build_stat_reply(correlation_id: u64) -> [u8; 24] {
+    let mut pkt = [0u8; 24];
+    pkt[0..4].copy_from_slice(&24u32.to_le_bytes());
+    pkt[4..8].copy_from_slice(&MAGIC_RPLY.to_le_bytes());
+    pkt[8..16].copy_from_slice(&correlation_id.to_le_bytes());
+    pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
+    pkt[20..24].copy_from_slice(&4u32.to_le_bytes());
+    pkt
+}
+
+/// Exact 28-byte `SYNC cepm` (`mpec`) reply (`0x094847` in `libairplay.dll`: `[28, 'ylpr', corr_id, 0u32, 0x00B1C650u32, 0u32]`).
+fn build_cepm_reply(correlation_id: u64) -> [u8; 28] {
+    let mut pkt = [0u8; 28];
+    pkt[0..4].copy_from_slice(&28u32.to_le_bytes());
+    pkt[4..8].copy_from_slice(&MAGIC_RPLY.to_le_bytes());
+    pkt[8..16].copy_from_slice(&correlation_id.to_le_bytes());
+    pkt[16..20].copy_from_slice(&0u32.to_le_bytes());
+    pkt[20..24].copy_from_slice(&0x00B1_C650u32.to_le_bytes());
+    pkt[24..28].copy_from_slice(&0u32.to_le_bytes());
+    pkt
+}
+
+/// Exact 20-byte `SYNC cvrp` rejection reply (`0x094797` in `libairplay.dll`: `status = 0xFFFFCD92` / `-12910`)
+/// when a secondary play resource (`DisallowMultiplePlayResources`) requests an extra display while mirroring.
+fn build_cvrp_busy_reply(correlation_id: u64) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0..4].copy_from_slice(&20u32.to_le_bytes());
+    pkt[4..8].copy_from_slice(&MAGIC_RPLY.to_le_bytes());
+    pkt[8..16].copy_from_slice(&correlation_id.to_le_bytes());
+    pkt[16..20].copy_from_slice(&0xFFFF_CD92u32.to_le_bytes());
     pkt
 }
 
@@ -1068,27 +1182,25 @@ fn build_skew_reply(correlation_id: u64, skew: f64) -> [u8; 28] {
     pkt
 }
 
+/// Exact 266-byte (`0x10A`) `SYNC afmt` reply matching DouWan `0x094860..0x094900` (`0x437D70`).
 fn build_afmt_reply(correlation_id: u64) -> Vec<u8> {
-    let dict = serialize_string_dict(&[("Error", DictVal::U32(0))]);
-    let total = (dict.len() + 20) as u32;
+    let total = (16 + DOUWAN_AFMT_REPLY_250.len()) as u32;
     let mut out = Vec::with_capacity(total as usize);
     out.extend_from_slice(&total.to_le_bytes());
     out.extend_from_slice(&MAGIC_RPLY.to_le_bytes());
     out.extend_from_slice(&correlation_id.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&dict);
+    out.extend_from_slice(&DOUWAN_AFMT_REPLY_250);
     out
 }
 
-fn build_empty_dict_reply(correlation_id: u64) -> Vec<u8> {
-    let dict = serialize_string_dict(&[]);
-    let total = (dict.len() + 20) as u32;
+/// Exact 1,586-byte (`0x632`) `SYNC cprp` reply matching DouWan `0x0947B7..0x094838` (`0x437E90`).
+fn build_cprp_reply(correlation_id: u64) -> Vec<u8> {
+    let total = (16 + DOUWAN_CPRP_REPLY_1570.len()) as u32;
     let mut out = Vec::with_capacity(total as usize);
     out.extend_from_slice(&total.to_le_bytes());
     out.extend_from_slice(&MAGIC_RPLY.to_le_bytes());
     out.extend_from_slice(&correlation_id.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&dict);
+    out.extend_from_slice(&DOUWAN_CPRP_REPLY_1570);
     out
 }
 
@@ -1112,16 +1224,18 @@ fn build_asyn_simple(subtype: u32, clock_ref: u64) -> [u8; 20] {
     pkt
 }
 
-#[cfg(test)]
-fn build_hpd1_packet(max_w: f64, max_h: f64) -> Vec<u8> {
-    build_hpd1_packet_mode(max_w, max_h, false)
+/// Exact 172-byte (`0xAC`) DouWan `ASYN HPD1` packet (`0x437B60` + `IRecorder::sendHpd1` `0x095020` when
+/// `wiredResolution == 1` `"Screen Size (Best)"`):
+/// - `"Valeria": Bool(true)` -> activates native Retina full-screen capture (`2556x1180` / `2360x1640`)
+///   with DouWan's `9:41` status bar clock & full battery indicator,
+/// - `"DisplaySize": {"Width": 1024.0, "Height": 720.0}` (exact `hpd1_template` fields in `libairplay.dll`).
+fn build_douwan_hpd1_packet() -> Vec<u8> {
+    build_douwan_hpd1_packet_custom(true, 1024.0, 720.0)
 }
 
-/// `valeria = false` selects true hardware **Dock Connector (基座接口)** output (preserving real iPhone
-/// status bar clock & battery); `valeria = true` selects macOS QuickTime capture (`9:41` status bar).
-/// Key set & order match macOS `iOSScreenCaptureAssistant` (requires `H264DecoderSupports444` on modern iOS!).
-fn build_hpd1_packet_mode(max_w: f64, max_h: f64, valeria: bool) -> Vec<u8> {
+fn build_douwan_hpd1_packet_custom(valeria: bool, max_w: f64, max_h: f64) -> Vec<u8> {
     let dict = serialize_string_dict(&[
+        ("Valeria", DictVal::Bool(valeria)),
         (
             "DisplaySize",
             DictVal::Dict(vec![
@@ -1129,41 +1243,21 @@ fn build_hpd1_packet_mode(max_w: f64, max_h: f64, valeria: bool) -> Vec<u8> {
                 ("Height", DictVal::F64(max_h)),
             ]),
         ),
-        ("HEVCDecoderSupports444", DictVal::Bool(true)),
-        ("H264DecoderSupports444", DictVal::Bool(true)),
-        ("Valeria", DictVal::Bool(valeria)),
     ]);
     build_asyn_dict_packet(ASYN_HPD1, EMPTY_CFTYPE, &dict)
 }
 
-fn build_default_lpcm_asbd_56() -> [u8; 56] {
-    let mut b = [0u8; 56];
-    let rate = 48_000.0f64.to_bits().to_le_bytes();
-    b[0..8].copy_from_slice(&rate);
-    b[8..12].copy_from_slice(&AUDIO_FMT_LPCM.to_le_bytes());
-    b[12..16].copy_from_slice(&12u32.to_le_bytes()); // SignedInteger (4) | Packed (8), LE
-    b[16..20].copy_from_slice(&4u32.to_le_bytes()); // BytesPerPacket
-    b[20..24].copy_from_slice(&1u32.to_le_bytes()); // FramesPerPacket
-    b[24..28].copy_from_slice(&4u32.to_le_bytes()); // BytesPerFrame
-    b[28..32].copy_from_slice(&2u32.to_le_bytes()); // ChannelsPerFrame
-    b[32..36].copy_from_slice(&16u32.to_le_bytes()); // BitsPerChannel
-    b[36..40].copy_from_slice(&0u32.to_le_bytes()); // Reserved
-    b[40..48].copy_from_slice(&rate);
-    b[48..56].copy_from_slice(&rate);
-    b
-}
-
+/// Exact 337-byte (`0x151`) DouWan `ASYN HPA1` packet (`0x437C10` + `IRecorder::sendAsyn` `0x093880`),
+/// routing iPhone audio output cleanly to **"Dock Connector"** at 48 kHz 16-bit stereo LPCM.
 fn build_hpa1_packet(device_audio_clock_ref: u64) -> Vec<u8> {
-    let asbd = build_default_lpcm_asbd_56();
-    let dict = serialize_string_dict(&[
-        ("BufferAheadInterval", DictVal::F64(0.07300000000000001)),
-        ("deviceUID", DictVal::Str("Valeria")),
-        ("ScreenLatency", DictVal::F64(0.04)),
-        ("formats", DictVal::Data(&asbd)),
-        ("EDIDAC3Support", DictVal::U32(0)),
-        ("deviceName", DictVal::Str("Valeria")),
-    ]);
-    build_asyn_dict_packet(ASYN_HPA1, device_audio_clock_ref, &dict)
+    debug_assert_eq!(&DOUWAN_HPA1_TEMPLATE_321[0..4], &ASYN_HPA1.to_le_bytes());
+    let total = (16 + DOUWAN_HPA1_TEMPLATE_321.len()) as u32;
+    let mut out = Vec::with_capacity(total as usize);
+    out.extend_from_slice(&total.to_le_bytes());
+    out.extend_from_slice(&MAGIC_ASYN.to_le_bytes());
+    out.extend_from_slice(&device_audio_clock_ref.to_le_bytes());
+    out.extend_from_slice(&DOUWAN_HPA1_TEMPLATE_321);
+    out
 }
 
 // ============================================================================
@@ -1782,6 +1876,50 @@ struct MuxTcpEntry {
     syn_reply: Option<Sender<Result<u16>>>,
 }
 
+unsafe fn invalidate_libusb_device_cache(dev_ptr: usize) {
+    if dev_ptr != 0 {
+        unsafe {
+            let fname_ptr = ptr::addr_of_mut!((*(dev_ptr as *mut usb_device)).filename).cast::<u8>();
+            ptr::copy_nonoverlapping(b"xxx\0".as_ptr(), fname_ptr, 4);
+        }
+    }
+}
+
+struct SharedUsbDeviceHandle {
+    api: &'static LibUsb0,
+    handle_raw: usize,
+    claimed_mux_iface: Option<u8>,
+    claimed_qt_iface: Option<u8>,
+    qt_write_lock: std::sync::Mutex<()>,
+}
+
+unsafe impl Send for SharedUsbDeviceHandle {}
+unsafe impl Sync for SharedUsbDeviceHandle {}
+
+impl SharedUsbDeviceHandle {
+    fn raw(&self) -> *mut c_void {
+        self.handle_raw as *mut c_void
+    }
+}
+
+impl Drop for SharedUsbDeviceHandle {
+    fn drop(&mut self) {
+        let h = self.raw();
+        if !h.is_null() {
+            unsafe {
+                if let Some(qt_if) = self.claimed_qt_iface.take() {
+                    let _ = (self.api.usb_release_interface)(h, qt_if as c_int);
+                }
+                if let Some(mux_if) = self.claimed_mux_iface.take() {
+                    let _ = (self.api.usb_release_interface)(h, mux_if as c_int);
+                }
+                let _ = (self.api.usb_close)(h);
+            }
+            self.handle_raw = 0;
+        }
+    }
+}
+
 struct EmbeddedUsbMuxDaemon {
     cmd_tx: Sender<MuxCmd>,
     stop_mux: Arc<AtomicBool>,
@@ -1885,7 +2023,11 @@ impl EmbeddedUsbMuxDaemon {
         let h_mux_raw = unsafe {
             let h = (api.usb_open)(dev_ptr as *mut usb_device);
             if h.is_null() {
-                bail!("Gagal membuka handle USBMux IFACE#{}: {}", spec.interface_number, usb_err(api));
+                bail!(
+                    "Gagal membuka handle USBMux IFACE#{}: {}",
+                    spec.interface_number,
+                    usb_err(api)
+                );
             }
             if let Some(target_cfg) = set_cfg {
                 let mut cur_cfg: u8 = 0;
@@ -1920,11 +2062,34 @@ impl EmbeddedUsbMuxDaemon {
                     err
                 );
             }
-            let _ = (api.usb_clear_halt)(h, spec.ep_out as c_uint);
-            let _ = (api.usb_clear_halt)(h, spec.ep_in as c_uint);
+            let _ = (api.usb_resetep)(h, spec.ep_in as c_uint);
+            let _ = (api.usb_resetep)(h, spec.ep_out as c_uint);
             h as usize
         };
+        Self::spawn_with_handle(api, h_mux_raw, None, spec, outer_stop)
+    }
 
+    fn start_with_shared_handle(
+        api: &'static LibUsb0,
+        shared: Arc<SharedUsbDeviceHandle>,
+        spec: MuxInterfaceSpec,
+        outer_stop: &AtomicBool,
+    ) -> Result<Self> {
+        let h = shared.raw();
+        unsafe {
+            let _ = (api.usb_resetep)(h, spec.ep_in as c_uint);
+            let _ = (api.usb_resetep)(h, spec.ep_out as c_uint);
+        }
+        Self::spawn_with_handle(api, h as usize, Some(shared), spec, outer_stop)
+    }
+
+    fn spawn_with_handle(
+        api: &'static LibUsb0,
+        h_mux_raw: usize,
+        shared_owner: Option<Arc<SharedUsbDeviceHandle>>,
+        spec: MuxInterfaceSpec,
+        outer_stop: &AtomicBool,
+    ) -> Result<Self> {
         let (cmd_tx, cmd_rx) = unbounded::<MuxCmd>();
         let (ready_tx, ready_rx) = unbounded::<Result<u32>>();
         let stop_mux = Arc::new(AtomicBool::new(false));
@@ -1933,6 +2098,8 @@ impl EmbeddedUsbMuxDaemon {
         let join = std::thread::Builder::new()
             .name("usb-dock-mux".into())
             .spawn(move || {
+                let _keep_shared = shared_owner;
+                let owns_raw_handle = _keep_shared.is_none();
                 let h_mux = h_mux_raw as *mut c_void;
                 let mut mux_ver: u32 = 0;
                 let mut mux_tx_seq: u16 = 0;
@@ -1947,9 +2114,11 @@ impl EmbeddedUsbMuxDaemon {
                 ver_pkt[8..12].copy_from_slice(&2u32.to_be_bytes());
                 if let Err(e) = mux_usb_write_packet(api, h_mux, spec, &ver_pkt) {
                     let _ = ready_tx.send(Err(e));
-                    unsafe {
-                        let _ = (api.usb_release_interface)(h_mux, spec.interface_number as c_int);
-                        let _ = (api.usb_close)(h_mux);
+                    if owns_raw_handle {
+                        unsafe {
+                            let _ = (api.usb_release_interface)(h_mux, spec.interface_number as c_int);
+                            let _ = (api.usb_close)(h_mux);
+                        }
                     }
                     return;
                 }
@@ -2342,9 +2511,11 @@ impl EmbeddedUsbMuxDaemon {
                         }
                     }
                 }
-                unsafe {
-                    let _ = (api.usb_release_interface)(h_mux, spec.interface_number as c_int);
-                    let _ = (api.usb_close)(h_mux);
+                if owns_raw_handle {
+                    unsafe {
+                        let _ = (api.usb_release_interface)(h_mux, spec.interface_number as c_int);
+                        let _ = (api.usb_close)(h_mux);
+                    }
                 }
             })?;
 
@@ -2675,6 +2846,243 @@ fn ensure_lockdown_trusted_session(
     })
 }
 
+struct PersistentLockdownSession {
+    stop_ld: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for PersistentLockdownSession {
+    fn drop(&mut self) {
+        self.stop_ld.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl PersistentLockdownSession {
+    /// Replicates DouWan `IRecorder::handleShake` (`0x093B20`):
+    /// Opens a persistent `lockdownd` SSL session with `Label = "iOSScreenCaptureAssistant"`
+    /// (running interactive `Pair` first if no trusted `PairRecord` exists yet), starts
+    /// `com.apple.mobile.heartbeat` keep-alive, and **keeps the Lockdown SSL session open**
+    /// for the entire lifetime of the USB `0xFF/0x2A` Dock Connector session.
+    fn start(
+        mux: &EmbeddedUsbMuxDaemon,
+        udid: &str,
+        event_tx: &Sender<BackendEvent>,
+        outer_stop: &AtomicBool,
+    ) -> Result<(Self, Option<String>, u32, String, PairingFile)> {
+        let cmd_tx = mux.cmd_tx.clone();
+        let udid_owned = udid.to_string();
+        let ev_tx = event_tx.clone();
+        let stop_ld = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_ld);
+        let (ready_tx, ready_rx) =
+            unbounded::<Result<(Option<String>, u32, String, PairingFile)>>();
+
+        let join = std::thread::Builder::new()
+            .name("usb-dock-lockdown".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(anyhow!("Gagal membuat runtime Lockdown: {e}")));
+                        return;
+                    }
+                };
+
+                rt.block_on(async move {
+                    let mut real_name: Option<String> = None;
+                    let mut major_ios: u32 = 0;
+                    let mut product_type = String::new();
+                    let mut active_ld: Option<(LockdownClient, PairingFile)> = None;
+
+                    // 1. Try existing PairRecord candidates with label "iOSScreenCaptureAssistant"
+                    for (path, pf) in load_saved_pairing_candidates(&udid_owned) {
+                        if let Ok(stream) =
+                            open_mux_tcp_stream(cmd_tx.clone(), LockdownClient::LOCKDOWND_PORT).await
+                        {
+                            let mut ld = LockdownClient::new(idevice::Idevice::new(
+                                Box::new(stream),
+                                "iOSScreenCaptureAssistant",
+                            ));
+                            if real_name.is_none()
+                                && let Ok(v) = ld.get_value(Some("DeviceName"), None).await
+                                && let Some(s) = v.as_string()
+                                && !s.trim().is_empty()
+                            {
+                                real_name = Some(s.to_string());
+                            }
+                            match ld.start_session(&pf).await {
+                                Ok(_) => {
+                                    if let Ok(v) = ld.get_value(Some("ProductVersion"), None).await
+                                        && let Some(s) = v.as_string()
+                                    {
+                                        major_ios = parse_major_ios(s);
+                                    }
+                                    if let Ok(v) = ld.get_value(Some("ProductType"), None).await
+                                        && let Some(s) = v.as_string()
+                                    {
+                                        product_type = s.to_string();
+                                    }
+                                    info!(
+                                        "Persistent Lockdown SSL ('iOSScreenCaptureAssistant') aktif via {} (type={}, iOS_major={})",
+                                        path.display(),
+                                        if product_type.is_empty() { "?" } else { &product_type },
+                                        major_ios
+                                    );
+                                    active_ld = Some((ld, pf));
+                                    break;
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "PairRecord {} ditolak ({e}), mencoba kandidat berikutnya...",
+                                        path.display()
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Interactive Trust / Pair flow if no saved PairRecord succeeded
+                    if active_ld.is_none() {
+                        let _ = ev_tx.send(BackendEvent::StatusMessage(
+                            "Buka kunci layar iPhone & ketuk 'Trust' (Percayai) di HP...".into(),
+                        ));
+
+                        let pair_res: Result<(LockdownClient, PairingFile)> = async {
+                            let stream =
+                                open_mux_tcp_stream(cmd_tx.clone(), LockdownClient::LOCKDOWND_PORT)
+                                    .await?;
+                            let mut ld_pair = LockdownClient::new(idevice::Idevice::new(
+                                Box::new(stream),
+                                "iOSScreenCaptureAssistant",
+                            ));
+                            if real_name.is_none()
+                                && let Ok(v) = ld_pair.get_value(Some("DeviceName"), None).await
+                                && let Some(s) = v.as_string()
+                                && !s.trim().is_empty()
+                            {
+                                real_name = Some(s.to_string());
+                            }
+                            let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+                            let system_buid = load_or_create_system_buid();
+                            let pf = tokio::select! {
+                                res = ld_pair.pair(host_id, system_buid, Some("ScreenX")) => {
+                                    res.map_err(|e| anyhow!("Gagal pairing Trust dengan iPhone: {e}"))?
+                                }
+                                _ = async {
+                                    while !stop_bg.load(Ordering::Relaxed) {
+                                        tokio::time::sleep(Duration::from_millis(150)).await;
+                                    }
+                                } => bail!("Sesi dibatalkan saat menunggu Trust"),
+                                _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                                    bail!("Timeout menunggu ketukan 'Trust' di layar iPhone")
+                                }
+                            };
+                            save_pairing_file(&udid_owned, &pf);
+
+                            let stream2 =
+                                open_mux_tcp_stream(cmd_tx.clone(), LockdownClient::LOCKDOWND_PORT)
+                                    .await?;
+                            let mut ld = LockdownClient::new(idevice::Idevice::new(
+                                Box::new(stream2),
+                                "iOSScreenCaptureAssistant",
+                            ));
+                            ld.start_session(&pf)
+                                .await
+                                .map_err(|e| anyhow!("Gagal memulai sesi Lockdown setelah Trust: {e}"))?;
+                            if let Ok(v) = ld.get_value(Some("ProductVersion"), None).await
+                                && let Some(s) = v.as_string()
+                            {
+                                major_ios = parse_major_ios(s);
+                            }
+                            if let Ok(v) = ld.get_value(Some("ProductType"), None).await
+                                && let Some(s) = v.as_string()
+                            {
+                                product_type = s.to_string();
+                            }
+                            Ok((ld, pf))
+                        }
+                        .await;
+
+                        match pair_res {
+                            Ok(pair) => active_ld = Some(pair),
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        }
+                    }
+
+                    let (mut ld_client, pf) = active_ld.unwrap();
+
+                    // 3. Best-effort Marco/Polo Heartbeat client so iOS never expires the session
+                    let prov = LibusbMuxProvider {
+                        cmd_tx: cmd_tx.clone(),
+                        pairing_file: pf.clone(),
+                        label: "iOSScreenCaptureAssistant".to_string(),
+                    };
+                    let mut hb = idevice::services::heartbeat::HeartbeatClient::connect(&prov)
+                        .await
+                        .ok();
+
+                    let _ = ready_tx.send(Ok((real_name, major_ios, product_type, pf)));
+
+                    while !stop_bg.load(Ordering::Relaxed) {
+                        if let Some(ref mut hb_client) = hb {
+                            match tokio::time::timeout(
+                                Duration::from_millis(250),
+                                hb_client.get_marco(20),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_interval)) => {
+                                    let _ = hb_client.send_polo().await;
+                                }
+                                Ok(Err(_)) => {
+                                    hb = None;
+                                }
+                                Err(_) => {}
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    }
+
+                    drop(hb);
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        ld_client.stop_session(),
+                    )
+                    .await;
+                });
+            })?;
+
+        let sess = Self {
+            stop_ld,
+            join: Some(join),
+        };
+
+        loop {
+            if outer_stop.load(Ordering::Relaxed) {
+                bail!("Sesi dibatalkan");
+            }
+            match ready_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(Ok((name, m_ios, pt, pf))) => return Ok((sess, name, m_ios, pt, pf)),
+                Ok(Err(e)) => return Err(e),
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    bail!("Thread Lockdown berhenti sebelum sesi siap");
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct DockPingTimeout;
 
@@ -2689,65 +3097,79 @@ impl std::fmt::Display for DockPingTimeout {
 
 impl std::error::Error for DockPingTimeout {}
 
+fn bulk_write_qt(
+    api: &LibUsb0,
+    shared: &SharedUsbDeviceHandle,
+    ep_out: u8,
+    max_packet_size: u16,
+    bytes: &[u8],
+) -> Result<()> {
+    let _lock = shared
+        .qt_write_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let h = shared.raw();
+    let rc = unsafe {
+        (api.usb_bulk_write)(
+            h,
+            ep_out as c_int,
+            bytes.as_ptr(),
+            bytes.len() as c_int,
+            1000,
+        )
+    };
+    if rc < 0 {
+        bail!("USB Dock bulk_write gagal ({rc}): {}", usb_err(api));
+    }
+    // Replicate DouWan UsbRecorder::write (0x097B04): send ZLP when len % max_packet_size == 0
+    let mps = max_packet_size.max(64) as usize;
+    if !bytes.is_empty() && (bytes.len() % mps) == 0 {
+        unsafe {
+            let _ = (api.usb_bulk_write)(h, ep_out as c_int, ptr::null(), 0, 500);
+        }
+    }
+    Ok(())
+}
+
 struct UsbDockHandleGuard {
     api: &'static LibUsb0,
-    handle: *mut c_void,
+    shared_handle: Option<Arc<SharedUsbDeviceHandle>>,
+    lockdown_session: Option<PersistentLockdownSession>,
     mux_daemon: Option<EmbeddedUsbMuxDaemon>,
-    claimed_iface: Option<u8>,
     ep_out: Option<u8>,
-    mux_config_value: Option<u8>,
+    max_packet_size: u16,
     device_audio_clock_ref: u64,
-    reset_on_drop: bool,
 }
 
 impl Drop for UsbDockHandleGuard {
     fn drop(&mut self) {
-        if self.handle.is_null() {
-            self.mux_daemon = None;
-            return;
+        // 1. Replicate DouWan IRecorder::stop (0x094E70 + 0x095470):
+        //    Send ASYN HPD0(1) + ASYN HPA0(dev_audio_clock_ref) and wait ~180ms so iOS
+        //    immediately unplugs the virtual 9:41 Valeria display and restores speakers.
+        if let (Some(sh), Some(ep_out)) = (&self.shared_handle, self.ep_out) {
+            let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+            let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpd0);
+            if self.device_audio_clock_ref != 0 {
+                let hpa0 = build_asyn_simple(ASYN_HPA0, self.device_audio_clock_ref);
+                let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpa0);
+            }
+            std::thread::sleep(Duration::from_millis(180));
         }
-        unsafe {
-            // 1. Politely tell iOS to release Dock Connector AV streams (HPA0 + HPD0)
-            if let Some(ep_out) = self.ep_out {
-                if self.device_audio_clock_ref != 0 {
-                    let hpa0 = build_asyn_simple(ASYN_HPA0, self.device_audio_clock_ref);
-                    let _ = (self.api.usb_bulk_write)(
-                        self.handle,
-                        ep_out as c_int,
-                        hpa0.as_ptr(),
-                        hpa0.len() as c_int,
-                        250,
-                    );
-                }
-                let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
-                let _ = (self.api.usb_bulk_write)(
-                    self.handle,
-                    ep_out as c_int,
-                    hpd0.as_ptr(),
-                    hpd0.len() as c_int,
-                    250,
-                );
-            }
 
-            // 2. Release QuickTime interface AND Embedded USBMux interface before restoring idle config
-            if let Some(iface) = self.claimed_iface.take() {
-                let _ = (self.api.usb_release_interface)(self.handle, iface as c_int);
-            }
-            self.mux_daemon = None;
-
-            if self.reset_on_drop {
-                if let Some(mux_cfg) = self.mux_config_value {
-                    let _ = (self.api.usb_set_configuration)(self.handle, mux_cfg as c_int);
-                }
-            }
-
-            let _ = (self.api.usb_close)(self.handle);
-            self.handle = ptr::null_mut();
-        }
+        // 2. Stop persistent Lockdown SSL session first, then USBMux thread, then close shared handle
+        self.lockdown_session = None;
+        self.mux_daemon = None;
+        self.shared_handle = None;
     }
 }
 
-fn activate_and_claim_qt_interface(
+/// Replicates DouWan `UsbMonitor` + `DeviceHandler::init` + `IRecorder::handleShake` + `UsbRecorder::start`:
+/// 1. Resets leftover 6-config Mode 4 (CDC-NCM) back to 4-config Mode 1 if needed.
+/// 2. Switches 4-config Mode 1 -> 5-config Mode 2 (`Valeria` `0xFF/0x2A` + `USBMux` `0xFF/0xFE`),
+///    invalidating `dev->filename = "xxx\0"` (`0x07D2A7`) so `libusb0.dll` reloads all 5 config descriptors.
+/// 3. Opens **one shared `usb_dev_handle*`**, sets `CFG=5` only if not already `5`, claims USBMux,
+///    keeps `"iOSScreenCaptureAssistant"` Lockdown SSL open, and arms `0x2A` via `usb_resetep` + `0x40/0x40/0x6400/0x6400`.
+fn activate_douwan_valeria_session(
     api: &'static LibUsb0,
     target_udid: &str,
     event_tx: &Sender<BackendEvent>,
@@ -2757,61 +3179,78 @@ fn activate_and_claim_qt_interface(
     QtInterfaceSpec,
     Option<String>,
     u32,
-    Option<PairingFile>,
+    String,
+    PairingFile,
 )> {
-    let base_dev = find_target_device(api, target_udid).ok_or_else(|| {
+    let mut base_dev = find_target_device(api, target_udid).ok_or_else(|| {
         anyhow!(
             "Perangkat iPhone USB tidak ditemukan lewat libusb-win32. Pastikan kabel USB terpasang dan driver libusb-win32 aktif."
         )
     })?;
 
-    let mut mux_cfg = base_dev.mux_config_value;
     let mut resolved_name: Option<String> = None;
     let mut major_ios: u32 = 0;
-    let mut trusted_pf: Option<PairingFile> = None;
+    let mut product_type = String::new();
 
-    // Step 1: If iPhone is still in 4-config initial mode (qt_spec == None), run Lockdown Trust first
-    // and then switch the device into Apple USB Mode 2 (Valeria + USBMux) via 0xC0, 0x52, wIndex=2!
+    // Step 0: If iPhone was left in 6-config Mode 4 (CDC-NCM DirectLink), reset to 4-config Mode 1 first
+    if base_dev.num_configs == 6 && base_dev.qt_spec.is_none() {
+        info!(
+            "iPhone berada di Mode 4 (6-config NCM); mengembalikan ke Mode 1 terlebih dahulu sebelum Mode 2 Valeria..."
+        );
+        unsafe {
+            let h = (api.usb_open)(base_dev.dev_ptr as *mut usb_device);
+            if !h.is_null() {
+                let mut sb = [0u8; 1];
+                let mut rc =
+                    (api.usb_control_msg)(h, 0xC0, 0x52, 0, 1, sb.as_mut_ptr(), 1, 1000);
+                if rc < 0 {
+                    rc = (api.usb_control_msg)(h, 0x40, 0x52, 0, 1, ptr::null_mut(), 0, 1000);
+                }
+                let rrc = (api.usb_reset)(h);
+                let _ = (api.usb_close)(h);
+                invalidate_libusb_device_cache(base_dev.dev_ptr);
+                info!("Reset Mode 4 -> Mode 1: ctrl_rc={rc}, reset_rc={rrc}");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1200));
+        let t_reset = Instant::now();
+        while t_reset.elapsed() < Duration::from_secs(6) {
+            if stop.load(Ordering::Relaxed) {
+                bail!("Sesi dibatalkan");
+            }
+            if let Some(d) = find_target_device(api, target_udid)
+                && (d.num_configs == 4 || d.qt_spec.is_some())
+            {
+                base_dev = d;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    // Step 1: If iPhone is in 4-config Mode 1 (qt_spec == None), verify Trust first, then switch to 5-config Mode 2
     let active_dev = if base_dev.qt_spec.is_some() {
         base_dev
     } else {
         if let (Some(mcfg), Some(mspec)) = (base_dev.mux_config_value, base_dev.mux_spec) {
-            unsafe {
-                let h_pre = (api.usb_open)(base_dev.dev_ptr as *mut usb_device);
-                if !h_pre.is_null() {
-                    let mut cur_cfg: u8 = 0;
-                    let _ = (api.usb_control_msg)(
-                        h_pre,
-                        0x80,
-                        0x08,
-                        0,
-                        0,
-                        &mut cur_cfg as *mut u8,
-                        1,
-                        500,
-                    );
-                    if cur_cfg != mcfg {
-                        let rc = (api.usb_set_configuration)(h_pre, mcfg as c_int);
-                        info!("Pre-0x52 usb_set_configuration({mcfg}) => rc={rc}");
-                    }
-                    let _ = (api.usb_close)(h_pre);
-                }
-            }
             let pre_udid = if !base_dev.serial_norm.is_empty() {
                 base_dev.serial_norm.clone()
             } else {
                 target_udid.to_string()
             };
-            let pre_mux = EmbeddedUsbMuxDaemon::start(api, base_dev.dev_ptr, mspec, stop)?;
+            let pre_mux =
+                EmbeddedUsbMuxDaemon::start_on_config(api, base_dev.dev_ptr, Some(mcfg), mspec, stop)?;
             let (name, m_ios, pf) =
                 ensure_lockdown_trusted_session(&pre_mux, &pre_udid, event_tx, stop)?;
             resolved_name = name;
             if m_ios > 0 {
                 major_ios = m_ios;
             }
-            trusted_pf = Some(pf);
+            if let Some(pt) = query_product_type_via_mux(&pre_mux, &pf) {
+                product_type = pt;
+            }
             drop(pre_mux);
-            std::thread::sleep(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         let fresh_base = find_target_device(api, target_udid).unwrap_or(base_dev);
@@ -2823,6 +3262,22 @@ fn activate_and_claim_qt_interface(
             let h = (api.usb_open)(fresh_base.dev_ptr as *mut usb_device);
             if h.is_null() {
                 bail!("Gagal membuka handle USB iPhone: {}", usb_err(api));
+            }
+            if let Some(mcfg) = fresh_base.mux_config_value {
+                let mut cur_cfg: u8 = 0;
+                let _ = (api.usb_control_msg)(
+                    h,
+                    0x80,
+                    0x08,
+                    0,
+                    0,
+                    &mut cur_cfg as *mut u8,
+                    1,
+                    500,
+                );
+                if cur_cfg != mcfg {
+                    let _ = (api.usb_set_configuration)(h, mcfg as c_int);
+                }
             }
             let mut mode_info = [0u8; 4];
             let gm_rc =
@@ -2843,63 +3298,85 @@ fn activate_and_claim_qt_interface(
                 1000,
             );
             if rc < 0 {
+                // DouWan DeviceHandler::init (0x0820F7) exact control transfer
                 rc = (api.usb_control_msg)(h, 0x40, 0x52, 0x00, 0x02, ptr::null_mut(), 0, 1000);
             }
             info!(
                 "APPLE_VEND_SPECIFIC_SET_MODE(0x52, 2) => rc={rc}, status={}",
                 status_byte[0]
             );
-            (api.usb_close)(h);
+            let _ = (api.usb_close)(h);
+            // Force libusb0.dll to discard cached 4-config usb_device on next usb_find_devices()!
+            invalidate_libusb_device_cache(fresh_base.dev_ptr);
         }
 
-        // Wait for real USB re-enumeration with QuickTime 0x2A configuration exposed
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(Duration::from_millis(850));
         let wait_start = Instant::now();
+        let mut fallback_reset_sent = false;
         loop {
             if stop.load(Ordering::Relaxed) {
                 bail!("Sesi dibatalkan");
             }
             if let Some(dev) = find_target_device(api, target_udid) {
-                if dev.mux_config_value.is_some() {
-                    mux_cfg = dev.mux_config_value;
-                }
                 if dev.qt_spec.is_some() {
                     info!(
-                        "iPhone siap dalam Mode 2 Valeria (bNumConfigs={}, idle_cfg={:?}) dalam {:.2}s",
+                        "iPhone siap dalam Mode 2 Valeria (bNumConfigs={}) dalam {:.2}s",
                         dev.num_configs,
-                        mux_cfg,
                         wait_start.elapsed().as_secs_f32()
                     );
                     break dev;
                 }
+                // Fallback if device staged Mode 2 without detaching on its own after 2.6s
+                if !fallback_reset_sent && wait_start.elapsed() >= Duration::from_millis(2600) {
+                    fallback_reset_sent = true;
+                    unsafe {
+                        let h2 = (api.usb_open)(dev.dev_ptr as *mut usb_device);
+                        if !h2.is_null() {
+                            let rc2 = (api.usb_control_msg)(
+                                h2,
+                                0x40,
+                                0x52,
+                                0,
+                                2,
+                                ptr::null_mut(),
+                                0,
+                                1000,
+                            );
+                            let rrc2 = (api.usb_reset)(h2);
+                            let _ = (api.usb_close)(h2);
+                            invalidate_libusb_device_cache(dev.dev_ptr);
+                            info!("Fallback 0x40/0x52 + usb_reset => ctrl={rc2}, reset={rrc2}");
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(900));
+                    continue;
+                }
             }
             if wait_start.elapsed() > Duration::from_secs(9) {
                 bail!(
-                    "Timeout menunggu iPhone beralih ke mode USB Dock Connector. Pastikan iPhone sudah di-unlock & 'Trust This Computer'."
+                    "Timeout menunggu iPhone beralih ke mode USB Dock Connector (0x2A). Pastikan layar iPhone tidak terkunci & sudah 'Trust This Computer'."
                 );
             }
-            std::thread::sleep(Duration::from_millis(350));
+            std::thread::sleep(Duration::from_millis(300));
         }
     };
 
-    if active_dev.mux_config_value.is_some() {
-        mux_cfg = active_dev.mux_config_value;
-    }
     let qt = active_dev
         .qt_spec
         .ok_or_else(|| anyhow!("Interface QuickTime/Dock (0x2A) tidak ditemukan"))?;
+    let mux_spec = qt
+        .mux_iface
+        .ok_or_else(|| anyhow!("Interface USBMux (0xFE) tidak ditemukan pada konfigurasi Valeria"))?;
 
-    // Step 2: Force clean idle_cfg (3) -> qt_cfg (5) USB configuration transition!
-    // Matches macOS `iOSScreenCaptureAssistant` & `valeria_mode_switch.py` (`qt_capture_mode`):
-    // toggling `idle_cfg -> qt_cfg` reinitializes the iOS Valeria AV pipeline cleanly every session.
-    unsafe {
-        let h_cfg = (api.usb_open)(active_dev.dev_ptr as *mut usb_device);
-        if h_cfg.is_null() {
-            bail!("Gagal membuka handle konfigurasi USB: {}", usb_err(api));
+    // Step 2: Open ONE shared usb_dev_handle* (matching DouWan DeviceHandler + UsbRecorder!)
+    let shared_handle = unsafe {
+        let h = (api.usb_open)(active_dev.dev_ptr as *mut usb_device);
+        if h.is_null() {
+            bail!("Gagal membuka handle USB Valeria: {}", usb_err(api));
         }
         let mut active_cfg: u8 = 0;
-        let get_cfg_rc = (api.usb_control_msg)(
-            h_cfg,
+        let _ = (api.usb_control_msg)(
+            h,
             0x80,
             0x08,
             0,
@@ -2908,121 +3385,110 @@ fn activate_and_claim_qt_interface(
             1,
             500,
         );
-        info!(
-            "USB GET_CONFIGURATION => rc={get_cfg_rc}, active_cfg={active_cfg}, idle_cfg={:?}, qt_cfg={}",
-            mux_cfg, qt.config_value
-        );
-
-        if let Some(idle_c) = mux_cfg {
-            let idle_rc = (api.usb_set_configuration)(h_cfg, idle_c as c_int);
-            info!("usb_set_configuration(idle={idle_c}) => rc={idle_rc}");
-            std::thread::sleep(Duration::from_millis(150));
-        }
-
-        let cfg_rc = (api.usb_set_configuration)(h_cfg, qt.config_value as c_int);
-        info!(
-            "usb_set_configuration(qt={}) => rc={} ({})",
-            qt.config_value,
-            cfg_rc,
-            if cfg_rc < 0 { usb_err(api) } else { "OK".into() }
-        );
-        (api.usb_close)(h_cfg);
-        if cfg_rc < 0 {
-            bail!(
-                "Gagal mengaktifkan USB Configuration {} untuk Dock Connector: {}",
-                qt.config_value,
-                usb_err(api)
+        // Only call usb_set_configuration(qt.config_value) when not already in CFG=5 (DouWan 0x081BD1)!
+        if active_cfg != qt.config_value {
+            let cfg_rc = (api.usb_set_configuration)(h, qt.config_value as c_int);
+            info!(
+                "usb_set_configuration(valeria_cfg={}) => rc={cfg_rc} (prev={active_cfg})",
+                qt.config_value
+            );
+            if cfg_rc < 0 {
+                let err = usb_err(api);
+                let _ = (api.usb_close)(h);
+                bail!(
+                    "Gagal mengaktifkan USB Configuration {} untuk Dock Connector: {}",
+                    qt.config_value,
+                    err
+                );
+            }
+        } else {
+            info!(
+                "USB Configuration {} sudah aktif; mempertahankan pipa tanpa reset ulang",
+                qt.config_value
             );
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
 
-    // Step 3: Start Embedded USBMux v2 on Config 5 IFACE[1] (0xFE) FIRST and run Lockdown poke
-    // (`StartSession` + `StopSession`) BEFORE claiming IFACE[2] (0x2A)!
+        let claim_mux_rc = (api.usb_claim_interface)(h, mux_spec.interface_number as c_int);
+        if claim_mux_rc < 0 {
+            let err = usb_err(api);
+            let _ = (api.usb_close)(h);
+            bail!(
+                "Gagal mengklaim interface USBMux #{} pada CFG={}: {}",
+                mux_spec.interface_number,
+                qt.config_value,
+                err
+            );
+        }
+        // Best-effort software claim on interface 2 in libusb0.sys (zero USB bus traffic)
+        let claim_qt_rc = (api.usb_claim_interface)(h, qt.interface_number as c_int);
+        let claimed_qt_iface = if claim_qt_rc >= 0 {
+            Some(qt.interface_number)
+        } else {
+            None
+        };
+
+        Arc::new(SharedUsbDeviceHandle {
+            api,
+            handle_raw: h as usize,
+            claimed_mux_iface: Some(mux_spec.interface_number),
+            claimed_qt_iface,
+            qt_write_lock: std::sync::Mutex::new(()),
+        })
+    };
+
+    // Step 3: Start Embedded USBMux + Persistent Lockdown SSL ("iOSScreenCaptureAssistant")
     let effective_udid = if !active_dev.serial_norm.is_empty() {
         &active_dev.serial_norm
     } else {
         target_udid
     };
-    let mux_daemon = if let Some(mux_spec) = qt.mux_iface {
-        let daemon = EmbeddedUsbMuxDaemon::start(api, active_dev.dev_ptr, mux_spec, stop)?;
-        let (name, m_ios, pf) =
-            ensure_lockdown_trusted_session(&daemon, effective_udid, event_tx, stop)?;
-        if name.is_some() {
-            resolved_name = name;
-        }
-        if m_ios > 0 {
-            major_ios = m_ios;
-        }
-        trusted_pf = Some(pf);
-        Some(daemon)
-    } else {
-        None
+    let mux_daemon =
+        EmbeddedUsbMuxDaemon::start_with_shared_handle(api, Arc::clone(&shared_handle), mux_spec, stop)?;
+    let (lockdown_session, ld_name, ld_ios, ld_pt, trusted_pf) =
+        PersistentLockdownSession::start(&mux_daemon, effective_udid, event_tx, stop)?;
+    if ld_name.is_some() {
+        resolved_name = ld_name;
+    }
+    if ld_ios > 0 {
+        major_ios = ld_ios;
+    }
+    if !ld_pt.is_empty() {
+        product_type = ld_pt;
+    }
+
+    // Step 4: Arm 0x2A endpoints exactly like DouWan UsbRecorder::start (0x097BD0 + 0x0979A0):
+    //         usb_resetep(ep_in) + usb_resetep(ep_out) + vendor wake 0x40/0x40/0x6400/0x6400!
+    unsafe {
+        let h = shared_handle.raw();
+        let rep_in = (api.usb_resetep)(h, qt.ep_in as c_uint);
+        let rep_out = (api.usb_resetep)(h, qt.ep_out as c_uint);
+        let wake_rc = (api.usb_control_msg)(
+            h,
+            0x40,
+            0x40,
+            0x6400,
+            0x6400,
+            ptr::null_mut(),
+            0,
+            1000,
+        );
+        info!(
+            "DouWan UsbRecorder::start armed: cfg={}, qt_iface={} (alt={}), ep_in=0x{:02X} (reset={rep_in}), ep_out=0x{:02X} (reset={rep_out}), wake_0x40={wake_rc}",
+            qt.config_value, qt.interface_number, qt.alt_setting, qt.ep_in, qt.ep_out
+        );
+    }
+
+    let guard = UsbDockHandleGuard {
+        api,
+        shared_handle: Some(shared_handle),
+        lockdown_session: Some(lockdown_session),
+        mux_daemon: Some(mux_daemon),
+        ep_out: Some(qt.ep_out),
+        max_packet_size: qt.max_packet_size,
+        device_audio_clock_ref: 0,
     };
 
-    // Step 4: Open handle for IFACE[2] (0x2A), claim interface, UNCONDITIONALLY call
-    // `usb_set_altinterface(0)` to arm the IN/OUT bulk endpoints, and clear endpoint halt!
-    unsafe {
-        let h = (api.usb_open)(active_dev.dev_ptr as *mut usb_device);
-        if h.is_null() {
-            bail!("Gagal membuka handle Dock Connector: {}", usb_err(api));
-        }
-
-        let mut guard = UsbDockHandleGuard {
-            api,
-            handle: h,
-            mux_daemon,
-            claimed_iface: None,
-            ep_out: None,
-            mux_config_value: mux_cfg,
-            device_audio_clock_ref: 0,
-            reset_on_drop: true,
-        };
-
-        let claim_rc = (api.usb_claim_interface)(h, qt.interface_number as c_int);
-        if claim_rc < 0 {
-            bail!(
-                "Gagal mengklaim interface Dock Connector #{} (cfg={}): {}",
-                qt.interface_number,
-                qt.config_value,
-                usb_err(api)
-            );
-        }
-        guard.claimed_iface = Some(qt.interface_number);
-
-        let alt_rc = (api.usb_set_altinterface)(h, qt.alt_setting as c_int);
-        let cf_in = (api.usb_control_msg)(
-            h,
-            0x02,
-            0x01,
-            0,
-            qt.ep_in as c_int,
-            ptr::null_mut(),
-            0,
-            500,
-        );
-        let cf_out = (api.usb_control_msg)(
-            h,
-            0x02,
-            0x01,
-            0,
-            qt.ep_out as c_int,
-            ptr::null_mut(),
-            0,
-            500,
-        );
-        info!(
-            "USB Dock armed: set_altinterface({})={alt_rc}, clearFeature(in={cf_in}, out={cf_out})",
-            qt.alt_setting
-        );
-        guard.ep_out = Some(qt.ep_out);
-
-        info!(
-            "USB Dock Connector siap: cfg={}, iface={}, ep_in=0x{:02X}, ep_out=0x{:02X}, iOS_major={}",
-            qt.config_value, qt.interface_number, qt.ep_in, qt.ep_out, major_ios
-        );
-        Ok((guard, qt, resolved_name, major_ios, trusted_pf))
-    }
+    Ok((guard, qt, resolved_name, major_ios, product_type, trusted_pf))
 }
 
 /// Fallback USB discovery via `libusb0.dll` in case an iPhone is already in QuickTime/Dock config
@@ -3151,6 +3617,7 @@ pub fn run_coredevice_over_libusb(
 ///   streams over USB Configuration #5 `0xFF/0x2A` bulk (`"Valeria": false` = `"Dock Connector"`).
 /// - Modern hardware (`iPhone 7/8/X..16+` on `iOS 16–27+`) uses `APValeria` AirPlay v2 over
 ///   USB Configuration #6 CDC-NCM DirectLink (`en2`, `192.168.252.1:7000`) at native Retina 60fps.
+#[cfg(test)]
 pub(crate) fn is_apvaleria_screen_sender(product_type: &str, major_ios: u32) -> bool {
     if major_ios > 0 && major_ios <= 15 {
         return false;
@@ -3353,7 +3820,9 @@ pub fn run_usb_dock_session(
         }
     };
 
-    // Step 1: Pre-inspect Lockdown metadata (`DeviceName`, `ProductType`, `ProductVersion`) & ensure Trust
+    // Step 1: Primary DouWan-identical USB Configuration #5 `0xFF/0x2A` Valeria path (`"Valeria": true`,
+    // `9:41` status bar + full battery + `"Dock Connector"` 48 kHz LPCM audio + native Retina 60fps video)
+    // across ALL iPhones and iPads!
     let base_dev = find_target_device(api, &udid)
         .ok_or_else(|| anyhow!("Perangkat iPhone USB tidak ditemukan lewat libusb-win32"))?;
     let mut eff_udid = if !base_dev.serial_norm.is_empty() {
@@ -3362,104 +3831,51 @@ pub fn run_usb_dock_session(
         udid.clone()
     };
     let mut resolved_name = device_name.clone();
-    let mut major_ios = 0u32;
-    let mut product_type = String::new();
-    let mut trusted_pf: Option<PairingFile> = None;
 
-    if let Some(mspec) = base_dev
-        .mux_spec
-        .or_else(|| base_dev.qt_spec.and_then(|q| q.mux_iface))
+    let (mut guard, qt, real_name, major_ios, mut product_type, pf_active) =
+        activate_douwan_valeria_session(api, &eff_udid, &event_tx, &stop)?;
+    if let Some(n) = real_name
+        && !n.trim().is_empty()
     {
-        if let Some(mcfg) = base_dev.mux_config_value {
-            unsafe {
-                let h = (api.usb_open)(base_dev.dev_ptr as *mut usb_device);
-                if !h.is_null() {
-                    let mut cur_cfg: u8 = 0;
-                    let _ = (api.usb_control_msg)(
-                        h,
-                        0x80,
-                        0x08,
-                        0,
-                        0,
-                        &mut cur_cfg as *mut u8,
-                        1,
-                        500,
-                    );
-                    if cur_cfg != mcfg {
-                        let _ = (api.usb_set_configuration)(h, mcfg as c_int);
-                    }
-                    let _ = (api.usb_close)(h);
-                }
-            }
+        resolved_name = n;
+    }
+    let trusted_pf: Option<PairingFile> = Some(pf_active);
+
+    frames.set_control_status(false, "Dock Connector (View + Lossless Audio)");
+    let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+        "Menghubungkan USB Dock Connector (9:41 Valeria) ke {resolved_name}..."
+    )));
+
+    let valeria_res = run_dock_protocol_loop(
+        api,
+        &mut guard,
+        qt,
+        &resolved_name,
+        &event_tx,
+        &frames,
+        &audio,
+        &input_rx,
+        &stop,
+    );
+    drop(guard);
+
+    match valeria_res {
+        Err(err)
+            if err.downcast_ref::<DockPingTimeout>().is_some()
+                && !stop.load(Ordering::Relaxed) =>
+        {
+            warn!(
+                "Interface USB 0x2A tidak merespons pada {product_type} (iOS {major_ios}); beralih ke fallback USB DirectLink (CFG=6 en2) AirPlay v2!"
+            );
         }
-        if let Ok(pre_mux) = EmbeddedUsbMuxDaemon::start(api, base_dev.dev_ptr, mspec, &stop) {
-            if let Ok((rname, m_ios, pf)) =
-                ensure_lockdown_trusted_session(&pre_mux, &eff_udid, &event_tx, &stop)
-            {
-                if let Some(n) = rname {
-                    resolved_name = n;
-                }
-                major_ios = m_ios;
-                if let Some(pt) = query_product_type_via_mux(&pre_mux, &pf) {
-                    product_type = pt;
-                }
-                trusted_pf = Some(pf);
-            }
-            drop(pre_mux);
-            std::thread::sleep(Duration::from_millis(80));
+        other => {
+            audio.flush();
+            frames.set_audio_active(false);
+            return other;
         }
     }
 
-    // Step 2: Legacy 2013–2016 `0xFF/0x2A` USB Bulk path (`"Valeria": false` = `"Dock Connector"`)
-    if !is_apvaleria_screen_sender(&product_type, major_ios) {
-        let (mut guard, qt, real_name, m_ios, pf2) =
-            activate_and_claim_qt_interface(api, &eff_udid, &event_tx, &stop)?;
-        if let Some(n) = real_name {
-            resolved_name = n;
-        }
-        if m_ios > 0 {
-            major_ios = m_ios;
-        }
-        if pf2.is_some() {
-            trusted_pf = pf2;
-        }
-
-        frames.set_control_status(false, "Dock Connector (View + Lossless Audio)");
-        let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-            "Menunggu stream video USB Dock Connector (0x2A) dari {resolved_name}..."
-        )));
-
-        let legacy_res = run_dock_protocol_loop(
-            api,
-            &mut guard,
-            qt,
-            &resolved_name,
-            &event_tx,
-            &frames,
-            &audio,
-            &input_rx,
-            &stop,
-        );
-        drop(guard);
-
-        match legacy_res {
-            Err(err)
-                if err.downcast_ref::<DockPingTimeout>().is_some()
-                    && !stop.load(Ordering::Relaxed) =>
-            {
-                info!(
-                    "Interface legacy 0x2A tidak merespons pada {product_type} (iOS {major_ios}); beralih ke USB DirectLink (CFG=6 en2) AirPlay v2!"
-                );
-            }
-            other => {
-                audio.flush();
-                frames.set_audio_active(false);
-                return other;
-            }
-        }
-    }
-
-    // Step 3: Modern `APValeria` USB Configuration #6 CDC-NCM DirectLink (`en2`) + AirPlay v2 Receiver
+    // Step 2: Fallback `APValeria` USB Configuration #6 CDC-NCM DirectLink (`en2`) + PlayFair v3 AirPlay v2 Receiver
     let (dev_ptr, ncm_spec, idle_cfg, ncm_udid, prod_name) =
         crate::ncm_net::activate_ncm_direct_link(api, &eff_udid, &stop)?;
     if !ncm_udid.is_empty() {
@@ -3543,7 +3959,7 @@ pub fn run_usb_dock_session(
 
         frames.set_control_status(false, "Dock Connector (View + Audio)");
         let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-            "USB Dock Connector aktif ({resolved_name} • {max_dim}p 60fps via USB DirectLink)..."
+            "Pilih 'ScreenX' di Screen Mirroring iPhone ({resolved_name} • {max_dim}p 60fps via USB DirectLink)..."
         )));
 
         // Best-effort automatic APValeria endpoint activation over en2 Rapport/UGL
@@ -3602,24 +4018,17 @@ pub fn run_usb_dock_session(
     session_res
 }
 
-fn bulk_write_all(api: &LibUsb0, handle: *mut c_void, ep_out: u8, bytes: &[u8]) -> Result<()> {
-    let rc = unsafe {
-        (api.usb_bulk_write)(
-            handle,
-            ep_out as c_int,
-            bytes.as_ptr(),
-            bytes.len() as c_int,
-            1500,
-        )
-    };
-    if rc < 0 {
-        bail!("USB Dock bulk_write gagal ({rc}): {}", usb_err(api));
-    }
-    Ok(())
-}
-
 struct DockProtocolState {
+    handshake_seen: bool,
     connected_emitted: bool,
+    ping_sent: bool,
+    hpd1_sent: bool,
+    proactive_ping_at: Option<Instant>,
+    pending_hpd1_at: Option<Instant>,
+    fallback_hpd1_at: Option<Instant>,
+    pending_hpa1: Option<(Instant, u64)>,
+    cvrp_active: bool,
+    active_video_ref: u64,
     host_clock: CmClock,
     local_audio_clock: CmClock,
     device_audio_clock_ref: u64,
@@ -3637,7 +4046,16 @@ struct DockProtocolState {
 impl DockProtocolState {
     fn new() -> Self {
         Self {
+            handshake_seen: false,
             connected_emitted: false,
+            ping_sent: false,
+            hpd1_sent: false,
+            proactive_ping_at: None,
+            pending_hpd1_at: None,
+            fallback_hpd1_at: None,
+            pending_hpa1: None,
+            cvrp_active: false,
+            active_video_ref: 0,
             host_clock: CmClock::new(),
             local_audio_clock: CmClock::new(),
             device_audio_clock_ref: 0,
@@ -3650,6 +4068,67 @@ impl DockProtocolState {
             video_sink: None,
             audio_fmt: ParsedAudioFormat::default(),
             pcm_scratch: Vec::with_capacity(4096),
+        }
+    }
+
+    fn arm_startup_timers(&mut self, now: Instant) {
+        // Matches DouWan IRecorder::start (0x0953D9 & 0x09541E):
+        // - +100ms proactive PING if iOS has not sent PING first,
+        // - +1800ms fallback HPD1 if iOS waits for HPD1 before sending CWPA/AFMT.
+        self.proactive_ping_at = Some(now + Duration::from_millis(100));
+        self.fallback_hpd1_at = Some(now + Duration::from_millis(1800));
+    }
+
+    fn flush_due_timers(
+        &mut self,
+        now: Instant,
+        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if !self.ping_sent
+            && let Some(deadline) = self.proactive_ping_at
+            && now >= deadline
+        {
+            self.proactive_ping_at = None;
+            self.ping_sent = true;
+            let ping = build_ping_packet();
+            write_pkt(&ping)?;
+            info!("Proactive DouWan PING (16B, +100ms) terkirim ke iPhone");
+        }
+
+        if let Some((deadline, clk_ref)) = self.pending_hpa1
+            && now >= deadline
+        {
+            self.pending_hpa1 = None;
+            let hpa1 = build_hpa1_packet(clk_ref);
+            write_pkt(&hpa1)?;
+            info!("DouWan ASYN HPA1 (337B, deviceName='Valeria' -> Dock Connector 48kHz LPCM) terkirim!");
+        }
+
+        if !self.hpd1_sent {
+            let due_afmt = self.pending_hpd1_at.is_some_and(|t| now >= t);
+            let due_fallback = self.fallback_hpd1_at.is_some_and(|t| now >= t);
+            if due_afmt || due_fallback {
+                self.pending_hpd1_at = None;
+                self.fallback_hpd1_at = None;
+                self.hpd1_sent = true;
+                let hpd1 = build_douwan_hpd1_packet();
+                write_pkt(&hpd1)?;
+                info!(
+                    "DouWan ASYN HPD1 (172B, Valeria=true -> 9:41 + full battery + Retina) terkirim!"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_connected_if_needed(&mut self, device_name: &str, event_tx: &Sender<BackendEvent>) {
+        if !self.connected_emitted {
+            self.connected_emitted = true;
+            let _ = event_tx.send(BackendEvent::Connected {
+                device_name: device_name.to_string(),
+                transport: ConnectionTransport::Usb,
+                control_capable: false,
+            });
         }
     }
 
@@ -3677,38 +4156,37 @@ impl DockProtocolState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_dock_frame(
     data: &[u8],
-    api: &LibUsb0,
-    guard: &mut UsbDockHandleGuard,
-    qt: QtInterfaceSpec,
     device_name: &str,
     event_tx: &Sender<BackendEvent>,
     st: &mut DockProtocolState,
     frames: &Arc<FrameStore>,
     audio: &Arc<AudioPlayer>,
+    write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     if data.len() < 4 {
         return Ok(());
     }
     let top_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    if !st.connected_emitted && matches!(top_magic, MAGIC_PING | MAGIC_SYNC | MAGIC_ASYN) {
-        st.connected_emitted = true;
-        let _ = event_tx.send(BackendEvent::Connected {
-            device_name: device_name.to_string(),
-            transport: ConnectionTransport::Usb,
-            control_capable: false,
-        });
+    if matches!(top_magic, MAGIC_PING | MAGIC_SYNC | MAGIC_ASYN) {
+        st.handshake_seen = true;
     }
+
     match top_magic {
         MAGIC_PING => {
-            info!("PING diterima dari iPhone Dock Connector — membalas PING + HPD1 (Valeria=false) x2!");
-            let ping = build_ping_packet();
-            bulk_write_all(api, guard.handle, qt.ep_out, &ping)?;
-            // `Valeria = false` selects true hardware Dock Connector (基座接口) mode!
-            let hpd1 = build_hpd1_packet_mode(2576.0, 1440.0, false);
-            bulk_write_all(api, guard.handle, qt.ep_out, &hpd1)?;
-            bulk_write_all(api, guard.handle, qt.ep_out, &hpd1)?;
+            // Replicate DouWan IRecorder::onPing (0x093A6A -> 0x094DC0):
+            // Reply with 16-byte PING once if not already sent by the +100ms timer.
+            if !st.ping_sent {
+                st.ping_sent = true;
+                st.proactive_ping_at = None;
+                let ping = build_ping_packet();
+                write_pkt(&ping)?;
+                info!("PING diterima dari iPhone (0x2A) -> membalas PING (16B)");
+            } else {
+                debug!("PING diterima dari iPhone (0x2A) — PING host sudah terkirim");
+            }
         }
         MAGIC_SYNC => {
             if data.len() < 24 {
@@ -3721,8 +4199,8 @@ fn handle_dock_frame(
 
             match sub_magic {
                 SYNC_OG => {
-                    let reply = build_og_or_stop_reply(corr_id);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
+                    let reply = build_og_reply(corr_id);
+                    write_pkt(&reply)?;
                 }
                 SYNC_CWPA => {
                     let dev_clock_ref = if rem.len() >= 8 {
@@ -3731,46 +4209,17 @@ fn handle_dock_frame(
                         clock_ref
                     };
                     st.device_audio_clock_ref = dev_clock_ref;
-                    guard.device_audio_clock_ref = dev_clock_ref;
                     st.local_audio_clock = CmClock::new();
 
-                    // Request full Retina resolution (`Valeria = false` = true Dock Connector mode + EAT! audio)
-                    let hpd1 = build_hpd1_packet_mode(2576.0, 1440.0, false);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &hpd1)?;
-                    bulk_write_all(api, guard.handle, qt.ep_out, &hpd1)?;
-
-                    let local_ref = dev_clock_ref.wrapping_add(1000);
-                    let reply = build_clock_ref_reply(corr_id, local_ref);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
-
-                    let hpa1 = build_hpa1_packet(dev_clock_ref);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &hpa1)?;
-                    info!("Handshake Dock Connector (CWPA + HPD1 Retina + HPA1 LPCM) terkirim!");
-                }
-                SYNC_CVRP => {
-                    let dev_video_ref = if rem.len() >= 8 {
-                        u64::from_le_bytes(rem[0..8].try_into().unwrap())
-                    } else {
-                        clock_ref
-                    };
-                    let need = build_asyn_simple(ASYN_NEED, dev_video_ref);
-                    st.need_msg = Some(need);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &need)?;
-
-                    let reply_ref = dev_video_ref.wrapping_add(0x10_00AF);
-                    let reply = build_clock_ref_reply(corr_id, reply_ref);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
-                    info!("Sinkronisasi video Dock Connector (CVRP + NEED) aktif!");
-                }
-                SYNC_CLOK => {
-                    st.host_clock = CmClock::new();
-                    let reply_ref = clock_ref.wrapping_add(0x1_0000);
-                    let reply = build_clock_ref_reply(corr_id, reply_ref);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
-                }
-                SYNC_TIME => {
-                    let reply = build_time_reply(corr_id, st.host_clock.now());
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
+                    // Replicate DouWan 0x094961..0x094A3D:
+                    // Reply 28B clock_ref immediately, then schedule 337B ASYN HPA1 at +5ms!
+                    let reply = build_clock_ref_reply(corr_id, st.host_clock.host_clock_ref());
+                    write_pkt(&reply)?;
+                    st.pending_hpa1 =
+                        Some((Instant::now() + Duration::from_millis(5), dev_clock_ref));
+                    info!(
+                        "SYNC cwpa diterima (dev_audio_ref=0x{dev_clock_ref:016X}) -> RPLY(28B) + HPA1(+5ms)"
+                    );
                 }
                 SYNC_AFMT => {
                     if rem.len() >= 36 {
@@ -3780,7 +4229,7 @@ fn handle_dock_frame(
                         let flags = u32::from_le_bytes(rem[12..16].try_into().unwrap_or([0; 4]));
                         let ch = u32::from_le_bytes(rem[28..32].try_into().unwrap_or([0; 4]));
                         let bits = u32::from_le_bytes(rem[32..36].try_into().unwrap_or([0; 4]));
-                        if rate_f >= 8_000.0 && rate_f <= 192_000.0 {
+                        if (8_000.0..=192_000.0).contains(&rate_f) {
                             st.audio_fmt = ParsedAudioFormat {
                                 sample_rate: rate_f.round() as u32,
                                 format_flags: flags,
@@ -3789,25 +4238,90 @@ fn handle_dock_frame(
                             };
                         }
                     }
+                    // Replicate DouWan 0x094860..0x094957:
+                    // 1) ASYN NEED(0) (20B), 2) 266B RPLY(afmt), 3) schedule 172B HPD1 at +100ms!
+                    let audio_need = build_asyn_simple(ASYN_NEED, 0);
+                    write_pkt(&audio_need)?;
                     let reply = build_afmt_reply(corr_id);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
+                    write_pkt(&reply)?;
+                    if !st.hpd1_sent {
+                        st.pending_hpd1_at = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                    info!("SYNC afmt diterima -> ASYN NEED(0) + RPLY(266B) + HPD1(+100ms)");
+                }
+                SYNC_CVRP => {
+                    let dev_video_ref = if rem.len() >= 8 {
+                        u64::from_le_bytes(rem[0..8].try_into().unwrap())
+                    } else {
+                        clock_ref
+                    };
+                    if st.device_audio_clock_ref != 0 {
+                        st.pending_hpa1 = Some((
+                            Instant::now() + Duration::from_millis(5),
+                            st.device_audio_clock_ref,
+                        ));
+                    }
+                    // Replicate DouWan 0x0946AB..0x0947A1:
+                    // Accept primary video resource; reject secondary DisallowMultiplePlayResources with -12910 (0xFFFFCD92).
+                    if !st.cvrp_active || st.active_video_ref == dev_video_ref {
+                        st.cvrp_active = true;
+                        st.active_video_ref = dev_video_ref;
+
+                        // Send 28B RPLY FIRST so iOS completes SYNC cvrp before receiving ASYN NEED!
+                        let reply = build_clock_ref_reply(corr_id, st.host_clock.host_clock_ref());
+                        write_pkt(&reply)?;
+
+                        let need = build_asyn_simple(ASYN_NEED, dev_video_ref);
+                        st.need_msg = Some(need);
+                        write_pkt(&need)?;
+
+                        st.emit_connected_if_needed(device_name, event_tx);
+                        info!(
+                            "SYNC cvrp diterima (dev_video_ref=0x{dev_video_ref:016X}) -> RPLY(28B) + ASYN NEED(20B) aktif!"
+                        );
+                    } else {
+                        let busy = build_cvrp_busy_reply(corr_id);
+                        write_pkt(&busy)?;
+                        info!(
+                            "Secondary SYNC cvrp (0x{dev_video_ref:016X}) ditolak bersih dengan 0xFFFFCD92"
+                        );
+                    }
+                }
+                SYNC_CLOK => {
+                    st.host_clock = CmClock::new();
+                    let reply = build_clock_ref_reply(corr_id, st.host_clock.host_clock_ref());
+                    write_pkt(&reply)?;
+                }
+                SYNC_TIME => {
+                    let reply = build_time_reply(corr_id, st.host_clock.now());
+                    write_pkt(&reply)?;
                 }
                 SYNC_SKEW => {
                     let reply = build_skew_reply(corr_id, st.compute_skew());
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
+                    write_pkt(&reply)?;
                 }
                 SYNC_STOP => {
                     st.first_audio_pts = None;
                     st.last_audio_pts = None;
-                    let reply = build_og_or_stop_reply(corr_id);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
+                    let reply = build_stop_reply(corr_id);
+                    write_pkt(&reply)?;
                 }
-                SYNC_CPRP | SYNC_MPEC | SYNC_STAT => {
-                    let reply = build_empty_dict_reply(corr_id);
-                    bulk_write_all(api, guard.handle, qt.ep_out, &reply)?;
+                SYNC_STAT => {
+                    let reply = build_stat_reply(corr_id);
+                    write_pkt(&reply)?;
+                }
+                SYNC_CEPM | SYNC_MPEC_ALT => {
+                    let reply = build_cepm_reply(corr_id);
+                    write_pkt(&reply)?;
+                }
+                SYNC_CPRP => {
+                    let reply = build_cprp_reply(corr_id);
+                    write_pkt(&reply)?;
                 }
                 other => {
-                    debug!("Mengabaikan SYNC tidak dikenal: 0x{other:08X}");
+                    debug!("Mengabaikan SYNC tidak dikenal: 0x{other:08X} -> membalas OG 24B");
+                    let reply = build_og_reply(corr_id);
+                    write_pkt(&reply)?;
                 }
             }
         }
@@ -3815,12 +4329,14 @@ fn handle_dock_frame(
             if data.len() < 16 {
                 return Ok(());
             }
+            let async_ref = u64::from_le_bytes(data[4..12].try_into().unwrap());
             let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
             match sub_magic {
                 ASYN_FEED => {
+                    st.emit_connected_if_needed(device_name, event_tx);
                     // Request the next frame immediately so USB pipeline stays full at 60fps
                     if let Some(need) = st.need_msg {
-                        let _ = bulk_write_all(api, guard.handle, qt.ep_out, &need);
+                        let _ = write_pkt(&need);
                     }
                     frames.record_received_bytes(data.len());
 
@@ -3865,8 +4381,9 @@ fn handle_dock_frame(
                                 || st.current_video_dims.0 == CODEC_HEV1;
                             let mut annex_b = if emit_params_now && !st.cached_param_sets.is_empty()
                             {
-                                let mut v =
-                                    Vec::with_capacity(st.cached_param_sets.len() + raw_nalus.len() + 16);
+                                let mut v = Vec::with_capacity(
+                                    st.cached_param_sets.len() + raw_nalus.len() + 16,
+                                );
                                 v.extend_from_slice(&st.cached_param_sets);
                                 v.extend_from_slice(&length_prefixed_to_annex_b(
                                     raw_nalus,
@@ -3884,15 +4401,15 @@ fn handle_dock_frame(
                                 )
                             };
 
-                            if !annex_b.is_empty() {
-                                if let Some(sink) = st.video_sink.as_mut() {
-                                    sink.push(
-                                        std::mem::take(&mut annex_b),
-                                        &st.cached_param_sets,
-                                        frames,
-                                        "USB Dock Connector 60fps",
-                                    )?;
-                                }
+                            if !annex_b.is_empty()
+                                && let Some(sink) = st.video_sink.as_mut()
+                            {
+                                sink.push(
+                                    std::mem::take(&mut annex_b),
+                                    &st.cached_param_sets,
+                                    frames,
+                                    "USB Dock Connector 60fps",
+                                )?;
                             }
                         }
                     }
@@ -3921,7 +4438,16 @@ fn handle_dock_frame(
                         }
                     }
                 }
-                ASYN_SPRP | ASYN_SRAT | ASYN_TBAS | ASYN_TJMP | ASYN_RELS => {}
+                ASYN_RELS => {
+                    if st.cvrp_active && (async_ref == st.active_video_ref || async_ref == 0) {
+                        info!("ASYN rels diterima -> merilis resource video CVRP aktif");
+                        st.cvrp_active = false;
+                        st.active_video_ref = 0;
+                        st.need_msg = None;
+                    }
+                }
+                ASYN_SPRP | ASYN_SRAT | ASYN_TBAS | ASYN_TJMP | ASYN_TSMU | ASYN_UCLK
+                | ASYN_BGNM | ASYN_ENDM | ASYN_AVPT | ASYN_IOUT => {}
                 other => {
                     debug!("Mengabaikan ASYN tidak dikenal: 0x{other:08X}");
                 }
@@ -3938,14 +4464,12 @@ fn handle_dock_frame(
 fn drain_framed_packets(
     rx_buf: &mut Vec<u8>,
     rx_pos: &mut usize,
-    api: &LibUsb0,
-    guard: &mut UsbDockHandleGuard,
-    qt: QtInterfaceSpec,
     device_name: &str,
     event_tx: &Sender<BackendEvent>,
     st: &mut DockProtocolState,
     frames: &Arc<FrameStore>,
     audio: &Arc<AudioPlayer>,
+    write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     loop {
         let avail = rx_buf.len().saturating_sub(*rx_pos);
@@ -3974,14 +4498,12 @@ fn drain_framed_packets(
         *rx_pos = end;
         handle_dock_frame(
             &rx_buf[start..end],
-            api,
-            guard,
-            qt,
             device_name,
             event_tx,
             st,
             frames,
             audio,
+            write_pkt,
         )?;
     }
 
@@ -4023,7 +4545,17 @@ fn run_dock_protocol_loop(
     const URB_COUNT: usize = 4;
     const URB_BUF_SIZE: usize = 64 * 1024;
 
+    let shared = guard
+        .shared_handle
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow!("Handle USB Valeria tidak aktif"))?;
+    let h_raw = shared.raw();
+
     let mut st = DockProtocolState::new();
+    let loop_start = Instant::now();
+    st.arm_startup_timers(loop_start);
+
     let mut rx_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_pos: usize = 0;
 
@@ -4032,44 +4564,71 @@ fn run_dock_protocol_loop(
         while input_rx.try_recv().is_ok() {}
     };
 
-    // Phase 1: Synchronous initial handshake read (matching QuickTime.cpp ReceiveLoop)
-    // Avoids queueing 4 overlapped URBs before iOS sends its initial 16-byte PING packet.
+    // Phase 1: Synchronous initial handshake read (matching DouWan UsbRecorder::readLoop)
+    // Short 40ms timeout ensures +5ms HPA1 and +100ms PING / HPD1 timers fire with millisecond precision!
     let mut hs_buf = vec![0u8; URB_BUF_SIZE];
-    let mut hs_attempts = 0u32;
+    let mut wake_retry_sent = false;
     while !stop.load(Ordering::Relaxed) && !st.connected_emitted {
         drain_inputs();
+        {
+            let mut write_fn =
+                |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
+            st.flush_due_timers(Instant::now(), &mut write_fn)?;
+        }
+
         let n = unsafe {
             (api.usb_bulk_read)(
-                guard.handle,
+                h_raw,
                 qt.ep_in as c_int,
                 hs_buf.as_mut_ptr(),
                 hs_buf.len() as c_int,
-                800,
+                40,
             )
         };
         if n > 0 {
-            info!("Initial USB Dock packet diterima ({n} bytes)!");
             rx_buf.extend_from_slice(&hs_buf[..n as usize]);
+            let mut write_fn =
+                |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
             drain_framed_packets(
                 &mut rx_buf,
                 &mut rx_pos,
-                api,
-                guard,
-                qt,
                 device_name,
                 event_tx,
                 &mut st,
                 frames,
                 audio,
+                &mut write_fn,
             )?;
-        } else if n == LIBUSB0_ETIMEDOUT {
-            hs_attempts += 1;
-            info!("Handshake wait #{hs_attempts}: menunggu PING dari iPhone...");
-            if hs_attempts >= 3 {
+            guard.device_audio_clock_ref = st.device_audio_clock_ref;
+            st.flush_due_timers(Instant::now(), &mut write_fn)?;
+        } else if n == LIBUSB0_ETIMEDOUT || n == 0 {
+            let elapsed = loop_start.elapsed();
+            if !st.handshake_seen && !wake_retry_sent && elapsed >= Duration::from_millis(2500) {
+                wake_retry_sent = true;
+                let wake_rc = unsafe {
+                    (api.usb_control_msg)(
+                        h_raw,
+                        0x40,
+                        0x40,
+                        0x6400,
+                        0x6400,
+                        ptr::null_mut(),
+                        0,
+                        500,
+                    )
+                };
+                let ping = build_ping_packet();
+                let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &ping);
+                info!("DouWan 0x2A wakeup nudge (+2.5s): ctrl_0x40={wake_rc}");
+            }
+            if !st.handshake_seen && elapsed >= Duration::from_millis(6500) {
                 return Err(anyhow::Error::new(DockPingTimeout));
             }
-        } else if n == 0 {
-            continue;
+            if st.handshake_seen && elapsed >= Duration::from_secs(14) {
+                bail!(
+                    "Handshake USB Dock Connector (0x2A) diterima tetapi iPhone belum memulai stream video. Buka kunci layar iPhone lalu coba kembali."
+                );
+            }
         } else {
             bail!(
                 "Gagal membaca handshake USB Dock Connector ({n}): {}",
@@ -4078,7 +4637,7 @@ fn run_dock_protocol_loop(
         }
     }
 
-    // Prefer 4-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
+    // Phase 2: 4-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
     if let (Some(setup_fn), Some(submit_fn), Some(reap_fn), Some(cancel_fn), Some(free_fn)) = (
         api.usb_bulk_setup_async,
         api.usb_submit_async,
@@ -4092,7 +4651,7 @@ fn run_dock_protocol_loop(
 
         unsafe {
             for i in 0..URB_COUNT {
-                if setup_fn(guard.handle, &mut contexts[i], qt.ep_in) < 0 {
+                if setup_fn(h_raw, &mut contexts[i], qt.ep_in) < 0 {
                     async_ok = false;
                     break;
                 }
@@ -4113,11 +4672,20 @@ fn run_dock_protocol_loop(
             let mut slot = 0usize;
             let mut consecutive_errs = 0u32;
             let mut loop_res = Ok(());
-            let mut last_wake_poke = Instant::now();
 
             while !stop.load(Ordering::Relaxed) {
                 drain_inputs();
-                let n = unsafe { reap_fn(contexts[slot], 100) };
+                {
+                    let mut write_fn = |pkt: &[u8]| {
+                        bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)
+                    };
+                    if let Err(err) = st.flush_due_timers(Instant::now(), &mut write_fn) {
+                        loop_res = Err(err);
+                        break;
+                    }
+                }
+
+                let n = unsafe { reap_fn(contexts[slot], 30) };
                 if n > 0 {
                     consecutive_errs = 0;
                     rx_buf.extend_from_slice(&buffers[slot][..n as usize]);
@@ -4130,23 +4698,24 @@ fn run_dock_protocol_loop(
                     }
                     slot = (slot + 1) % URB_COUNT;
 
+                    let mut write_fn = |pkt: &[u8]| {
+                        bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)
+                    };
                     if let Err(err) = drain_framed_packets(
                         &mut rx_buf,
                         &mut rx_pos,
-                        api,
-                        guard,
-                        qt,
                         device_name,
                         event_tx,
                         &mut st,
                         frames,
                         audio,
+                        &mut write_fn,
                     ) {
                         loop_res = Err(err);
                         break;
                     }
+                    guard.device_audio_clock_ref = st.device_audio_clock_ref;
                 } else if n == 0 {
-                    // ZLP completed; resubmit and advance
                     unsafe {
                         let _ = submit_fn(
                             contexts[slot],
@@ -4156,34 +4725,6 @@ fn run_dock_protocol_loop(
                     }
                     slot = (slot + 1) % URB_COUNT;
                 } else if n == LIBUSB0_ETIMEDOUT {
-                    // Only nudge once every 2.0s if iOS hasn't started PING yet (never spam every 80ms!)
-                    if !st.connected_emitted && last_wake_poke.elapsed() >= Duration::from_millis(2000)
-                    {
-                        last_wake_poke = Instant::now();
-                        let wake_rc = unsafe {
-                            (api.usb_control_msg)(
-                                guard.handle,
-                                0x40,
-                                0x40,
-                                0x6400,
-                                0x6400,
-                                ptr::null_mut(),
-                                0,
-                                500,
-                            )
-                        };
-                        let ping = build_ping_packet();
-                        let ping_rc = unsafe {
-                            (api.usb_bulk_write)(
-                                guard.handle,
-                                qt.ep_out as c_int,
-                                ping.as_ptr(),
-                                ping.len() as c_int,
-                                500,
-                            )
-                        };
-                        info!("Wakeup nudge (2s): ctrl_0x40={wake_rc}, ping_write={ping_rc}");
-                    }
                     continue;
                 } else {
                     consecutive_errs += 1;
@@ -4233,30 +4774,36 @@ fn run_dock_protocol_loop(
     let mut consecutive_errs = 0u32;
     while !stop.load(Ordering::Relaxed) {
         drain_inputs();
+        {
+            let mut write_fn =
+                |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
+            st.flush_due_timers(Instant::now(), &mut write_fn)?;
+        }
         let n = unsafe {
             (api.usb_bulk_read)(
-                guard.handle,
+                h_raw,
                 qt.ep_in as c_int,
                 read_buf.as_mut_ptr(),
                 read_buf.len() as c_int,
-                80,
+                40,
             )
         };
         if n > 0 {
             consecutive_errs = 0;
             rx_buf.extend_from_slice(&read_buf[..n as usize]);
+            let mut write_fn =
+                |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
             drain_framed_packets(
                 &mut rx_buf,
                 &mut rx_pos,
-                api,
-                guard,
-                qt,
                 device_name,
                 event_tx,
                 &mut st,
                 frames,
                 audio,
+                &mut write_fn,
             )?;
+            guard.device_audio_clock_ref = st.device_audio_clock_ref;
         } else if n == 0 || n == LIBUSB0_ETIMEDOUT {
             continue;
         } else {
@@ -4296,18 +4843,18 @@ mod tests {
             }
         }
 
-        // 2. Verify exact Dock Connector wire packet lengths, headers, `"Valeria": false`, and 48 kHz SKEW
+        // 2. Verify exact DouWan wire packet lengths, headers, `"Valeria": true` (9:41), and 48 kHz SKEW
         assert_eq!(DockProtocolState::new().compute_skew(), 48_000.0);
         let ping = build_ping_packet();
         assert_eq!(
             ping,
             [16, 0, 0, 0, b'g', b'n', b'i', b'p', 1, 0, 0, 0, 1, 0, 0, 0]
         );
-        let hpd1 = build_hpd1_packet(1920.0, 1200.0);
-        assert_eq!(hpd1.len(), 266);
+        let hpd1 = build_douwan_hpd1_packet();
+        assert_eq!(hpd1.len(), 172); // 0xAC exact DouWan Valeria=true HPD1!
         assert_eq!(&hpd1[4..8], &MAGIC_ASYN.to_le_bytes());
         assert_eq!(&hpd1[16..20], &ASYN_HPD1.to_le_bytes());
-        assert_eq!(hpd1.last().copied(), Some(0)); // "Valeria": false = Dock Connector (基座接口)
+        assert_eq!(hpd1[59], 1); // byte 8 + 0x33 = 59: "Valeria" bulv == 1 (true -> 9:41 + full battery!)
 
         assert!(is_apvaleria_screen_sender("iPhone15,2", 27));
         assert!(is_apvaleria_screen_sender("iPhone12,1", 17));
@@ -4315,13 +4862,24 @@ mod tests {
         assert!(!is_apvaleria_screen_sender("iPad6,11", 15));
 
         let hpa1 = build_hpa1_packet(0x1234_5678);
-        assert_eq!(hpa1.len(), 337);
+        assert_eq!(hpa1.len(), 337); // 0x151 exact DouWan HPA1
         assert_eq!(&hpa1[4..8], &MAGIC_ASYN.to_le_bytes());
         assert_eq!(&hpa1[16..20], &ASYN_HPA1.to_le_bytes());
 
         let afmt_reply = build_afmt_reply(42);
-        assert_eq!(afmt_reply.len(), 62);
+        assert_eq!(afmt_reply.len(), 266); // 0x10A exact DouWan AFMT reply
         assert_eq!(&afmt_reply[4..8], &MAGIC_RPLY.to_le_bytes());
+
+        let cprp_reply = build_cprp_reply(99);
+        assert_eq!(cprp_reply.len(), 1586); // 0x632 exact DouWan CPRP reply
+        assert_eq!(&cprp_reply[4..8], &MAGIC_RPLY.to_le_bytes());
+
+        let cepm_reply = build_cepm_reply(77);
+        assert_eq!(cepm_reply.len(), 28);
+        assert_eq!(
+            u32::from_le_bytes(cepm_reply[20..24].try_into().unwrap()),
+            0x00B1_C650
+        );
 
         let avcc = [
             0x01, 0x64, 0x00, 0x28, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x28, 0x01, 0x00,
@@ -4335,6 +4893,326 @@ mod tests {
                 0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x68, 0xEE
             ]
         );
+    }
+
+    #[test]
+    fn test_douwan_valeria_full_wire_protocol_and_media_decode() {
+        // 1. Verify byte-for-byte match between build_douwan_hpd1_packet()[40..172] and
+        //    libairplay.dll's hpd1_template[32..164] (0x437B60) with Valeria patched to 1 (true -> 9:41)!
+        const DOUWAN_HPD1_TAIL_132: [u8; 132] = decode_const_hex(
+            b"6b72747356616c6572696109000000766c756201700000007679656b130000006b727473446973706c617953697a655500000074636964260000007679656b0d0000006b72747357696474681100000076626d6e060000000000009040270000007679656b0e0000006b7274734865696768741100000076626d6e060000000000808640",
+        );
+        let hpd1 = build_douwan_hpd1_packet();
+        assert_eq!(hpd1.len(), 172);
+        assert_eq!(u32::from_le_bytes(hpd1[0..4].try_into().unwrap()), 172);
+        assert_eq!(u32::from_le_bytes(hpd1[4..8].try_into().unwrap()), MAGIC_ASYN);
+        assert_eq!(u64::from_le_bytes(hpd1[8..16].try_into().unwrap()), EMPTY_CFTYPE);
+        assert_eq!(u32::from_le_bytes(hpd1[16..20].try_into().unwrap()), ASYN_HPD1);
+        assert_eq!(&hpd1[40..172], &DOUWAN_HPD1_TAIL_132);
+
+        // Verify HPD0 & HPA0 teardown packets (20 bytes each)
+        let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+        assert_eq!(hpd0.len(), 20);
+        assert_eq!(&hpd0[16..20], b"0dph");
+        let hpa0 = build_asyn_simple(ASYN_HPA0, 0xCAFE_1234);
+        assert_eq!(hpa0.len(), 20);
+        assert_eq!(&hpa0[16..20], b"0aph");
+
+        // Helper to build incoming SYNC packet from iOS:
+        // [len: u32][MAGIC_SYNC: u32][clock_ref: u64][sub_magic: u32][corr_id: u64][payload...]
+        let make_sync = |clock_ref: u64, sub_magic: u32, corr_id: u64, payload: &[u8]| -> Vec<u8> {
+            let total = (28 + payload.len()) as u32;
+            let mut v = Vec::with_capacity(total as usize);
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&MAGIC_SYNC.to_le_bytes());
+            v.extend_from_slice(&clock_ref.to_le_bytes());
+            v.extend_from_slice(&sub_magic.to_le_bytes());
+            v.extend_from_slice(&corr_id.to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+
+        // Helper to build incoming ASYN packet from iOS:
+        // [len: u32][MAGIC_ASYN: u32][async_ref: u64][sub_magic: u32][payload...]
+        let make_asyn = |async_ref: u64, sub_magic: u32, payload: &[u8]| -> Vec<u8> {
+            let total = (20 + payload.len()) as u32;
+            let mut v = Vec::with_capacity(total as usize);
+            v.extend_from_slice(&total.to_le_bytes());
+            v.extend_from_slice(&MAGIC_ASYN.to_le_bytes());
+            v.extend_from_slice(&async_ref.to_le_bytes());
+            v.extend_from_slice(&sub_magic.to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        };
+
+        // 2. Simulate full DouWan 0xFF/0x2A Valeria session with arbitrary fragmented USB reads
+        let frames = FrameStore::new();
+        let audio = Arc::new(AudioPlayer::new());
+        let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+        let mut st = DockProtocolState::new();
+        let t0 = Instant::now();
+        st.arm_startup_timers(t0);
+
+        let mut sent_pkts: Vec<Vec<u8>> = Vec::new();
+        let mut rx_buf: Vec<u8> = Vec::new();
+        let mut rx_pos: usize = 0;
+
+        // Step A: +100ms proactive PING fires once
+        {
+            let mut w = |p: &[u8]| -> Result<()> {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            };
+            st.flush_due_timers(t0 + Duration::from_millis(105), &mut w)
+                .unwrap();
+        }
+        assert_eq!(sent_pkts.len(), 1);
+        assert_eq!(sent_pkts[0], build_ping_packet());
+        sent_pkts.clear();
+
+        // Incoming PING + SYNC cwpa + SYNC afmt + SYNC cepm + SYNC cprp + SYNC clok + SYNC time
+        let dev_audio_ref = 0xCAFE_0000_0000_0001u64;
+        let mut afmt_asbd = [0u8; 40];
+        afmt_asbd[0..8].copy_from_slice(&48_000.0f64.to_bits().to_le_bytes());
+        afmt_asbd[8..12].copy_from_slice(b"mcpl");
+        afmt_asbd[12..16].copy_from_slice(&12u32.to_le_bytes());
+        afmt_asbd[28..32].copy_from_slice(&2u32.to_le_bytes());
+        afmt_asbd[32..36].copy_from_slice(&16u32.to_le_bytes());
+
+        let mut wire_batch_1 = Vec::new();
+        wire_batch_1.extend_from_slice(&build_ping_packet());
+        wire_batch_1.extend_from_slice(&make_sync(1, SYNC_CWPA, 101, &dev_audio_ref.to_le_bytes()));
+        wire_batch_1.extend_from_slice(&make_sync(dev_audio_ref, SYNC_AFMT, 102, &afmt_asbd));
+        wire_batch_1.extend_from_slice(&make_sync(1, SYNC_CEPM, 103, &[]));
+        wire_batch_1.extend_from_slice(&make_sync(1, SYNC_MPEC_ALT, 104, &[]));
+        wire_batch_1.extend_from_slice(&make_sync(1, SYNC_CPRP, 105, &[]));
+        wire_batch_1.extend_from_slice(&make_sync(1, SYNC_CLOK, 106, &[]));
+        wire_batch_1.extend_from_slice(&make_sync(1, SYNC_TIME, 107, &[]));
+
+        // Feed in 7-byte fragments to stress-test framing reassembly!
+        for chunk in wire_batch_1.chunks(7) {
+            rx_buf.extend_from_slice(chunk);
+            let mut w = |p: &[u8]| -> Result<()> {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            };
+            drain_framed_packets(
+                &mut rx_buf,
+                &mut rx_pos,
+                "iPhone 15 Pro",
+                &ev_tx,
+                &mut st,
+                &frames,
+                &audio,
+                &mut w,
+            )
+            .unwrap();
+        }
+        assert!(st.handshake_seen);
+        assert_eq!(st.device_audio_clock_ref, dev_audio_ref);
+
+        // Verify immediate replies before timers:
+        // [0] = cwpa RPLY (28B)
+        // [1] = afmt ASYN NEED(0) (20B)
+        // [2] = afmt RPLY (266B)
+        // [3] = cepm RPLY (28B, 0x00B1C650)
+        // [4] = mpec_alt RPLY (28B, 0x00B1C650)
+        // [5] = cprp RPLY (1586B)
+        // [6] = clok RPLY (28B)
+        // [7] = time RPLY (44B)
+        // Notice PING was NOT duplicated because proactive PING already set ping_sent = true!
+        assert_eq!(sent_pkts.len(), 8);
+        assert_eq!(sent_pkts[0].len(), 28);
+        assert_eq!(sent_pkts[1], build_asyn_simple(ASYN_NEED, 0));
+        assert_eq!(sent_pkts[2], build_afmt_reply(102));
+        assert_eq!(sent_pkts[3], build_cepm_reply(103));
+        assert_eq!(sent_pkts[4], build_cepm_reply(104));
+        assert_eq!(sent_pkts[5], build_cprp_reply(105));
+        assert_eq!(sent_pkts[6].len(), 28);
+        assert_eq!(sent_pkts[7].len(), 44);
+        sent_pkts.clear();
+
+        // Step B: Fire +5ms HPA1 and +100ms HPD1 timers!
+        {
+            let mut w = |p: &[u8]| -> Result<()> {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            };
+            st.flush_due_timers(Instant::now() + Duration::from_millis(120), &mut w)
+                .unwrap();
+        }
+        assert_eq!(sent_pkts.len(), 2);
+        assert_eq!(sent_pkts[0], build_hpa1_packet(dev_audio_ref)); // 337B HPA1
+        assert_eq!(sent_pkts[1], build_douwan_hpd1_packet()); // 172B HPD1 ("Valeria": true)
+        sent_pkts.clear();
+
+        // Step C: Primary SYNC cvrp accepted (28B RPLY BEFORE 20B ASYN NEED!) + Secondary SYNC cvrp rejected with 0xFFFFCD92!
+        let primary_vref = 0xBEEF_1111_2222_3333u64;
+        let secondary_vref = 0xDEAD_9999_8888_7777u64;
+        let mut wire_batch_2 = Vec::new();
+        wire_batch_2.extend_from_slice(&make_sync(1, SYNC_CVRP, 201, &primary_vref.to_le_bytes()));
+        wire_batch_2.extend_from_slice(&make_sync(1, SYNC_CVRP, 202, &secondary_vref.to_le_bytes()));
+        wire_batch_2.extend_from_slice(&make_sync(1, SYNC_OG, 203, &[]));
+
+        rx_buf.extend_from_slice(&wire_batch_2);
+        {
+            let mut w = |p: &[u8]| -> Result<()> {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            };
+            drain_framed_packets(
+                &mut rx_buf,
+                &mut rx_pos,
+                "iPhone 15 Pro",
+                &ev_tx,
+                &mut st,
+                &frames,
+                &audio,
+                &mut w,
+            )
+            .unwrap();
+        }
+        assert_eq!(sent_pkts.len(), 4);
+        // [0]: 28B RPLY for primary CVRP FIRST!
+        assert_eq!(sent_pkts[0].len(), 28);
+        assert_eq!(&sent_pkts[0][4..8], &MAGIC_RPLY.to_le_bytes());
+        assert_eq!(
+            u64::from_le_bytes(sent_pkts[0][8..16].try_into().unwrap()),
+            201
+        );
+        // [1]: 20B ASYN NEED(primary_vref) SECOND!
+        assert_eq!(sent_pkts[1], build_asyn_simple(ASYN_NEED, primary_vref));
+        // [2]: 20B RPLY (0xFFFFCD92) rejecting secondary DisallowMultiplePlayResources CVRP!
+        assert_eq!(sent_pkts[2], build_cvrp_busy_reply(202));
+        // [3]: 24B RPLY for SYNC go!
+        assert_eq!(sent_pkts[3], build_og_reply(203));
+        sent_pkts.clear();
+
+        // Connected event must have been emitted once!
+        let ev = ev_rx.try_recv().expect("Connected event");
+        assert!(matches!(
+            ev,
+            BackendEvent::Connected {
+                ref device_name,
+                transport: ConnectionTransport::Usb,
+                control_capable: false
+            } if device_name == "iPhone 15 Pro"
+        ));
+
+        // Step D: ASYN eat! (48 kHz 16-bit stereo LPCM CMSampleBuffer) + ASYN feed (CMSampleBuffer)
+        let build_audio_sbuf = |pts_val: u64, pcm_bytes: &[u8]| -> Vec<u8> {
+            let mut opts = [0u8; 32];
+            opts[0..4].copy_from_slice(&32u32.to_le_bytes());
+            opts[4..8].copy_from_slice(&OPTS_MAGIC.to_le_bytes());
+            CmTime {
+                value: pts_val,
+                scale: 48_000,
+                flags: 1,
+                epoch: 0,
+            }
+            .write_into(&mut opts[8..32]);
+
+            let sdat_len = (8 + pcm_bytes.len()) as u32;
+            let total = 8 + opts.len() + (sdat_len as usize);
+            let mut sbuf = Vec::with_capacity(total);
+            sbuf.extend_from_slice(&(total as u32).to_le_bytes());
+            sbuf.extend_from_slice(&SBUF_MAGIC.to_le_bytes());
+            sbuf.extend_from_slice(&opts);
+            sbuf.extend_from_slice(&sdat_len.to_le_bytes());
+            sbuf.extend_from_slice(&SDAT_MAGIC.to_le_bytes());
+            sbuf.extend_from_slice(pcm_bytes);
+            sbuf
+        };
+
+        let mut pcm_raw = Vec::with_capacity(192 * 4);
+        for i in 0..192i16 {
+            let sample = (i * 120).to_le_bytes();
+            pcm_raw.extend_from_slice(&sample);
+            pcm_raw.extend_from_slice(&sample);
+        }
+        let eat_pkt = make_asyn(dev_audio_ref, ASYN_EAT, &build_audio_sbuf(0, &pcm_raw));
+
+        // Minimal video CMSampleBuffer (`sbuf` -> `fdsc` (`mdia=vide`, `vdim=64x64`, `codc=avc1`) + `sdat`)
+        let mut fdsc = Vec::new();
+        fdsc.extend_from_slice(&0u32.to_le_bytes()); // placeholder len
+        fdsc.extend_from_slice(&FDSC_MAGIC.to_le_bytes());
+        // mdia = vide
+        fdsc.extend_from_slice(&12u32.to_le_bytes());
+        fdsc.extend_from_slice(&MDIA_MAGIC.to_le_bytes());
+        fdsc.extend_from_slice(&VIDE_MAGIC.to_le_bytes());
+        // vdim = 64 x 64
+        fdsc.extend_from_slice(&16u32.to_le_bytes());
+        fdsc.extend_from_slice(&VDIM_MAGIC.to_le_bytes());
+        fdsc.extend_from_slice(&64u32.to_le_bytes());
+        fdsc.extend_from_slice(&64u32.to_le_bytes());
+        // codc = avc1
+        fdsc.extend_from_slice(&12u32.to_le_bytes());
+        fdsc.extend_from_slice(&CODC_MAGIC.to_le_bytes());
+        fdsc.extend_from_slice(&CODEC_AVC1.to_le_bytes());
+        let fdsc_len = fdsc.len() as u32;
+        fdsc[0..4].copy_from_slice(&fdsc_len.to_le_bytes());
+
+        // Length-prefixed SPS + PPS NALUs inside sdat
+        let sample_nalus: &[u8] = &[
+            0, 0, 0, 4, 0x67, 0x42, 0x00, 0x0A, // SPS
+            0, 0, 0, 2, 0x68, 0xCE, // PPS
+        ];
+        let sdat_v_len = (8 + sample_nalus.len()) as u32;
+        let v_sbuf_len = (8 + fdsc.len() + (sdat_v_len as usize)) as u32;
+        let mut v_sbuf = Vec::with_capacity(v_sbuf_len as usize);
+        v_sbuf.extend_from_slice(&v_sbuf_len.to_le_bytes());
+        v_sbuf.extend_from_slice(&SBUF_MAGIC.to_le_bytes());
+        v_sbuf.extend_from_slice(&fdsc);
+        v_sbuf.extend_from_slice(&sdat_v_len.to_le_bytes());
+        v_sbuf.extend_from_slice(&SDAT_MAGIC.to_le_bytes());
+        v_sbuf.extend_from_slice(sample_nalus);
+        let feed_pkt = make_asyn(primary_vref, ASYN_FEED, &v_sbuf);
+
+        let mut wire_batch_3 = Vec::new();
+        wire_batch_3.extend_from_slice(&eat_pkt);
+        wire_batch_3.extend_from_slice(&feed_pkt);
+        wire_batch_3.extend_from_slice(&make_sync(dev_audio_ref, SYNC_SKEW, 301, &[]));
+        wire_batch_3.extend_from_slice(&make_sync(1, SYNC_STAT, 302, &[]));
+        wire_batch_3.extend_from_slice(&make_asyn(primary_vref, ASYN_RELS, &[]));
+        wire_batch_3.extend_from_slice(&make_sync(1, SYNC_CVRP, 303, &secondary_vref.to_le_bytes()));
+        wire_batch_3.extend_from_slice(&make_sync(1, SYNC_STOP, 304, &[]));
+
+        rx_buf.extend_from_slice(&wire_batch_3);
+        {
+            let mut w = |p: &[u8]| -> Result<()> {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            };
+            drain_framed_packets(
+                &mut rx_buf,
+                &mut rx_pos,
+                "iPhone 15 Pro",
+                &ev_tx,
+                &mut st,
+                &frames,
+                &audio,
+                &mut w,
+            )
+            .unwrap();
+        }
+
+        assert!(frames.stats().audio_active, "EAT! LPCM audio must activate audio");
+        assert_eq!(st.current_video_dims, (CODEC_AVC1, 64, 64));
+
+        // Verify replies from wire_batch_3:
+        // [0]: ASYN NEED(primary_vref) upon ASYN_FEED
+        // [1]: SYNC skew RPLY (28B)
+        // [2]: SYNC stat RPLY (24B, value=4)
+        // [3]: After ASYN_RELS released primary_vref, SYNC cvrp(secondary_vref) is ACCEPTED (28B RPLY)!
+        // [4]: ASYN NEED(secondary_vref) (20B)!
+        // [5]: SYNC stop RPLY (28B)!
+        assert_eq!(sent_pkts.len(), 6);
+        assert_eq!(sent_pkts[0], build_asyn_simple(ASYN_NEED, primary_vref));
+        assert_eq!(sent_pkts[1].len(), 28);
+        assert_eq!(sent_pkts[2], build_stat_reply(302));
+        assert_eq!(sent_pkts[3].len(), 28);
+        assert_eq!(sent_pkts[4], build_asyn_simple(ASYN_NEED, secondary_vref));
+        assert_eq!(sent_pkts[5], build_stop_reply(304));
     }
 
     #[test]
@@ -4764,5 +5642,279 @@ mod tests {
         assert!(st.frames_received > 0, "Expected decoded Dock Connector video frames!");
         assert!(st.audio_active, "Expected active Dock Connector audio!");
         assert_eq!(st.transport, "USB Dock Connector 60fps");
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_valeria_941_live() {
+        let api = libusb0().expect("libusb0.dll");
+        let devs = scan_apple_usb_devices_live(api);
+        assert!(!devs.is_empty(), "No Apple USB device attached");
+        let mut dev = devs[0].clone();
+        println!(
+            "INITIAL USB: serial={} pid=0x{:04x} num_configs={} mux_cfg={:?} qt_spec={:?}",
+            dev.serial_norm, dev.pid, dev.num_configs, dev.mux_config_value, dev.qt_spec
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ev_tx, _ev_rx) = crossbeam_channel::unbounded();
+
+        // Step A: If stuck in 6-config Mode 4 (NCM DirectLink), reset cleanly to 4-config Mode 1 first!
+        if dev.num_configs == 6 {
+            println!("Device is in 6-config Mode 4; resetting to 4-config Mode 1 via 0xC0, 0x52, 0, 1 + usb_reset...");
+            unsafe {
+                let h = (api.usb_open)(dev.dev_ptr as *mut usb_device);
+                assert!(!h.is_null());
+                let mut sb = [0u8; 1];
+                let rc = (api.usb_control_msg)(h, 0xC0, 0x52, 0, 1, sb.as_mut_ptr(), 1, 1000);
+                let rrc = (api.usb_reset)(h);
+                let _ = (api.usb_close)(h);
+                println!("Mode 1 reset => ctrl_rc={rc} status={} reset_rc={rrc}", sb[0]);
+            }
+            std::thread::sleep(Duration::from_millis(1800));
+            for _ in 0..15 {
+                let ds = scan_apple_usb_devices_live(api);
+                if let Some(d) = ds.first() {
+                    if d.num_configs == 4 {
+                        dev = d.clone();
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            println!("AFTER Mode 1 reset: num_configs={} mux_cfg={:?}", dev.num_configs, dev.mux_config_value);
+        }
+
+        // Step B: If in 4-config Mode 1, perform Lockdown StartSession, then switch to 5-config Mode 2 (0xC0, 0x52, 0, 2 + usb_reset)!
+        if dev.num_configs != 5 {
+            if let (Some(mcfg), Some(mspec)) = (dev.mux_config_value, dev.mux_spec) {
+                unsafe {
+                    let h = (api.usb_open)(dev.dev_ptr as *mut usb_device);
+                    if !h.is_null() {
+                        let _ = (api.usb_set_configuration)(h, mcfg as c_int);
+                        let _ = (api.usb_close)(h);
+                    }
+                }
+                let pre_mux = EmbeddedUsbMuxDaemon::start(api, dev.dev_ptr, mspec, &stop).expect("pre_mux");
+                let _ = ensure_lockdown_trusted_session(&pre_mux, &dev.serial_norm, &ev_tx, &stop).expect("lockdown trust");
+                drop(pre_mux);
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let fresh = scan_apple_usb_devices_live(api).into_iter().next().expect("fresh");
+            unsafe {
+                let h = (api.usb_open)(fresh.dev_ptr as *mut usb_device);
+                assert!(!h.is_null());
+                let mut sb = [0u8; 1];
+                let rc = (api.usb_control_msg)(h, 0xC0, 0x52, 0, 2, sb.as_mut_ptr(), 1, 1000);
+                let rrc = (api.usb_reset)(h);
+                let _ = (api.usb_close)(h);
+                println!("Mode 2 switch (0xC0, 0x52, 0, 2) => ctrl_rc={rc} status={} reset_rc={rrc}", sb[0]);
+            }
+            std::thread::sleep(Duration::from_millis(1800));
+            for _ in 0..20 {
+                let ds = scan_apple_usb_devices_live(api);
+                if let Some(d) = ds.first() {
+                    if d.num_configs == 5 && d.qt_spec.is_some() {
+                        dev = d.clone();
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+
+        println!(
+            "MODE 2 READY: num_configs={} mux_cfg={:?} qt_spec={:?}",
+            dev.num_configs, dev.mux_config_value, dev.qt_spec
+        );
+        let qt = dev.qt_spec.expect("qt_spec in Mode 2");
+        let mux_spec = qt.mux_iface.expect("mux_iface in CFG=5");
+
+        // Step C: Open ONE SINGLE usb_dev_handle (matching DouWan DeviceHandler + UsbRecorder!)
+        let h_raw = unsafe {
+            let h = (api.usb_open)(dev.dev_ptr as *mut usb_device);
+            assert!(!h.is_null(), "single usb_open");
+            if let Some(icfg) = dev.mux_config_value {
+                let rc0 = (api.usb_set_configuration)(h, icfg as c_int);
+                println!("set_configuration(idle={icfg}) => {rc0}");
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            let rc1 = (api.usb_set_configuration)(h, qt.config_value as c_int);
+            println!("set_configuration(qt={}) => {rc1}", qt.config_value);
+            let rc_claim_qt = (api.usb_claim_interface)(h, qt.interface_number as c_int);
+            println!("claim_interface(qt={}) => {rc_claim_qt}", qt.interface_number);
+            h as usize
+        };
+
+        // Start EmbeddedUsbMuxDaemon (claims mux interface 1 on its handle) + persistent Lockdown SSL + SyslogRelay!
+        let mux = EmbeddedUsbMuxDaemon::start(api, dev.dev_ptr, mux_spec, &stop).expect("CFG=5 mux");
+        let pfs = load_saved_pairing_candidates(&dev.serial_norm);
+        assert!(!pfs.is_empty(), "Must have saved PairRecord");
+        let pf = pfs[0].1.clone();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let stop_syslog = Arc::clone(&stop);
+        let mux_cmd = mux.cmd_tx.clone();
+        let pf_bg = pf.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let bg_lockdown = std::thread::spawn(move || {
+            rt.block_on(async move {
+                // 1. Open persistent Lockdown SSL session labeled "iOSScreenCaptureAssistant" and KEEP IT OPEN!
+                let stream = open_mux_tcp_stream(mux_cmd.clone(), LockdownClient::LOCKDOWND_PORT)
+                    .await
+                    .expect("connect lockdownd");
+                let mut ld = LockdownClient::new(idevice::Idevice::new(
+                    Box::new(stream),
+                    "iOSScreenCaptureAssistant",
+                ));
+                ld.start_session(&pf_bg).await.expect("persistent start_session");
+                println!("PERSISTENT Lockdown SSL session ('iOSScreenCaptureAssistant') ACTIVE!");
+
+                // 2. Also start Heartbeat + SyslogRelay so we see iOS kernel/daemon logs live!
+                let prov = LibusbMuxProvider {
+                    cmd_tx: mux_cmd.clone(),
+                    pairing_file: pf_bg.clone(),
+                    label: "iOSScreenCaptureAssistant".to_string(),
+                };
+                let _hb = idevice::services::heartbeat::HeartbeatClient::connect(&prov).await.ok();
+                let mut syslog = idevice::services::syslog_relay::SyslogRelayClient::connect(&prov)
+                    .await
+                    .ok();
+                if syslog.is_some() {
+                    println!("LIVE iOS SyslogRelay CONNECTED!");
+                }
+                let _ = ready_tx.send(());
+
+                while !stop_syslog.load(Ordering::Relaxed) {
+                    if let Some(ref mut sl) = syslog {
+                        if let Ok(Ok(line)) =
+                            tokio::time::timeout(Duration::from_millis(200), sl.next()).await
+                        {
+                            let low = line.to_ascii_lowercase();
+                            if low.contains("valeria")
+                                || low.contains("screencapture")
+                                || low.contains("virtualdisplay")
+                                || low.contains("dock")
+                                || low.contains("hpd1")
+                                || low.contains("airplay")
+                                || low.contains("display")
+                                || low.contains("usb")
+                                || low.contains("mediaserverd")
+                                || low.contains("avconferenced")
+                            {
+                                println!("[IOS-SYSLOG] {}", line.trim());
+                            }
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                drop(ld);
+            });
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).expect("lockdown ready");
+
+        // Step D: Replicate UsbRecorder::start (usb_resetep(ep_in), usb_resetep(ep_out), 0x40/0x40/0x6400/0x6400)
+        unsafe {
+            let h = h_raw as *mut c_void;
+            let rep_in = (api.usb_resetep)(h, qt.ep_in as c_uint);
+            let rep_out = (api.usb_resetep)(h, qt.ep_out as c_uint);
+            let qc_rc = (api.usb_control_msg)(h, 0x40, 0x40, 0x6400, 0x6400, ptr::null_mut(), 0, 1000);
+            println!("UsbRecorder::start => resetep_in={rep_in} resetep_out={rep_out} ctrl_40_6400={qc_rc}");
+        }
+
+        // Exact DouWan 172-byte ASYN HPD1 ("Valeria": true, Width=2048.0, Height=1440.0, clock_ref=1)
+        let douwan_dict = serialize_string_dict(&[
+            ("Valeria", DictVal::Bool(true)),
+            (
+                "DisplaySize",
+                DictVal::Dict(vec![
+                    ("Width", DictVal::F64(2048.0)),
+                    ("Height", DictVal::F64(1440.0)),
+                ]),
+            ),
+        ]);
+        let douwan_hpd1 = build_asyn_dict_packet(ASYN_HPD1, 1, &douwan_dict);
+        assert_eq!(douwan_hpd1.len(), 172, "Exact 172-byte (0xAC) DouWan HPD1 packet!");
+        let ping = build_ping_packet();
+
+        // Spawn reader thread on ep_in (0x87) just like UsbRecorder::readLoop (200ms timeout, 16KB buffer)
+        let stop_rd = Arc::clone(&stop);
+        let got_pkts = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let got_pkts_rd = Arc::clone(&got_pkts);
+        let rd_thread = std::thread::spawn(move || {
+            let mut buf = vec![0u8; 0x4000];
+            while !stop_rd.load(Ordering::Relaxed) {
+                let n = unsafe {
+                    (api.usb_bulk_read)(
+                        h_raw as *mut c_void,
+                        qt.ep_in as c_int,
+                        buf.as_mut_ptr(),
+                        buf.len() as c_int,
+                        200,
+                    )
+                };
+                if n > 0 {
+                    got_pkts_rd.fetch_add(1, Ordering::Relaxed);
+                    let slice = &buf[..n as usize];
+                    let preview_len = slice.len().min(48);
+                    println!(
+                        "!!! GOT 0x2A USB PACKET ({n} bytes): hex={} ascii={:?}",
+                        slice[..preview_len]
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>(),
+                        String::from_utf8_lossy(&slice[..preview_len])
+                    );
+                } else if n != -116 {
+                    println!("usb_bulk_read(0x{:02x}) => {n} ({})", qt.ep_in, usb_err(api));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe {
+            let h = h_raw as *mut c_void;
+            let w_ping = (api.usb_bulk_write)(h, qt.ep_out as c_int, ping.as_ptr(), ping.len() as c_int, 1000);
+            println!("Sent PING (16B) => rc={w_ping}");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        unsafe {
+            let h = h_raw as *mut c_void;
+            let w_hpd1 = (api.usb_bulk_write)(h, qt.ep_out as c_int, douwan_hpd1.as_ptr(), douwan_hpd1.len() as c_int, 1000);
+            println!("Sent DouWan 9:41 HPD1 (172B, Valeria=true) => rc={w_hpd1}");
+        }
+        std::thread::sleep(Duration::from_millis(1700));
+        if got_pkts.load(Ordering::Relaxed) == 0 {
+            unsafe {
+                let h = h_raw as *mut c_void;
+                let w_ping2 = (api.usb_bulk_write)(h, qt.ep_out as c_int, ping.as_ptr(), ping.len() as c_int, 1000);
+                let w_hpd2 = (api.usb_bulk_write)(h, qt.ep_out as c_int, douwan_hpd1.as_ptr(), douwan_hpd1.len() as c_int, 1000);
+                println!("Sent 2000ms timer PING={w_ping2} + HPD1={w_hpd2}");
+            }
+        }
+
+        std::thread::sleep(Duration::from_secs(4));
+        println!("TOTAL 0x2A PACKETS RECEIVED: {}", got_pkts.load(Ordering::Relaxed));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = rd_thread.join();
+        let _ = bg_lockdown.join();
+        drop(mux);
+        unsafe {
+            let h = h_raw as *mut c_void;
+            let _ = (api.usb_release_interface)(h, qt.interface_number as c_int);
+            if let Some(icfg) = dev.mux_config_value {
+                let _ = (api.usb_set_configuration)(h, icfg as c_int);
+            }
+            let _ = (api.usb_close)(h);
+        }
     }
 }

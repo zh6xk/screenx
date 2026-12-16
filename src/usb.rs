@@ -166,6 +166,49 @@ pub async fn discover_usb_devices() -> Vec<DiscoveredDevice> {
 ///   starts audio + video via `DisplayServiceClient::start_media_stream` for 60fps HEVC mirroring,
 ///   and attaches `UniversalHidServiceClient` + `PasteboardServiceClient`.
 /// - On iOS <= 16: falls back to `ScreenshotService` (`com.apple.mobile.screenshotr`) + `WdaClient`.
+pub async fn run_coredevice_with_provider(
+    provider: &dyn IdeviceProvider,
+    udid: &str,
+    fallback_name: &str,
+    bitrate_mbps: u32,
+    enable_remote_control: bool,
+    dock_identity: bool,
+    frames: Arc<FrameStore>,
+    audio: Arc<AudioPlayer>,
+    input_rx: Receiver<InputCommand>,
+    event_tx: Sender<BackendEvent>,
+    stop_flag: Arc<AtomicBool>,
+) -> Result<()> {
+    let mut info = fetch_device_basic_info(provider, udid).await;
+    if (info.name.is_empty() || info.name == udid) && !fallback_name.is_empty() {
+        info.name = fallback_name.to_string();
+    }
+    let mode_label = if dock_identity {
+        "USB Dock Connector"
+    } else {
+        "USB CoreDevice"
+    };
+    let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+        "Menyambungkan {} (iOS {}) via {}...",
+        info.name, info.ios_version, mode_label
+    )));
+
+    try_coredevice_session(
+        provider,
+        &info,
+        bitrate_mbps,
+        enable_remote_control,
+        dock_identity,
+        frames,
+        audio,
+        input_rx,
+        event_tx,
+        stop_flag,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{}", format_concise_usb_error(&e)))
+}
+
 pub async fn run_usb_session(
     udid: String,
     frames: Arc<FrameStore>,
@@ -177,22 +220,51 @@ pub async fn run_usb_session(
     stop_flag: Arc<AtomicBool>,
 ) {
     let addr = default_usbmuxd_addr();
-    let mut conn = match UsbmuxdConnection::default().await {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                "Apple Mobile Device Service (usbmuxd) not reachable: {e}. Install Apple Devices from Microsoft Store."
-            )));
-            let _ = event_tx.send(BackendEvent::Disconnected);
-            return;
-        }
+    let mux_dev = match UsbmuxdConnection::default().await {
+        Ok(mut c) => c.get_device(&udid).await.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     };
 
-    let dev = match conn.get_device(&udid).await {
+    let dev = match mux_dev {
         Ok(d) => d,
-        Err(e) => {
+        Err(usbmux_err) => {
+            // If libusb-win32 (`libusb0.sys`) owns `iPhone (Composite Parent)`, Windows's
+            // Apple `usbmuxd` cannot see the device — bridge directly over `EmbeddedUsbMuxDaemon`!
+            if crate::usb_dock::is_dock_driver_available() {
+                info!(
+                    "Windows usbmuxd tidak melihat {udid} ({usbmux_err}); memakai EmbeddedUsbMuxDaemon langsung lewat libusb0..."
+                );
+                let frames_bg = Arc::clone(&frames);
+                let audio_bg = Arc::clone(&audio);
+                let ev_bg = event_tx.clone();
+                let stop_bg = Arc::clone(&stop_flag);
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::usb_dock::run_coredevice_over_libusb(
+                        udid,
+                        "iPhone".to_string(),
+                        bitrate_mbps,
+                        enable_remote_control,
+                        false,
+                        frames_bg,
+                        audio_bg,
+                        ev_bg,
+                        input_rx,
+                        stop_bg,
+                    )
+                })
+                .await;
+                if let Ok(Err(e)) = res {
+                    if !stop_flag.load(Ordering::Relaxed) {
+                        let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
+                            "USB CoreDevice: {e}"
+                        )));
+                    }
+                }
+                let _ = event_tx.send(BackendEvent::Disconnected);
+                return;
+            }
             let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                "USB device {udid} not found: {e}"
+                "Apple Mobile Device Service (usbmuxd) tidak menemukan {udid}: {usbmux_err}"
             )));
             let _ = event_tx.send(BackendEvent::Disconnected);
             return;
@@ -220,6 +292,7 @@ pub async fn run_usb_session(
             &info,
             bitrate_mbps,
             enable_remote_control,
+            false,
             Arc::clone(&frames),
             Arc::clone(&audio),
             input_rx.clone(),
@@ -309,7 +382,7 @@ fn extract_plist_string_value(raw: &str, key: &str) -> Option<String> {
     None
 }
 
-async fn fetch_device_basic_info(provider: &UsbmuxdProvider, udid: &str) -> DeviceBasicInfo {
+async fn fetch_device_basic_info(provider: &dyn IdeviceProvider, udid: &str) -> DeviceBasicInfo {
     let mut name = udid.to_string();
     let mut ios_version = "Unknown".to_string();
     let mut unique_chip_id = None;
@@ -405,7 +478,7 @@ fn ensure_ddi_files(event_tx: &Sender<BackendEvent>) -> Result<(Vec<u8>, Vec<u8>
 }
 
 async fn ensure_developer_mode_and_ddi(
-    provider: &UsbmuxdProvider,
+    provider: &dyn IdeviceProvider,
     info: &DeviceBasicInfo,
     handle: &mut AdapterHandle,
     rsd: &mut RsdHandshake,
@@ -477,7 +550,7 @@ async fn ensure_developer_mode_and_ddi(
 }
 
 async fn open_coredevice_tunnel(
-    provider: &UsbmuxdProvider,
+    provider: &dyn IdeviceProvider,
 ) -> Result<(AdapterHandle, RsdHandshake, String, String)> {
     let proxy = CoreDeviceProxy::connect(provider).await.context(
         "CoreDeviceProxy unavailable. Unlock your iPhone, tap 'Trust This Computer', and reconnect USB.",
@@ -504,11 +577,13 @@ async fn open_coredevice_tunnel(
     Ok((handle, rsd, client_ip, server_ip))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_coredevice_session(
-    provider: &UsbmuxdProvider,
+    provider: &dyn IdeviceProvider,
     info: &DeviceBasicInfo,
     bitrate_mbps: u32,
     enable_remote_control: bool,
+    dock_identity: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     input_rx: Receiver<InputCommand>,
@@ -558,14 +633,26 @@ async fn try_coredevice_session(
     const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 
     let client_session_id = uuid::Uuid::new_v4();
-    let call_info = CallInfoBlob {
-        call_id: 0,
-        client_version: 1,
-        device_type: "Mac17,7".into(),
-        framework_version: "2205.3.1".into(),
-        os_version: "25F71".into(),
-        device_name: None,
-        audio_device_uid: None,
+    let call_info = if dock_identity {
+        CallInfoBlob {
+            call_id: 0,
+            client_version: 1,
+            device_type: "Mac17,7".into(),
+            framework_version: "2205.3.1".into(),
+            os_version: "25F71".into(),
+            device_name: Some("Dock Connector".into()),
+            audio_device_uid: Some("Valeria".into()),
+        }
+    } else {
+        CallInfoBlob {
+            call_id: 0,
+            client_version: 1,
+            device_type: "Mac17,7".into(),
+            framework_version: "2205.3.1".into(),
+            os_version: "25F71".into(),
+            device_name: None,
+            audio_device_uid: None,
+        }
     };
 
     let clamped_mbps = bitrate_mbps.clamp(6, 60);
@@ -706,7 +793,9 @@ async fn try_coredevice_session(
     let control_capable = hid_client.is_some();
     frames.set_control_status(
         control_capable,
-        if control_capable {
+        if dock_identity {
+            "Dock Connector (View + Audio)"
+        } else if control_capable {
             "CoreDevice HID"
         } else {
             "View Only"
@@ -719,11 +808,13 @@ async fn try_coredevice_session(
         control_capable,
     });
 
-    let mut decoder = HevcPipeDecoder::spawn(
-        Arc::clone(&frames),
-        "USB CoreDevice Native".to_string(),
-    )
-    .context("Install FFmpeg in PATH (`winget install Gyan.FFmpeg`) to decode iOS 17+ CoreDevice HEVC stream")?;
+    let transport_label = if dock_identity {
+        "USB Dock Connector 60fps".to_string()
+    } else {
+        "USB CoreDevice Native".to_string()
+    };
+    let mut decoder = HevcPipeDecoder::spawn(Arc::clone(&frames), transport_label)
+        .context("Install FFmpeg in PATH (`winget install Gyan.FFmpeg`) to decode iOS 17+ CoreDevice HEVC stream")?;
 
     // Spawn dedicated CoreDevice RTP audio receiver -> FFmpeg AAC-ELD/LPCM -> Windows WASAPI
     let audio_stop = Arc::clone(&stop_flag);

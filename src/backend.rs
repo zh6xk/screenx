@@ -91,6 +91,7 @@ fn spawn_usb_worker(
                 match run_usb_dock_session(
                     udid,
                     device_name,
+                    bitrate_mbps,
                     Arc::clone(&frames),
                     Arc::clone(&audio),
                     event_tx.clone(),
@@ -265,36 +266,34 @@ async fn backend_loop(
                 }
                 BackendCommand::SetBitrateMbps(mbps) => {
                     target_bitrate_mbps = mbps.clamp(6, 60);
-                    if usb_mirror_mode == UsbMirrorMode::CoreDevice {
-                        if let Some(udid) = active_usb_udid.clone() {
-                            if active_stop.is_some() {
-                                stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                let dev_name = known_names
-                                    .lock()
-                                    .get(&udid)
-                                    .cloned()
-                                    .unwrap_or_else(|| "iPhone".to_string());
-                                let stop = Arc::new(AtomicBool::new(false));
-                                let (in_tx, in_rx) = unbounded::<InputCommand>();
-                                active_stop = Some(Arc::clone(&stop));
-                                active_input_tx = Some(in_tx);
+                    if let Some(udid) = active_usb_udid.clone() {
+                        if active_stop.is_some() {
+                            stop_active(&mut active_stop, &mut active_input_tx, &frames);
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            let dev_name = known_names
+                                .lock()
+                                .get(&udid)
+                                .cloned()
+                                .unwrap_or_else(|| "iPhone".to_string());
+                            let stop = Arc::new(AtomicBool::new(false));
+                            let (in_tx, in_rx) = unbounded::<InputCommand>();
+                            active_stop = Some(Arc::clone(&stop));
+                            active_input_tx = Some(in_tx);
 
-                                spawn_usb_worker(
-                                    udid,
-                                    dev_name,
-                                    usb_mirror_mode,
-                                    target_bitrate_mbps,
-                                    remote_control_enabled,
-                                    Arc::clone(&frames),
-                                    Arc::clone(&audio),
-                                    in_rx,
-                                    event_tx.clone(),
-                                    stop,
-                                    Arc::clone(&usb_session_busy),
-                                    tokio::runtime::Handle::current(),
-                                );
-                            }
+                            spawn_usb_worker(
+                                udid,
+                                dev_name,
+                                usb_mirror_mode,
+                                target_bitrate_mbps,
+                                remote_control_enabled,
+                                Arc::clone(&frames),
+                                Arc::clone(&audio),
+                                in_rx,
+                                event_tx.clone(),
+                                stop,
+                                Arc::clone(&usb_session_busy),
+                                tokio::runtime::Handle::current(),
+                            );
                         }
                     }
                 }

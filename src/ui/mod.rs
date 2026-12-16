@@ -43,6 +43,7 @@ pub struct ScreenXApp {
     connected_name: Option<String>,
     connected_transport: Option<ConnectionTransport>,
     connecting_udid: Option<String>,
+    active_udid: Option<String>,
     blocked_auto_udid: Option<String>,
     auto_connect_usb: bool,
     control_capable: bool,
@@ -111,6 +112,7 @@ impl ScreenXApp {
             connected_name: None,
             connected_transport: None,
             connecting_udid: None,
+            active_udid: None,
             blocked_auto_udid: None,
             auto_connect_usb: true,
             control_capable: false,
@@ -145,6 +147,7 @@ impl ScreenXApp {
 
     fn connect_usb_device(&mut self, udid: String, name: &str) {
         self.connecting_udid = Some(udid.clone());
+        self.active_udid = Some(udid.clone());
         self.status_line = format!("Menyambungkan ke {name}...");
         let _ = self.backend.cmd_tx.send(BackendCommand::ConnectUsb(udid));
     }
@@ -156,6 +159,7 @@ impl ScreenXApp {
         if let Some(udid) = self
             .connecting_udid
             .take()
+            .or_else(|| self.active_udid.take())
             .or_else(|| self.devices.first().map(|d| d.id.clone()))
         {
             self.blocked_auto_udid = Some(udid);
@@ -285,7 +289,12 @@ impl ScreenXApp {
                     self.status_line = msg;
                 }
                 BackendEvent::ErrorMessage(err) => {
-                    if let Some(udid) = self.connecting_udid.take() {
+                    if let Some(udid) = self
+                        .connecting_udid
+                        .take()
+                        .or_else(|| self.active_udid.take())
+                        .or_else(|| self.devices.first().map(|d| d.id.clone()))
+                    {
                         self.blocked_auto_udid = Some(udid);
                     }
                     let short = sanitize_toast_message(&err);
@@ -303,7 +312,7 @@ impl ScreenXApp {
                     self.control_capable = control_capable;
                     self.drawer = ActiveDrawer::None;
                     self.last_pointer_move = Instant::now();
-                    self.status_line = format!("Terhubung ke {device_name}");
+                    self.status_line = format!("Menyiapkan video 60fps dari {device_name}...");
                 }
                 BackendEvent::Disconnected => {
                     if self.recorder.is_some() {
@@ -312,6 +321,7 @@ impl ScreenXApp {
                     self.connected_name = None;
                     self.connected_transport = None;
                     self.connecting_udid = None;
+                    self.active_udid = None;
                     self.control_capable = false;
                     self.texture = None;
                     self.last_uploaded_seq = 0;
@@ -1315,7 +1325,7 @@ impl ScreenXApp {
                 egui::UiBuilder::new()
                     .max_rect(Rect::from_center_size(
                         full_rect.center(),
-                        Vec2::new(300.0, 90.0),
+                        Vec2::new(420.0, 140.0),
                     ))
                     .layout(Layout::top_down(Align::Center)),
                 |ui| {
@@ -1324,8 +1334,35 @@ impl ScreenXApp {
                     ui.label(
                         RichText::new(&self.status_line)
                             .size(tokens::text::BODY)
-                            .color(Color32::from_gray(200)),
+                            .color(Color32::from_gray(225)),
                     );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Pastikan layar iPhone menyala (tidak terkunci)")
+                            .size(tokens::text::CAPTION)
+                            .color(Color32::from_gray(145)),
+                    );
+                    ui.add_space(12.0);
+                    if ui
+                        .add(
+                            egui::Button::new(semibold(
+                                "Batal",
+                                11.5,
+                                Color32::from_rgb(252, 165, 165),
+                            ))
+                            .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 55))
+                            .stroke(Stroke::new(
+                                1.0,
+                                Color32::from_rgba_unmultiplied(239, 68, 68, 140),
+                            ))
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(72.0, 28.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.disconnect_session();
+                    }
                 },
             );
         }
@@ -1335,8 +1372,12 @@ impl ScreenXApp {
         let near_top = pointer_opt.is_some_and(|p| p.y <= full_rect.top() + 48.0);
         let near_bottom = pointer_opt.is_some_and(|p| p.y >= full_rect.bottom() - 72.0);
         let recently_moved = self.last_pointer_move.elapsed() < Duration::from_millis(1900);
-        let show_controls =
-            near_top || near_bottom || recently_moved || self.drawer != ActiveDrawer::None;
+        let waiting_first_frame = self.texture.is_none();
+        let show_controls = waiting_first_frame
+            || near_top
+            || near_bottom
+            || recently_moved
+            || self.drawer != ActiveDrawer::None;
 
         if recently_moved {
             ctx.request_repaint_after(Duration::from_millis(250));

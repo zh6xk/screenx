@@ -8,6 +8,7 @@ mod recorder;
 mod state;
 mod ui;
 mod usb;
+mod usb_dock;
 mod vcam;
 mod video;
 mod window_fx;
@@ -40,6 +41,7 @@ fn main() -> eframe::Result<()> {
         Arc::clone(&audio),
         settings.airplay_name.clone(),
         settings.airplay_enabled,
+        settings.usb_mirror_mode,
         settings.video_bitrate_mbps,
         settings.remote_control_enabled,
     );

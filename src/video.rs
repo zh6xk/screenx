@@ -129,6 +129,8 @@ pub struct HevcPipeDecoder {
 
 /// HEVC Access Unit Delimiter (NAL type 35 = 0x46>>1) to immediately flush the raw HEVC parser.
 const HEVC_AUD_NAL: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x46, 0x01, 0x50];
+/// H.264 Access Unit Delimiter (NAL type 9 = 0x09) to immediately flush the raw H.264 parser.
+const H264_AUD_NAL: &[u8] = &[0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
 
 #[cfg(windows)]
 fn create_large_pipe(buffer_bytes: u32, child_reads: bool) -> Result<(std::fs::File, Stdio)> {
@@ -195,94 +197,127 @@ impl HevcPipeDecoder {
         frames: Arc<FrameStore>,
         transport_label: String,
     ) -> Result<Self> {
-        const CUDA_ARGS: &[&str] = &[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "+nobuffer",
-            "-hwaccel",
-            "cuda",
-            "-threads",
-            "1",
-            "-flags",
-            "+low_delay",
-            "-probesize",
-            "4096",
-            "-analyzeduration",
-            "0",
-            "-avioflags",
-            "direct",
-            "-f",
-            "hevc",
-            "-i",
-            "pipe:0",
-            "-sws_flags",
-            "fast_bilinear",
-            "-pix_fmt",
-            "rgba",
-            "-fps_mode",
-            "passthrough",
-            "-flush_packets",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "pam",
-            "pipe:1",
-        ];
-        const CPU_ARGS: &[&str] = &[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "+nobuffer",
-            "-threads",
-            "8",
-            "-thread_type",
-            "slice",
-            "-flags",
-            "+low_delay",
-            "-flags2",
-            "+fast",
-            "-probesize",
-            "4096",
-            "-analyzeduration",
-            "0",
-            "-avioflags",
-            "direct",
-            "-f",
-            "hevc",
-            "-i",
-            "pipe:0",
-            "-sws_flags",
-            "fast_bilinear",
-            "-pix_fmt",
-            "rgba",
-            "-fps_mode",
-            "passthrough",
-            "-flush_packets",
-            "1",
-            "-f",
-            "image2pipe",
-            "-vcodec",
-            "pam",
-            "pipe:1",
-        ];
-        let args = if has_nvidia_cuda() {
-            info!("Using NVIDIA CUDA hardware HEVC decoder (low-latency mode)");
-            CUDA_ARGS
-        } else {
-            info!("Using multi-threaded slice CPU HEVC decoder (low-latency mode)");
-            CPU_ARGS
-        };
-        Self::spawn_with_args(frames, transport_label, args)
+        Self::spawn_codec(frames, transport_label, false, false)
     }
 
+    #[allow(dead_code)]
+    pub fn spawn_h264(
+        frames: Arc<FrameStore>,
+        transport_label: String,
+        force_cpu: bool,
+    ) -> Result<Self> {
+        Self::spawn_codec(frames, transport_label, true, force_cpu)
+    }
+
+    pub fn spawn_codec(
+        frames: Arc<FrameStore>,
+        transport_label: String,
+        is_h264: bool,
+        force_cpu: bool,
+    ) -> Result<Self> {
+        let fmt_arg = if is_h264 { "h264" } else { "hevc" };
+        let codec_label = if is_h264 { "H.264" } else { "HEVC" };
+        let aud_nal: &'static [u8] = if is_h264 { H264_AUD_NAL } else { HEVC_AUD_NAL };
+        let queue_cap = if is_h264 { 24 } else { 8 };
+
+        let args: Vec<&str> = if !force_cpu && has_nvidia_cuda() {
+            info!("Using NVIDIA CUDA hardware {codec_label} decoder (low-latency mode)");
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "+nobuffer",
+                "-hwaccel",
+                "cuda",
+                "-threads",
+                "1",
+                "-flags",
+                "+low_delay",
+                "-probesize",
+                "4096",
+                "-analyzeduration",
+                "0",
+                "-avioflags",
+                "direct",
+                "-f",
+                fmt_arg,
+                "-i",
+                "pipe:0",
+                "-sws_flags",
+                "fast_bilinear",
+                "-pix_fmt",
+                "rgba",
+                "-fps_mode",
+                "passthrough",
+                "-flush_packets",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "pam",
+                "pipe:1",
+            ]
+        } else {
+            info!("Using multi-threaded slice CPU {codec_label} decoder (low-latency mode)");
+            vec![
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "+nobuffer",
+                "-threads",
+                "8",
+                "-thread_type",
+                "slice",
+                "-flags",
+                "+low_delay",
+                "-flags2",
+                "+fast",
+                "-probesize",
+                "4096",
+                "-analyzeduration",
+                "0",
+                "-avioflags",
+                "direct",
+                "-f",
+                fmt_arg,
+                "-i",
+                "pipe:0",
+                "-sws_flags",
+                "fast_bilinear",
+                "-pix_fmt",
+                "rgba",
+                "-fps_mode",
+                "passthrough",
+                "-flush_packets",
+                "1",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "pam",
+                "pipe:1",
+            ]
+        };
+        Self::spawn_with_options(frames, transport_label, &args, aud_nal, codec_label, queue_cap)
+    }
+
+    #[allow(dead_code)]
     pub fn spawn_with_args(
         frames: Arc<FrameStore>,
         transport_label: String,
         ffmpeg_args: &[&str],
+    ) -> Result<Self> {
+        Self::spawn_with_options(frames, transport_label, ffmpeg_args, HEVC_AUD_NAL, "HEVC", 8)
+    }
+
+    fn spawn_with_options(
+        frames: Arc<FrameStore>,
+        transport_label: String,
+        ffmpeg_args: &[&str],
+        aud_nal: &'static [u8],
+        codec_label: &'static str,
+        queue_cap: usize,
     ) -> Result<Self> {
         let mut cmd = Command::new("ffmpeg");
         #[cfg(windows)]
@@ -309,7 +344,7 @@ impl HevcPipeDecoder {
             .stdout(stdout_stdio)
             .stderr(Stdio::null())
             .spawn()
-            .context("ffmpeg not found in PATH (needed for iOS 17+ HEVC CoreDevice display_stream)")?;
+            .context("ffmpeg not found in PATH (needed for USB hardware video decoding)")?;
 
         #[cfg(not(windows))]
         let mut stdin_writer = child
@@ -324,10 +359,10 @@ impl HevcPipeDecoder {
 
         let running = Arc::new(AtomicBool::new(true));
 
-        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(6);
+        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(queue_cap);
         let writer_running = Arc::clone(&running);
         std::thread::Builder::new()
-            .name("hevc-pam-writer".into())
+            .name("video-pam-writer".into())
             .spawn(move || {
                 let mut primed = false;
                 let mut write_buf = Vec::with_capacity(128 * 1024);
@@ -337,12 +372,12 @@ impl HevcPipeDecoder {
                     };
                     write_buf.clear();
                     write_buf.extend_from_slice(&buf);
-                    write_buf.extend_from_slice(HEVC_AUD_NAL);
+                    write_buf.extend_from_slice(aud_nal);
                     if !primed {
                         // Prime once so avformat_find_stream_info under +nobuffer probes cleanly
                         // without consuming the sole initial IDR reference picture.
                         write_buf.extend_from_slice(&buf);
-                        write_buf.extend_from_slice(HEVC_AUD_NAL);
+                        write_buf.extend_from_slice(aud_nal);
                         primed = true;
                     }
                     if stdin_writer.write_all(&write_buf).is_err() {
@@ -353,7 +388,7 @@ impl HevcPipeDecoder {
 
         let reader_running = Arc::clone(&running);
         std::thread::Builder::new()
-            .name("hevc-pam-reader".into())
+            .name("video-pam-reader".into())
             .spawn(move || {
                 let mut reader = std::io::BufReader::with_capacity(256 * 1024, stdout_reader);
                 let mut seq = 0u64;
@@ -388,11 +423,12 @@ impl HevcPipeDecoder {
                     let image = egui::ColorImage::new([w, h], pixels);
                     frames.push_frame(
                         VideoFrame::from_color_image(image, seq),
-                        "HEVC",
+                        codec_label,
                         &transport_label,
                     );
                 }
-                info!("HEVC PAM pipe reader exited");
+                reader_running.store(false, Ordering::Relaxed);
+                info!("{codec_label} PAM pipe reader exited");
             })?;
 
         Ok(Self {
@@ -402,14 +438,27 @@ impl HevcPipeDecoder {
         })
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
     pub fn push_nal(&mut self, annex_b: Vec<u8>) -> Result<()> {
         if let Some(tx) = self.nal_tx.as_ref() {
             match tx.try_send(annex_b) {
                 Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
                 Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                    anyhow::bail!("HEVC writer channel closed");
+                    anyhow::bail!("Video writer channel closed");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Reliable push for lossless USB Bulk streams (Dock Connector) so inter-coded P-frames are never dropped.
+    pub fn push_nal_reliable(&mut self, annex_b: Vec<u8>) -> Result<()> {
+        if let Some(tx) = self.nal_tx.as_ref() {
+            tx.send_timeout(annex_b, std::time::Duration::from_millis(250))
+                .map_err(|e| anyhow::anyhow!("Video writer channel stalled or closed: {e}"))?;
         }
         Ok(())
     }

@@ -299,6 +299,26 @@ impl Rotation {
     }
 }
 
+/// USB mirroring engine selection: DouWan-style `Dock Connector` vs Apple `CoreDevice`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum UsbMirrorMode {
+    /// DouWan-style QuickTime/Valeria USB Bulk AV mode: iPhone displays **"Dock Connector"**,
+    /// streams lossless 48 kHz LPCM audio + hardware video with zero DDI/Developer Mode required.
+    #[default]
+    DockConnector,
+    /// iOS 17+ CoreDevice DisplayService tunnel: iPhone displays *Paired Computer*, supports USB HID control.
+    CoreDevice,
+}
+
+impl UsbMirrorMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::DockConnector => "Dock Connector ★",
+            Self::CoreDevice => "Computer (HID)",
+        }
+    }
+}
+
 /// Audio source mode for MP4 screen recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RecordMicMode {
@@ -357,6 +377,8 @@ pub struct DisplaySettings {
     pub airplay_name: String,
     pub airplay_enabled: bool,
     #[serde(default)]
+    pub usb_mirror_mode: UsbMirrorMode,
+    #[serde(default)]
     pub record_mic_mode: RecordMicMode,
 }
 
@@ -378,6 +400,7 @@ impl Default for DisplaySettings {
             audio_volume: 0.90,
             airplay_name: "ScreenX".to_string(),
             airplay_enabled: true,
+            usb_mirror_mode: UsbMirrorMode::DockConnector,
             record_mic_mode: RecordMicMode::PhoneOnly,
         }
     }
@@ -455,6 +478,7 @@ pub enum BackendEvent {
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ConnectUsb(String),
+    SetUsbMirrorMode(UsbMirrorMode),
     SetBitrateMbps(u32),
     SetRemoteControl(bool),
     Disconnect,

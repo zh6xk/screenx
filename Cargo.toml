@@ -37,6 +37,7 @@ cpal = "0.18"
 
 # Clipboard & utilities
 arboard = "3.7"
+libloading = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "std"] }
 anyhow = "1"

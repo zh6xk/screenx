@@ -18,7 +18,7 @@ use crate::recorder::{ScreenRecorder, default_recordings_dir};
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
     DisplaySettings, FrameStore, InputCommand, OcrResult, RecordMicMode, Rotation, ScaleMode,
-    SystemKey, VideoFrame,
+    SystemKey, UsbMirrorMode, VideoFrame,
 };
 use crate::ui::panels::{
     ActiveDrawer, PinHelperState, draw_display_drawer, draw_ocr_drawer, draw_pin_drawer,
@@ -115,7 +115,7 @@ impl ScreenXApp {
             auto_connect_usb: true,
             control_capable: false,
             airplay_info: None,
-            status_line: "Siap tersambung via USB (20 Mbps • 120Hz Safe) atau Wi-Fi AirPlay"
+            status_line: "Siap tersambung via USB Dock Connector (Lossless Audio) atau Wi-Fi AirPlay"
                 .to_string(),
             recorder: None,
             rec_saving: false,
@@ -690,6 +690,7 @@ impl ScreenXApp {
         ui: &mut Ui,
         ctx: &egui::Context,
         palette: &MacPalette,
+        usb_mode_changed: &mut Option<UsbMirrorMode>,
         bitrate_changed: &mut Option<u32>,
     ) {
         // 1. Slim draggable header bar (38px)
@@ -737,10 +738,15 @@ impl ScreenXApp {
                 ui.label(semibold("ScreenX", 14.5, palette.text_primary));
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new(format!(
-                        "• {} Mbps Gaming • Low-Latency Audio",
-                        self.settings.video_bitrate_mbps
-                    ))
+                    RichText::new(match self.settings.usb_mirror_mode {
+                        UsbMirrorMode::DockConnector => {
+                            "• USB Dock Connector • Lossless LPCM Audio".to_string()
+                        }
+                        UsbMirrorMode::CoreDevice => format!(
+                            "• {} Mbps Gaming • Low-Latency Audio",
+                            self.settings.video_bitrate_mbps
+                        ),
+                    })
                     .size(tokens::text::CAPTION)
                     .color(palette.text_muted),
                 );
@@ -916,8 +922,13 @@ impl ScreenXApp {
                                             ));
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "{} • iOS {} • USB CoreDevice",
-                                                    dev.model, dev.ios_version
+                                                    "{} • iOS {} • {}",
+                                                    dev.model,
+                                                    dev.ios_version,
+                                                    match self.settings.usb_mirror_mode {
+                                                        UsbMirrorMode::DockConnector => "USB Dock Connector",
+                                                        UsbMirrorMode::CoreDevice => "USB CoreDevice",
+                                                    }
                                                 ))
                                                 .size(tokens::text::MICRO)
                                                 .color(palette.text_secondary),
@@ -974,39 +985,78 @@ impl ScreenXApp {
                             ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 8.0;
 
-                            // Row 1: Bitrate presets (20 Mbps PUBG default)
+                            // Row 0: USB Mirror Mode (Dock Connector ala DouWan vs Computer CoreDevice)
                             ui.horizontal(|ui| {
                                 ui.label(semibold(
-                                    "Bitrate PUBG",
+                                    "Mode USB",
                                     tokens::text::CAPTION,
                                     palette.text_secondary,
                                 ));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    for (mbps, lbl) in [
-                                        (30u32, "30 Mbps"),
-                                        (20, "20 Mbps ★"),
-                                        (12, "12 Mbps"),
+                                    for (mode, tip) in [
+                                        (
+                                            UsbMirrorMode::CoreDevice,
+                                            "Mode Paired Computer (mendukung kontrol Mouse & Keyboard HID)",
+                                        ),
+                                        (
+                                            UsbMirrorMode::DockConnector,
+                                            "Mode DouWan: iPhone tampil sebagai 'Dock Connector' dengan Audio LPCM Lossless",
+                                        ),
                                     ] {
                                         if segment_button(
                                             ui,
-                                            lbl,
-                                            self.settings.video_bitrate_mbps == mbps,
+                                            mode.short_label(),
+                                            self.settings.usb_mirror_mode == mode,
                                             palette,
-                                            78.0,
+                                            118.0,
                                         )
-                                        .on_hover_text(
-                                            "20 Mbps menjaga iPhone tetap dingin & stabil 120 FPS di PUBG tanpa pecah",
-                                        )
+                                        .on_hover_text(tip)
                                         .clicked()
-                                            && self.settings.video_bitrate_mbps != mbps
+                                            && self.settings.usb_mirror_mode != mode
                                         {
-                                            self.settings.video_bitrate_mbps = mbps;
-                                            *bitrate_changed = Some(mbps);
+                                            self.settings.usb_mirror_mode = mode;
+                                            *usb_mode_changed = Some(mode);
                                         }
                                     }
                                 });
                             });
+
+                            // Row 1: Bitrate presets (only shown when CoreDevice HEVC mode is selected)
+                            if self.settings.usb_mirror_mode == UsbMirrorMode::CoreDevice {
+                                ui.horizontal(|ui| {
+                                    ui.label(semibold(
+                                        "Bitrate PUBG",
+                                        tokens::text::CAPTION,
+                                        palette.text_secondary,
+                                    ));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (mbps, lbl) in [
+                                            (30u32, "30 Mbps"),
+                                            (20, "20 Mbps ★"),
+                                            (12, "12 Mbps"),
+                                        ] {
+                                            if segment_button(
+                                                ui,
+                                                lbl,
+                                                self.settings.video_bitrate_mbps == mbps,
+                                                palette,
+                                                78.0,
+                                            )
+                                            .on_hover_text(
+                                                "20 Mbps menjaga iPhone tetap dingin & stabil 120 FPS di PUBG tanpa pecah",
+                                            )
+                                            .clicked()
+                                                && self.settings.video_bitrate_mbps != mbps
+                                            {
+                                                self.settings.video_bitrate_mbps = mbps;
+                                                *bitrate_changed = Some(mbps);
+                                            }
+                                        }
+                                    });
+                                });
+                            }
 
                             // Row 2: Recording Mic Source
                             ui.horizontal(|ui| {
@@ -1744,6 +1794,7 @@ impl eframe::App for ScreenXApp {
                 let mut run_ocr = false;
                 let mut restart_airplay = false;
                 let mut close_drawer = false;
+                let mut usb_mode_changed: Option<UsbMirrorMode> = None;
                 let mut bitrate_changed: Option<u32> = None;
                 let mut remote_control_changed: Option<bool> = None;
                 let mut pending_inputs = Vec::new();
@@ -1797,6 +1848,7 @@ impl eframe::App for ScreenXApp {
                                     &mut self.airplay_name_draft,
                                     &mut self.effects_dirty,
                                     &mut restart_airplay,
+                                    &mut usb_mode_changed,
                                     &mut bitrate_changed,
                                     &mut remote_control_changed,
                                     true,
@@ -1811,13 +1863,34 @@ impl eframe::App for ScreenXApp {
                 if in_focus_stage {
                     self.draw_full_phone_focus_stage(ui, &ctx, &palette);
                 } else {
-                    self.draw_simple_connect_screen(ui, &ctx, &palette, &mut bitrate_changed);
+                    self.draw_simple_connect_screen(
+                        ui,
+                        &ctx,
+                        &palette,
+                        &mut usb_mode_changed,
+                        &mut bitrate_changed,
+                    );
                 }
 
                 self.draw_frameless_resize_grips(ui, &ctx);
 
                 if close_drawer {
                     self.drawer = ActiveDrawer::None;
+                }
+                if let Some(mode) = usb_mode_changed {
+                    let _ = self
+                        .backend
+                        .cmd_tx
+                        .send(BackendCommand::SetUsbMirrorMode(mode));
+                    let label = match mode {
+                        UsbMirrorMode::DockConnector => {
+                            "Mode USB diubah ke Dock Connector (ala DouWan)"
+                        }
+                        UsbMirrorMode::CoreDevice => {
+                            "Mode USB diubah ke Paired Computer (CoreDevice)"
+                        }
+                    };
+                    self.toast = Some((label.to_string(), Instant::now()));
                 }
                 if let Some(mbps) = bitrate_changed {
                     let _ = self

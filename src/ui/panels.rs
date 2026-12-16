@@ -3,7 +3,9 @@ use std::time::Instant;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::ocr;
-use crate::state::{DisplaySettings, GlassStyle, InputCommand, OcrResult, ScaleMode};
+use crate::state::{
+    DisplaySettings, GlassStyle, InputCommand, OcrResult, ScaleMode, UsbMirrorMode,
+};
 use crate::ui::theme::{
     MacPalette, drawer_header, ink_pill_button, section_card, segment_button, semibold,
     tactile_pill_slider, tokens,
@@ -498,6 +500,7 @@ pub fn draw_display_drawer(
     airplay_name_draft: &mut String,
     effects_dirty: &mut bool,
     restart_airplay: &mut bool,
+    usb_mode_changed: &mut Option<UsbMirrorMode>,
     bitrate_changed: &mut Option<u32>,
     remote_control_changed: &mut Option<bool>,
     show_close: bool,
@@ -597,63 +600,112 @@ pub fn draw_display_drawer(
 
             ui.add_space(tokens::space::SM);
 
-            section_card(ui, palette, Some("USB HEVC & REMOTE HID"), |ui| {
+            section_card(ui, palette, Some("USB MIRRORING ENGINE"), |ui| {
                 ui.label(
-                    RichText::new("Hardware HEVC Bitrate Cap")
+                    RichText::new("Protokol Koneksi USB iPhone")
                         .size(tokens::text::CAPTION)
                         .color(palette.text_secondary),
                 );
                 ui.horizontal(|ui| {
-                    let qtr_w =
-                        ((ui.available_width() - tokens::space::SM * 3.0) / 4.0).max(46.0);
-                    for (mbps, label, tip) in [
-                        (12u32, "12M", "Ultra-cool battery saver (12 Mbps)"),
-                        (20, "20M ★", "PUBG 120Hz Sweet Spot — tajam & dingin (20 Mbps)"),
-                        (30, "30M", "High clarity studio quality (30 Mbps)"),
-                        (45, "45M", "Maximum USB bitrate (45 Mbps)"),
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(80.0);
+                    for (mode, tip) in [
+                        (
+                            UsbMirrorMode::DockConnector,
+                            "Mode DouWan: iPhone tampil sebagai 'Dock Connector', Audio LPCM Lossless zero-delay, tanpa Developer Mode / DDI.",
+                        ),
+                        (
+                            UsbMirrorMode::CoreDevice,
+                            "Mode CoreDevice iOS 17+: iPhone tampil sebagai 'Paired Computer', mendukung kontrol Mouse & Keyboard HID.",
+                        ),
                     ] {
                         if segment_button(
                             ui,
-                            label,
-                            settings.video_bitrate_mbps == mbps,
+                            mode.short_label(),
+                            settings.usb_mirror_mode == mode,
                             palette,
-                            qtr_w,
+                            half_w,
                         )
                         .on_hover_text(tip)
                         .clicked()
-                            && settings.video_bitrate_mbps != mbps
+                            && settings.usb_mirror_mode != mode
                         {
-                            settings.video_bitrate_mbps = mbps;
-                            *bitrate_changed = Some(mbps);
+                            settings.usb_mirror_mode = mode;
+                            *usb_mode_changed = Some(mode);
                         }
                     }
                 });
 
-                ui.add_space(tokens::space::SM);
-                if ui
-                    .checkbox(
-                        &mut settings.remote_control_enabled,
-                        "Remote control (PC mouse & keyboard HID)",
-                    )
-                    .on_hover_text(
-                        "Off by default so iPhone AssistiveTouch stays normal without showing a dotted pointer.",
-                    )
-                    .changed()
-                {
-                    *remote_control_changed = Some(settings.remote_control_enabled);
+                if settings.usb_mirror_mode == UsbMirrorMode::CoreDevice {
+                    ui.add_space(tokens::space::SM);
+                    ui.label(
+                        RichText::new("Hardware HEVC Bitrate Cap")
+                            .size(tokens::text::CAPTION)
+                            .color(palette.text_secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        let qtr_w =
+                            ((ui.available_width() - tokens::space::SM * 3.0) / 4.0).max(46.0);
+                        for (mbps, label, tip) in [
+                            (12u32, "12M", "Ultra-cool battery saver (12 Mbps)"),
+                            (20, "20M ★", "PUBG 120Hz Sweet Spot — tajam & dingin (20 Mbps)"),
+                            (30, "30M", "High clarity studio quality (30 Mbps)"),
+                            (45, "45M", "Maximum USB bitrate (45 Mbps)"),
+                        ] {
+                            if segment_button(
+                                ui,
+                                label,
+                                settings.video_bitrate_mbps == mbps,
+                                palette,
+                                qtr_w,
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                                && settings.video_bitrate_mbps != mbps
+                            {
+                                settings.video_bitrate_mbps = mbps;
+                                *bitrate_changed = Some(mbps);
+                            }
+                        }
+                    });
+
+                    ui.add_space(tokens::space::SM);
+                    if ui
+                        .checkbox(
+                            &mut settings.remote_control_enabled,
+                            "Remote control (PC mouse & keyboard HID)",
+                        )
+                        .on_hover_text(
+                            "Off by default so iPhone AssistiveTouch stays normal without showing a dotted pointer.",
+                        )
+                        .changed()
+                    {
+                        *remote_control_changed = Some(settings.remote_control_enabled);
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if settings.remote_control_enabled {
+                                "HID Active: click, drag, type & PIN unlock enabled."
+                            } else {
+                                "View Only: iPhone AssistiveTouch remains native."
+                            })
+                            .size(tokens::text::CAPTION)
+                            .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
+                } else {
+                    ui.add_space(tokens::space::XS);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Mode Dock Connector aktif: output iPhone otomatis 'Dock Connector' dengan video USB Bulk native & audio LPCM 48 kHz lossless.",
+                            )
+                            .size(tokens::text::CAPTION)
+                            .color(palette.text_muted),
+                        )
+                        .wrap(),
+                    );
                 }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if settings.remote_control_enabled {
-                            "HID Active: click, drag, type & PIN unlock enabled."
-                        } else {
-                            "View Only: iPhone AssistiveTouch remains native."
-                        })
-                        .size(tokens::text::CAPTION)
-                        .color(palette.text_muted),
-                    )
-                    .wrap(),
-                );
             });
 
             ui.add_space(tokens::space::SM);

@@ -920,11 +920,12 @@ impl ScreenXApp {
                         InputCommand::PointerMove { x: nx, y: ny },
                     ));
                 }
-                if resp.drag_stopped() {
-                    let _ = self.backend.cmd_tx.send(BackendCommand::Input(
-                        InputCommand::PointerUp { x: nx, y: ny },
-                    ));
-                }
+            }
+            if resp.drag_stopped() {
+                let _ = self
+                    .backend
+                    .cmd_tx
+                    .send(BackendCommand::Input(InputCommand::PointerUp));
             }
             if resp.hovered() {
                 let scroll = ctx.input(|i| i.smooth_scroll_delta);

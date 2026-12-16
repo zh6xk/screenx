@@ -1127,7 +1127,7 @@ async fn handle_coredevice_input<R: idevice::ReadWrite>(
                 }
             }
         }
-        InputCommand::PointerUp { .. } => {
+        InputCommand::PointerUp => {
             *pointer_down = false;
         }
         InputCommand::Scroll { dx, dy } => {
@@ -1259,12 +1259,6 @@ async fn handle_wda_input(cmd: InputCommand, wda: &WdaClient<'_>) {
         }
         InputCommand::KeyPress(SystemKey::Home) => {
             let _ = wda.press_button("home", None).await;
-        }
-        InputCommand::KeyPress(SystemKey::VolumeUp) => {
-            let _ = wda.press_button("volumeUp", None).await;
-        }
-        InputCommand::KeyPress(SystemKey::VolumeDown) => {
-            let _ = wda.press_button("volumeDown", None).await;
         }
         _ => {}
     }

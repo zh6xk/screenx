@@ -67,7 +67,6 @@ pub struct MacPalette {
 
     // Brand & semantic accents
     pub accent: Color32,
-    pub accent_hover: Color32,
     pub accent_soft: Color32,
     pub focus_ring: Color32,
 
@@ -118,7 +117,6 @@ impl MacPalette {
                 text_muted: Color32::from_rgb(130, 137, 152),
 
                 accent: Color32::from_rgb(10, 132, 255),
-                accent_hover: Color32::from_rgb(48, 154, 255),
                 accent_soft: Color32::from_rgba_unmultiplied(10, 132, 255, 48),
                 focus_ring: Color32::from_rgb(90, 174, 255),
 
@@ -156,7 +154,6 @@ impl MacPalette {
                 text_muted: Color32::from_rgb(112, 120, 136),
 
                 accent: Color32::from_rgb(0, 118, 245),
-                accent_hover: Color32::from_rgb(0, 102, 220),
                 accent_soft: Color32::from_rgba_unmultiplied(0, 118, 245, 32),
                 focus_ring: Color32::from_rgb(0, 118, 245),
 

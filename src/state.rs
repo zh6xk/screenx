@@ -297,8 +297,8 @@ pub enum InputCommand {
     PointerDown { x: f32, y: f32 },
     /// Pointer drag/move at normalized screen coordinates (0.0..=1.0).
     PointerMove { x: f32, y: f32 },
-    /// Pointer up at normalized screen coordinates (0.0..=1.0).
-    PointerUp { x: f32, y: f32 },
+    /// Pointer release (ends active drag state).
+    PointerUp,
     /// Trackpad/mouse wheel scroll delta.
     Scroll { dx: f32, dy: f32 },
     /// Type UTF-8 text string (also used for Paste and alphanumeric PINs).
@@ -317,8 +317,6 @@ pub enum InputCommand {
 pub enum SystemKey {
     Home,
     Lock,
-    VolumeUp,
-    VolumeDown,
     Backspace,
     Enter,
     Escape,
@@ -357,7 +355,6 @@ pub enum BackendCommand {
     SetRemoteControl(bool),
     Disconnect,
     StartDemo,
-    StopDemo,
     RestartAirPlay(String),
     Input(InputCommand),
 }

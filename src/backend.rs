@@ -190,10 +190,6 @@ async fn backend_loop(
                         control_capable: true,
                     });
                 }
-                BackendCommand::StopDemo => {
-                    stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                    let _ = event_tx.send(BackendEvent::Disconnected);
-                }
                 BackendCommand::RestartAirPlay(new_name) => {
                     airplay_stop.store(true, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(350)).await;

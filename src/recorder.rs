@@ -304,7 +304,6 @@ impl ScreenRecorder {
 
     /// Stops recording without blocking the UI thread and delivers a verified `Result`
     /// so the UI can distinguish successful saves from FFmpeg failures.
-    #[allow(dead_code)]
     pub fn stop_async_result(self, done_tx: Sender<Result<(PathBuf, Duration), String>>) {
         std::thread::Builder::new()
             .name("screenx-rec-finalize".into())
@@ -318,6 +317,7 @@ impl ScreenRecorder {
     /// Stops recording IMMEDIATELY without blocking the UI thread (0.0 ms freeze!).
     /// Spawns a background finalizer thread that flushes FFmpeg's MP4 trailer, verifies the
     /// `.mp4` on disk, and sends the saved path (or empty `PathBuf` on error) to `done_tx`.
+    #[allow(dead_code)]
     pub fn stop_async(self, done_tx: Sender<(PathBuf, Duration)>) {
         let started_at = self.started_at;
         std::thread::Builder::new()

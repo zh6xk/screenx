@@ -58,8 +58,8 @@ pub struct ScreenXApp {
     // Native Recording & Virtual Camera
     recorder: Option<ScreenRecorder>,
     rec_saving: bool,
-    rec_done_rx: Receiver<(PathBuf, Duration)>,
-    rec_done_tx: Sender<(PathBuf, Duration)>,
+    rec_done_rx: Receiver<Result<(PathBuf, Duration), String>>,
+    rec_done_tx: Sender<Result<(PathBuf, Duration), String>>,
     vcam: Option<VirtualCamBridge>,
 
     // Video GPU texture & dedicated Direct3D 11 / Direct3D 9 / OpenGL child-HWND stage
@@ -225,7 +225,7 @@ impl ScreenXApp {
     fn stop_recording(&mut self) {
         if let Some(rec) = self.recorder.take() {
             self.rec_saving = true;
-            rec.stop_async(self.rec_done_tx.clone());
+            rec.stop_async_result(self.rec_done_tx.clone());
             self.toast = Some(("Menyimpan rekaman MP4...".to_string(), Instant::now()));
         }
     }
@@ -617,26 +617,35 @@ impl ScreenXApp {
             }
         }
 
-        while let Ok((path, dur)) = self.rec_done_rx.try_recv() {
+        while let Ok(res) = self.rec_done_rx.try_recv() {
             self.rec_saving = false;
-            if !path.as_os_str().is_empty() && path.is_file() {
-                let file_name = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.display().to_string());
-                self.toast = Some((
-                    format!(
-                        "Tersimpan ({:.0} dtk): {} di Videos\\ScreenX",
-                        dur.as_secs_f32(),
-                        file_name
-                    ),
-                    Instant::now(),
-                ));
-            } else {
-                self.toast = Some((
-                    "Gagal menyimpan rekaman MP4 — cek FFmpeg/log".to_string(),
-                    Instant::now(),
-                ));
+            match res {
+                Ok((path, dur)) if !path.as_os_str().is_empty() && path.is_file() => {
+                    let file_name = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.toast = Some((
+                        format!(
+                            "Tersimpan ({:.0} dtk): {} di Videos\\ScreenX",
+                            dur.as_secs_f32(),
+                            file_name
+                        ),
+                        Instant::now(),
+                    ));
+                }
+                Ok(_) => {
+                    self.toast = Some((
+                        "Gagal menyimpan rekaman MP4 — cek FFmpeg/log".to_string(),
+                        Instant::now(),
+                    ));
+                }
+                Err(err) => {
+                    self.toast = Some((
+                        format!("Gagal menyimpan rekaman MP4: {err}"),
+                        Instant::now(),
+                    ));
+                }
             }
         }
 
@@ -1694,6 +1703,9 @@ impl eframe::App for ScreenXApp {
     }
 
     fn on_exit(&mut self) {
+        if let Some(ref vs) = self.video_stage {
+            vs.shutdown_nonblocking();
+        }
         if self.recorder.is_some() {
             self.stop_recording();
         }

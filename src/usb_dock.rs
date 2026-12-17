@@ -20,9 +20,10 @@ use tracing::{debug, info, warn};
 
 use crate::audio::AudioPlayer;
 use crate::state::{
-    BackendEvent, ConnectionTransport, DiscoveredDevice, FrameStore, InputCommand, Rotation,
+    BackendEvent, ConnectionTransport, DiscoveredDevice, DockStatusBarMode, FrameStore,
+    InputCommand, Rotation,
 };
-use crate::video::{H264Decoder, HevcPipeDecoder};
+use crate::video::{DockMatteConfig, H264Decoder, HevcPipeDecoder};
 
 // ============================================================================
 // libusb-win32 (libusb0.dll) Exact 1-Byte-Packed ABI (from lusb0_usb.h)
@@ -1224,13 +1225,27 @@ fn build_asyn_simple(subtype: u32, clock_ref: u64) -> [u8; 20] {
     pkt
 }
 
-/// Exact 172-byte (`0xAC`) DouWan `ASYN HPD1` packet (`0x437B60` + `IRecorder::sendHpd1` `0x095020` when
-/// `wiredResolution == 1` `"Screen Size (Best)"`):
-/// - `"Valeria": Bool(true)` -> activates native Retina full-screen capture (`2556x1180` / `2360x1640`)
-///   with DouWan's `9:41` status bar clock & full battery indicator,
-/// - `"DisplaySize": {"Width": 1024.0, "Height": 720.0}` (exact `hpd1_template` fields in `libairplay.dll`).
-fn build_douwan_hpd1_packet() -> Vec<u8> {
+/// Exact 172-byte (`0xAC`) Pure USB Dock Connector `ASYN HPD1` packet (`0x437B60` + `IRecorder::sendHpd1`
+/// `0x095029..0x095088` `mode[2]` AND `QuickTime.cpp` `SCREEN_MODE_DEVICE_BASE`):
+/// - `"Valeria": Bool(false)` -> Pure hardware Dock Connector (`"Dock Connector"`) with **real clock & real battery**
+///   (zero `SBSSetStatusBarShowsOverridesForRecording` `9:41` override!),
+/// - `"DisplaySize": {"Width": 1920.0, "Height": 1200.0}` (`0x409E000000000000`, `0x4092C00000000000`).
+fn build_pure_dock_hpd1_packet() -> Vec<u8> {
+    build_douwan_hpd1_packet_custom(false, 1920.0, 1200.0)
+}
+
+/// Exact 172-byte (`0xAC`) DouWan `9:41` Presentation `ASYN HPD1` packet (`0x437B60` + `0x095020` `mode[1]`):
+/// - `"Valeria": Bool(true)` -> activates `9:41` status bar clock & full battery indicator,
+/// - `"DisplaySize": {"Width": 1024.0, "Height": 720.0}`.
+fn build_valeria_941_hpd1_packet() -> Vec<u8> {
     build_douwan_hpd1_packet_custom(true, 1024.0, 720.0)
+}
+
+fn build_hpd1_packet_for_mode(mode: DockStatusBarMode) -> Vec<u8> {
+    match mode {
+        DockStatusBarMode::PureNative => build_pure_dock_hpd1_packet(),
+        DockStatusBarMode::Presentation941 => build_valeria_941_hpd1_packet(),
+    }
 }
 
 fn build_douwan_hpd1_packet_custom(valeria: bool, max_w: f64, max_h: f64) -> Vec<u8> {
@@ -1721,23 +1736,35 @@ enum DockVideoSink {
         is_h264: bool,
         force_cpu: bool,
         pushed_frames: u64,
+        matte_cfg: Arc<DockMatteConfig>,
     },
     OpenH264(H264Decoder),
 }
 
 impl DockVideoSink {
-    fn new(frames: &Arc<FrameStore>, transport: &str, is_h264: bool) -> Result<Self> {
-        match HevcPipeDecoder::spawn_codec(Arc::clone(frames), transport.to_string(), is_h264, false)
-        {
+    fn new(
+        frames: &Arc<FrameStore>,
+        transport: &str,
+        is_h264: bool,
+        matte_cfg: Arc<DockMatteConfig>,
+    ) -> Result<Self> {
+        match HevcPipeDecoder::spawn_codec_with_matte(
+            Arc::clone(frames),
+            transport.to_string(),
+            is_h264,
+            false,
+            Some(Arc::clone(&matte_cfg)),
+        ) {
             Ok(dec) => Ok(Self::Pipe {
                 dec,
                 is_h264,
                 force_cpu: false,
                 pushed_frames: 0,
+                matte_cfg,
             }),
             Err(err) if is_h264 => {
                 warn!("FFmpeg unavailable for Dock H.264 ({err:#}), falling back to OpenH264");
-                Ok(Self::OpenH264(H264Decoder::new()?))
+                Ok(Self::OpenH264(H264Decoder::with_matte(Some(matte_cfg))?))
             }
             Err(err) => Err(err),
         }
@@ -1764,10 +1791,20 @@ impl DockVideoSink {
         };
 
         if need_cpu_respawn {
-            let is_h264 = matches!(self, Self::Pipe { is_h264: true, .. });
+            let (is_h264, matte_cfg) = match self {
+                Self::Pipe {
+                    is_h264, matte_cfg, ..
+                } => (*is_h264, Arc::clone(matte_cfg)),
+                Self::OpenH264(_) => unreachable!(),
+            };
             warn!("CUDA decoder exited before first Dock frame; respawning on multi-threaded CPU");
-            let mut cpu_dec =
-                HevcPipeDecoder::spawn_codec(Arc::clone(frames), transport.to_string(), is_h264, true)?;
+            let mut cpu_dec = HevcPipeDecoder::spawn_codec_with_matte(
+                Arc::clone(frames),
+                transport.to_string(),
+                is_h264,
+                true,
+                Some(Arc::clone(&matte_cfg)),
+            )?;
             let mut replay = Vec::with_capacity(cached_params.len() + annex_b.len());
             if !cached_params.is_empty() {
                 replay.extend_from_slice(cached_params);
@@ -1779,23 +1816,30 @@ impl DockVideoSink {
                 is_h264,
                 force_cpu: true,
                 pushed_frames: 1,
+                matte_cfg,
             };
             return Ok(());
         }
 
         match self {
             Self::Pipe {
-                dec, pushed_frames, ..
+                dec,
+                pushed_frames,
+                is_h264,
+                matte_cfg,
+                ..
             } => {
                 if let Err(err) = dec.push_nal_reliable(annex_b.clone()) {
                     if !dec.is_alive() {
-                        let is_h264 = matches!(self, Self::Pipe { is_h264: true, .. });
+                        let h264 = *is_h264;
+                        let mcfg = Arc::clone(matte_cfg);
                         warn!("Respawning Dock video pipe decoder on CPU after pipe close ({err:#})");
-                        let mut cpu_dec = HevcPipeDecoder::spawn_codec(
+                        let mut cpu_dec = HevcPipeDecoder::spawn_codec_with_matte(
                             Arc::clone(frames),
                             transport.to_string(),
-                            is_h264,
+                            h264,
                             true,
+                            Some(Arc::clone(&mcfg)),
                         )?;
                         let mut replay = Vec::with_capacity(cached_params.len() + annex_b.len());
                         if !cached_params.is_empty() {
@@ -1805,9 +1849,10 @@ impl DockVideoSink {
                         cpu_dec.push_nal_reliable(replay)?;
                         *self = Self::Pipe {
                             dec: cpu_dec,
-                            is_h264,
+                            is_h264: h264,
                             force_cpu: true,
                             pushed_frames: 1,
+                            matte_cfg: mcfg,
                         };
                         return Ok(());
                     }
@@ -3781,6 +3826,8 @@ pub fn run_usb_dock_session(
     udid: String,
     device_name: String,
     _bitrate_mbps: u32,
+    status_bar_mode: DockStatusBarMode,
+    auto_trim_bars: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     event_tx: Sender<BackendEvent>,
@@ -3842,8 +3889,12 @@ pub fn run_usb_dock_session(
     let trusted_pf: Option<PairingFile> = Some(pf_active);
 
     frames.set_control_status(false, "Dock Connector (View + Lossless Audio)");
+    let mode_desc = match status_bar_mode {
+        DockStatusBarMode::PureNative => "Murni • Jam & Baterai Asli",
+        DockStatusBarMode::Presentation941 => "Demo 9:41",
+    };
     let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-        "Menghubungkan USB Dock Connector (9:41 Valeria) ke {resolved_name}..."
+        "Menghubungkan USB Dock Connector ({mode_desc}) ke {resolved_name}..."
     )));
 
     let valeria_res = run_dock_protocol_loop(
@@ -3851,6 +3902,9 @@ pub fn run_usb_dock_session(
         &mut guard,
         qt,
         &resolved_name,
+        &product_type,
+        status_bar_mode,
+        auto_trim_bars,
         &event_tx,
         &frames,
         &audio,
@@ -4019,6 +4073,9 @@ pub fn run_usb_dock_session(
 }
 
 struct DockProtocolState {
+    status_bar_mode: DockStatusBarMode,
+    auto_trim_bars: bool,
+    matte_cfg: Arc<DockMatteConfig>,
     handshake_seen: bool,
     connected_emitted: bool,
     ping_sent: bool,
@@ -4044,8 +4101,21 @@ struct DockProtocolState {
 }
 
 impl DockProtocolState {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_options(DockStatusBarMode::PureNative, true, "")
+    }
+
+    fn new_with_options(
+        status_bar_mode: DockStatusBarMode,
+        auto_trim_bars: bool,
+        product_type: &str,
+    ) -> Self {
+        let trim_enabled = status_bar_mode == DockStatusBarMode::PureNative && auto_trim_bars;
         Self {
+            status_bar_mode,
+            auto_trim_bars,
+            matte_cfg: DockMatteConfig::new(trim_enabled, product_type),
             handshake_seen: false,
             connected_emitted: false,
             ping_sent: false,
@@ -4069,6 +4139,41 @@ impl DockProtocolState {
             audio_fmt: ParsedAudioFormat::default(),
             pcm_scratch: Vec::with_capacity(4096),
         }
+    }
+
+    /// Replicates DouWan `IRecorder::setResolution` (`0x095255..0x095293`):
+    /// Updates matte trimming immediately and hot-swaps `ASYN HPD0` -> `+25ms` -> `ASYN HPD1`
+    /// live over the open USB `0xFF/0x2A` pipe whenever `status_bar_mode` changes!
+    fn apply_dock_options(
+        &mut self,
+        new_mode: DockStatusBarMode,
+        new_auto_trim: bool,
+        now: Instant,
+        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.auto_trim_bars = new_auto_trim;
+        let trim_enabled = new_mode == DockStatusBarMode::PureNative && new_auto_trim;
+        self.matte_cfg.set_enabled(trim_enabled);
+
+        if new_mode != self.status_bar_mode {
+            self.status_bar_mode = new_mode;
+            self.matte_cfg.bump_reset();
+            if self.hpd1_sent {
+                let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+                write_pkt(&hpd0)?;
+                self.hpd1_sent = false;
+                self.cvrp_active = false;
+                self.active_video_ref = 0;
+                self.need_msg = None;
+                self.current_video_dims = (0, 0, 0);
+                self.pending_hpd1_at = Some(now + Duration::from_millis(25));
+                info!(
+                    "Live Dock Connector hot-swap (HPD0 -> +25ms HPD1) ke mode {:?}",
+                    new_mode
+                );
+            }
+        }
+        Ok(())
     }
 
     fn arm_startup_timers(&mut self, now: Instant) {
@@ -4111,11 +4216,16 @@ impl DockProtocolState {
                 self.pending_hpd1_at = None;
                 self.fallback_hpd1_at = None;
                 self.hpd1_sent = true;
-                let hpd1 = build_douwan_hpd1_packet();
+                let hpd1 = build_hpd1_packet_for_mode(self.status_bar_mode);
                 write_pkt(&hpd1)?;
-                info!(
-                    "DouWan ASYN HPD1 (172B, Valeria=true -> 9:41 + full battery + Retina) terkirim!"
-                );
+                match self.status_bar_mode {
+                    DockStatusBarMode::PureNative => info!(
+                        "Pure Dock Connector ASYN HPD1 (172B, Valeria=false, 1920x1200 -> Jam & Baterai Asli!) terkirim!"
+                    ),
+                    DockStatusBarMode::Presentation941 => info!(
+                        "DouWan ASYN HPD1 (172B, Valeria=true -> Demo 9:41 + full battery) terkirim!"
+                    ),
+                }
             }
         }
         Ok(())
@@ -4362,6 +4472,7 @@ fn handle_dock_frame(
                                     frames,
                                     "USB Dock Connector 60fps",
                                     is_h264,
+                                    Arc::clone(&st.matte_cfg),
                                 )?);
                                 st.current_video_dims = new_dims;
                                 emit_params_now = true;
@@ -4373,6 +4484,7 @@ fn handle_dock_frame(
                                 frames,
                                 "USB Dock Connector 60fps",
                                 true,
+                                Arc::clone(&st.matte_cfg),
                             )?);
                         }
 
@@ -4536,6 +4648,9 @@ fn run_dock_protocol_loop(
     guard: &mut UsbDockHandleGuard,
     qt: QtInterfaceSpec,
     device_name: &str,
+    product_type: &str,
+    initial_status_bar_mode: DockStatusBarMode,
+    initial_auto_trim_bars: bool,
     event_tx: &Sender<BackendEvent>,
     frames: &Arc<FrameStore>,
     audio: &Arc<AudioPlayer>,
@@ -4552,16 +4667,35 @@ fn run_dock_protocol_loop(
         .ok_or_else(|| anyhow!("Handle USB Valeria tidak aktif"))?;
     let h_raw = shared.raw();
 
-    let mut st = DockProtocolState::new();
+    let mut st = DockProtocolState::new_with_options(
+        initial_status_bar_mode,
+        initial_auto_trim_bars,
+        product_type,
+    );
     let loop_start = Instant::now();
     st.arm_startup_timers(loop_start);
 
     let mut rx_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_pos: usize = 0;
 
-    // Drain any unused UI input commands so channel never blocks
-    let drain_inputs = || {
-        while input_rx.try_recv().is_ok() {}
+    let poll_dock_inputs = |st: &mut DockProtocolState| -> Result<()> {
+        while let Ok(cmd) = input_rx.try_recv() {
+            if let InputCommand::SetDockOptions {
+                status_bar_mode,
+                auto_trim_bars,
+            } = cmd
+            {
+                let mut write_fn =
+                    |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
+                st.apply_dock_options(
+                    status_bar_mode,
+                    auto_trim_bars,
+                    Instant::now(),
+                    &mut write_fn,
+                )?;
+            }
+        }
+        Ok(())
     };
 
     // Phase 1: Synchronous initial handshake read (matching DouWan UsbRecorder::readLoop)
@@ -4569,7 +4703,7 @@ fn run_dock_protocol_loop(
     let mut hs_buf = vec![0u8; URB_BUF_SIZE];
     let mut wake_retry_sent = false;
     while !stop.load(Ordering::Relaxed) && !st.connected_emitted {
-        drain_inputs();
+        poll_dock_inputs(&mut st)?;
         {
             let mut write_fn =
                 |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
@@ -4674,7 +4808,10 @@ fn run_dock_protocol_loop(
             let mut loop_res = Ok(());
 
             while !stop.load(Ordering::Relaxed) {
-                drain_inputs();
+                if let Err(err) = poll_dock_inputs(&mut st) {
+                    loop_res = Err(err);
+                    break;
+                }
                 {
                     let mut write_fn = |pkt: &[u8]| {
                         bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)
@@ -4773,7 +4910,7 @@ fn run_dock_protocol_loop(
     let mut read_buf = vec![0u8; URB_BUF_SIZE];
     let mut consecutive_errs = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        drain_inputs();
+        poll_dock_inputs(&mut st)?;
         {
             let mut write_fn =
                 |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
@@ -4843,18 +4980,23 @@ mod tests {
             }
         }
 
-        // 2. Verify exact DouWan wire packet lengths, headers, `"Valeria": true` (9:41), and 48 kHz SKEW
+        // 2. Verify exact Pure Dock Connector (`"Valeria": false`, 1920x1200 -> Real Clock & Battery)
+        //    AND DouWan 9:41 Presentation (`"Valeria": true`, 1024x720) wire packets + 48 kHz SKEW
         assert_eq!(DockProtocolState::new().compute_skew(), 48_000.0);
         let ping = build_ping_packet();
         assert_eq!(
             ping,
             [16, 0, 0, 0, b'g', b'n', b'i', b'p', 1, 0, 0, 0, 1, 0, 0, 0]
         );
-        let hpd1 = build_douwan_hpd1_packet();
-        assert_eq!(hpd1.len(), 172); // 0xAC exact DouWan Valeria=true HPD1!
-        assert_eq!(&hpd1[4..8], &MAGIC_ASYN.to_le_bytes());
-        assert_eq!(&hpd1[16..20], &ASYN_HPD1.to_le_bytes());
-        assert_eq!(hpd1[59], 1); // byte 8 + 0x33 = 59: "Valeria" bulv == 1 (true -> 9:41 + full battery!)
+        let pure_hpd1 = build_pure_dock_hpd1_packet();
+        assert_eq!(pure_hpd1.len(), 172); // 0xAC exact Pure Dock Connector HPD1!
+        assert_eq!(&pure_hpd1[4..8], &MAGIC_ASYN.to_le_bytes());
+        assert_eq!(&pure_hpd1[16..20], &ASYN_HPD1.to_le_bytes());
+        assert_eq!(pure_hpd1[59], 0); // byte 8 + 0x33 = 59: "Valeria" bulv == 0 (false -> REAL clock & battery!)
+
+        let demo_hpd1 = build_valeria_941_hpd1_packet();
+        assert_eq!(demo_hpd1.len(), 172); // 0xAC exact DouWan Valeria=true HPD1!
+        assert_eq!(demo_hpd1[59], 1); // "Valeria" bulv == 1 (true -> 9:41 + full battery)
 
         assert!(is_apvaleria_screen_sender("iPhone15,2", 27));
         assert!(is_apvaleria_screen_sender("iPhone12,1", 17));
@@ -4896,19 +5038,26 @@ mod tests {
     }
 
     #[test]
-    fn test_douwan_valeria_full_wire_protocol_and_media_decode() {
-        // 1. Verify byte-for-byte match between build_douwan_hpd1_packet()[40..172] and
-        //    libairplay.dll's hpd1_template[32..164] (0x437B60) with Valeria patched to 1 (true -> 9:41)!
-        const DOUWAN_HPD1_TAIL_132: [u8; 132] = decode_const_hex(
+    fn test_pure_dock_connector_full_wire_protocol_hot_swap_and_media_decode() {
+        // 1A. Verify byte-for-byte match between build_pure_dock_hpd1_packet()[40..172] and
+        //     libairplay.dll's runtime mode[2] (0x437B60 + 0x437A40[2]/0x437AD0[2]: Valeria=0, 1920.0x1200.0 -> REAL clock & battery)!
+        const PURE_DOCK_HPD1_TAIL_132: [u8; 132] = decode_const_hex(
+            b"6b72747356616c6572696109000000766c756200700000007679656b130000006b727473446973706c617953697a655500000074636964260000007679656b0d0000006b72747357696474681100000076626d6e060000000000009e40270000007679656b0e0000006b7274734865696768741100000076626d6e060000000000c09240",
+        );
+        let pure_hpd1 = build_pure_dock_hpd1_packet();
+        assert_eq!(pure_hpd1.len(), 172);
+        assert_eq!(u32::from_le_bytes(pure_hpd1[0..4].try_into().unwrap()), 172);
+        assert_eq!(u32::from_le_bytes(pure_hpd1[4..8].try_into().unwrap()), MAGIC_ASYN);
+        assert_eq!(u64::from_le_bytes(pure_hpd1[8..16].try_into().unwrap()), EMPTY_CFTYPE);
+        assert_eq!(u32::from_le_bytes(pure_hpd1[16..20].try_into().unwrap()), ASYN_HPD1);
+        assert_eq!(&pure_hpd1[40..172], &PURE_DOCK_HPD1_TAIL_132);
+
+        // 1B. Verify byte-for-byte match for optional Presentation 9:41 mode[1] (Valeria=1, 1024.0x720.0)
+        const DOUWAN_941_HPD1_TAIL_132: [u8; 132] = decode_const_hex(
             b"6b72747356616c6572696109000000766c756201700000007679656b130000006b727473446973706c617953697a655500000074636964260000007679656b0d0000006b72747357696474681100000076626d6e060000000000009040270000007679656b0e0000006b7274734865696768741100000076626d6e060000000000808640",
         );
-        let hpd1 = build_douwan_hpd1_packet();
-        assert_eq!(hpd1.len(), 172);
-        assert_eq!(u32::from_le_bytes(hpd1[0..4].try_into().unwrap()), 172);
-        assert_eq!(u32::from_le_bytes(hpd1[4..8].try_into().unwrap()), MAGIC_ASYN);
-        assert_eq!(u64::from_le_bytes(hpd1[8..16].try_into().unwrap()), EMPTY_CFTYPE);
-        assert_eq!(u32::from_le_bytes(hpd1[16..20].try_into().unwrap()), ASYN_HPD1);
-        assert_eq!(&hpd1[40..172], &DOUWAN_HPD1_TAIL_132);
+        let demo_hpd1 = build_valeria_941_hpd1_packet();
+        assert_eq!(&demo_hpd1[40..172], &DOUWAN_941_HPD1_TAIL_132);
 
         // Verify HPD0 & HPA0 teardown packets (20 bytes each)
         let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
@@ -5042,8 +5191,8 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(sent_pkts.len(), 2);
-        assert_eq!(sent_pkts[0], build_hpa1_packet(dev_audio_ref)); // 337B HPA1
-        assert_eq!(sent_pkts[1], build_douwan_hpd1_packet()); // 172B HPD1 ("Valeria": true)
+        assert_eq!(sent_pkts[0], build_hpa1_packet(dev_audio_ref)); // 337B HPA1 ("Dock Connector" audio)
+        assert_eq!(sent_pkts[1], build_pure_dock_hpd1_packet()); // 172B HPD1 ("Valeria": false -> REAL clock & battery!)
         sent_pkts.clear();
 
         // Step C: Primary SYNC cvrp accepted (28B RPLY BEFORE 20B ASYN NEED!) + Secondary SYNC cvrp rejected with 0xFFFFCD92!
@@ -5213,6 +5362,61 @@ mod tests {
         assert_eq!(sent_pkts[3].len(), 28);
         assert_eq!(sent_pkts[4], build_asyn_simple(ASYN_NEED, secondary_vref));
         assert_eq!(sent_pkts[5], build_stop_reply(304));
+        sent_pkts.clear();
+
+        // Drain the +5ms HPA1 audio route re-assertion scheduled by SYNC cvrp(secondary_vref)
+        st.flush_due_timers(Instant::now() + Duration::from_millis(10), &mut |p: &[u8]| {
+            sent_pkts.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent_pkts, vec![build_hpa1_packet(dev_audio_ref)]);
+        sent_pkts.clear();
+
+        // Step E: Verify live HPD0 -> +25ms -> HPD1 hot-swap between PureNative (Valeria=false) and Presentation941 (Valeria=true)!
+        let t_swap = Instant::now();
+        st.apply_dock_options(
+            DockStatusBarMode::Presentation941,
+            false,
+            t_swap,
+            &mut |p: &[u8]| {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent_pkts.len(), 1);
+        assert_eq!(sent_pkts[0], build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE));
+        st.flush_due_timers(t_swap + Duration::from_millis(30), &mut |p: &[u8]| {
+            sent_pkts.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent_pkts.len(), 2);
+        assert_eq!(sent_pkts[1], build_valeria_941_hpd1_packet());
+
+        // Swap back to PureNative (real clock & real battery)
+        let t_swap2 = t_swap + Duration::from_millis(50);
+        st.apply_dock_options(
+            DockStatusBarMode::PureNative,
+            true,
+            t_swap2,
+            &mut |p: &[u8]| {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(sent_pkts.len(), 3);
+        assert_eq!(sent_pkts[2], build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE));
+        st.flush_due_timers(t_swap2 + Duration::from_millis(30), &mut |p: &[u8]| {
+            sent_pkts.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent_pkts.len(), 4);
+        assert_eq!(sent_pkts[3], build_pure_dock_hpd1_packet());
+        assert!(st.matte_cfg.is_enabled());
     }
 
     #[test]
@@ -5259,6 +5463,8 @@ mod tests {
                 udid.clone(),
                 "iPhone".into(),
                 40,
+                DockStatusBarMode::PureNative,
+                true,
                 frames_bg,
                 audio,
                 ev_tx,

@@ -1367,6 +1367,7 @@ async fn handle_coredevice_input<R: idevice::ReadWrite>(
                 }
             }
         }
+        InputCommand::SetDockOptions { .. } => {}
     }
 }
 

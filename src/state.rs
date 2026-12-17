@@ -319,6 +319,31 @@ impl UsbMirrorMode {
     }
 }
 
+/// Status bar & display profile for USB `Dock Connector` (`0xFF/0x2A`):
+/// - `PureNative`: `"Valeria": false`, `DisplaySize: 1920.0 x 1200.0` — Pure hardware Dock Connector
+///   (`SCREEN_MODE_DEVICE_BASE`) keeping the iPhone's **real clock & real battery** (`jam & baterai asli`).
+/// - `Presentation941`: `"Valeria": true`, `DisplaySize: 1024.0 x 720.0` — Apple/DouWan `9:41`
+///   presentation status bar override & full battery indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DockStatusBarMode {
+    #[default]
+    PureNative,
+    Presentation941,
+}
+
+impl DockStatusBarMode {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PureNative => "Asli (Murni) ★",
+            Self::Presentation941 => "Demo 9:41",
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Audio source mode for MP4 screen recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RecordMicMode {
@@ -379,6 +404,10 @@ pub struct DisplaySettings {
     #[serde(default)]
     pub usb_mirror_mode: UsbMirrorMode,
     #[serde(default)]
+    pub dock_status_bar_mode: DockStatusBarMode,
+    #[serde(default = "default_true")]
+    pub dock_auto_trim_bars: bool,
+    #[serde(default)]
     pub record_mic_mode: RecordMicMode,
 }
 
@@ -401,6 +430,8 @@ impl Default for DisplaySettings {
             airplay_name: "ScreenX".to_string(),
             airplay_enabled: true,
             usb_mirror_mode: UsbMirrorMode::DockConnector,
+            dock_status_bar_mode: DockStatusBarMode::PureNative,
+            dock_auto_trim_bars: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
         }
     }
@@ -440,6 +471,10 @@ pub enum InputCommand {
     UnlockPin(String),
     SetDeviceClipboard(String),
     PullDeviceClipboard,
+    SetDockOptions {
+        status_bar_mode: DockStatusBarMode,
+        auto_trim_bars: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -479,6 +514,10 @@ pub enum BackendEvent {
 pub enum BackendCommand {
     ConnectUsb(String),
     SetUsbMirrorMode(UsbMirrorMode),
+    SetDockOptions {
+        status_bar_mode: DockStatusBarMode,
+        auto_trim_bars: bool,
+    },
     SetBitrateMbps(u32),
     SetRemoteControl(bool),
     Disconnect,

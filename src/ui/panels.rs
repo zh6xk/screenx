@@ -4,7 +4,8 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke
 
 use crate::ocr;
 use crate::state::{
-    DisplaySettings, GlassStyle, InputCommand, OcrResult, ScaleMode, UsbMirrorMode,
+    DisplaySettings, DockStatusBarMode, GlassStyle, InputCommand, OcrResult, ScaleMode,
+    UsbMirrorMode,
 };
 use crate::ui::theme::{
     MacPalette, drawer_header, ink_pill_button, section_card, segment_button, semibold,
@@ -501,6 +502,7 @@ pub fn draw_display_drawer(
     effects_dirty: &mut bool,
     restart_airplay: &mut bool,
     usb_mode_changed: &mut Option<UsbMirrorMode>,
+    dock_options_changed: &mut Option<(DockStatusBarMode, bool)>,
     bitrate_changed: &mut Option<u32>,
     remote_control_changed: &mut Option<bool>,
     show_close: bool,
@@ -694,12 +696,70 @@ pub fn draw_display_drawer(
                         .wrap(),
                     );
                 } else {
+                    ui.add_space(tokens::space::SM);
+                    ui.label(
+                        RichText::new("Status Bar Dock (Jam & Baterai)")
+                            .size(tokens::text::CAPTION)
+                            .color(palette.text_secondary),
+                    );
+                    ui.horizontal(|ui| {
+                        let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(80.0);
+                        for (sb_mode, tip) in [
+                            (
+                                DockStatusBarMode::PureNative,
+                                "Dock Connector Murni (Valeria=false, 1920x1200): jam asli & baterai asli iPhone tanpa override 9:41.",
+                            ),
+                            (
+                                DockStatusBarMode::Presentation941,
+                                "Mode Presentasi Apple/DouWan (Valeria=true): jam 9:41 & indikator baterai penuh.",
+                            ),
+                        ] {
+                            if segment_button(
+                                ui,
+                                sb_mode.short_label(),
+                                settings.dock_status_bar_mode == sb_mode,
+                                palette,
+                                half_w,
+                            )
+                            .on_hover_text(tip)
+                            .clicked()
+                                && settings.dock_status_bar_mode != sb_mode
+                            {
+                                settings.dock_status_bar_mode = sb_mode;
+                                *dock_options_changed =
+                                    Some((settings.dock_status_bar_mode, settings.dock_auto_trim_bars));
+                            }
+                        }
+                    });
+
+                    if settings.dock_status_bar_mode == DockStatusBarMode::PureNative {
+                        ui.add_space(tokens::space::XS);
+                        if ui
+                            .checkbox(
+                                &mut settings.dock_auto_trim_bars,
+                                "Auto-rapikan bingkai hitam (Portrait & Landscape penuh)",
+                            )
+                            .on_hover_text(
+                                "Otomatis menghapus bingkai hitam kanan/kiri HDMI saat Portrait & atas/bawah saat game Landscape.",
+                            )
+                            .changed()
+                        {
+                            *dock_options_changed =
+                                Some((settings.dock_status_bar_mode, settings.dock_auto_trim_bars));
+                        }
+                    }
+
                     ui.add_space(tokens::space::XS);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(
-                                "Mode Dock Connector aktif: output iPhone otomatis 'Dock Connector' dengan video USB Bulk native & audio LPCM 48 kHz lossless.",
-                            )
+                            RichText::new(match settings.dock_status_bar_mode {
+                                DockStatusBarMode::PureNative => {
+                                    "Dock Connector Murni aktif: jam & persentase baterai asli iPhone tetap tampil dengan audio LPCM 48 kHz lossless."
+                                }
+                                DockStatusBarMode::Presentation941 => {
+                                    "Mode Presentasi 9:41 aktif: output iPhone 'Dock Connector' dengan status bar bersih 9:41 & audio LPCM 48 kHz."
+                                }
+                            })
                             .size(tokens::text::CAPTION)
                             .color(palette.text_muted),
                         )

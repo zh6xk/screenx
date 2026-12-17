@@ -10,7 +10,7 @@ use crate::airplay::run_airplay_receiver;
 use crate::audio::AudioPlayer;
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
-    FrameStore, InputCommand, UsbMirrorMode,
+    DockStatusBarMode, FrameStore, InputCommand, UsbMirrorMode,
 };
 use crate::usb::{discover_usb_devices_cached, run_usb_session};
 use crate::usb_dock::{discover_dock_usb_devices_fallback, run_usb_dock_session};
@@ -18,12 +18,15 @@ use crate::video::spawn_demo_stream;
 
 /// Spawns the async background orchestrator that manages USB discovery, USB mirroring,
 /// the Wi-Fi AirPlay receiver, and the 60fps interactive preview.
+#[allow(clippy::too_many_arguments)]
 pub fn start_backend(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_usb_mode: UsbMirrorMode,
+    initial_dock_status_bar_mode: DockStatusBarMode,
+    initial_dock_auto_trim_bars: bool,
     initial_bitrate_mbps: u32,
     initial_remote_control: bool,
 ) -> BackendChannels {
@@ -48,6 +51,8 @@ pub fn start_backend(
                 initial_airplay_name,
                 airplay_enabled,
                 initial_usb_mode,
+                initial_dock_status_bar_mode,
+                initial_dock_auto_trim_bars,
                 initial_bitrate_mbps,
                 initial_remote_control,
                 cmd_rx,
@@ -64,6 +69,8 @@ fn spawn_usb_worker(
     udid: String,
     device_name: String,
     mode: UsbMirrorMode,
+    dock_status_bar_mode: DockStatusBarMode,
+    dock_auto_trim_bars: bool,
     bitrate_mbps: u32,
     remote_control_enabled: bool,
     frames: Arc<FrameStore>,
@@ -83,6 +90,8 @@ fn spawn_usb_worker(
                     udid,
                     device_name,
                     bitrate_mbps,
+                    dock_status_bar_mode,
+                    dock_auto_trim_bars,
                     Arc::clone(&frames),
                     Arc::clone(&audio),
                     event_tx.clone(),
@@ -125,6 +134,8 @@ async fn backend_loop(
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_usb_mode: UsbMirrorMode,
+    initial_dock_status_bar_mode: DockStatusBarMode,
+    initial_dock_auto_trim_bars: bool,
     initial_bitrate_mbps: u32,
     initial_remote_control: bool,
     cmd_rx: Receiver<BackendCommand>,
@@ -186,6 +197,8 @@ async fn backend_loop(
     let mut active_input_tx: Option<Sender<InputCommand>> = None;
     let mut active_usb_udid: Option<String> = None;
     let mut usb_mirror_mode: UsbMirrorMode = initial_usb_mode;
+    let mut dock_status_bar_mode: DockStatusBarMode = initial_dock_status_bar_mode;
+    let mut dock_auto_trim_bars: bool = initial_dock_auto_trim_bars;
     let mut target_bitrate_mbps: u32 = initial_bitrate_mbps.clamp(6, 60);
     let mut remote_control_enabled: bool = initial_remote_control;
 
@@ -209,6 +222,8 @@ async fn backend_loop(
                         udid,
                         dev_name,
                         usb_mirror_mode,
+                        dock_status_bar_mode,
+                        dock_auto_trim_bars,
                         target_bitrate_mbps,
                         remote_control_enabled,
                         Arc::clone(&frames),
@@ -241,6 +256,8 @@ async fn backend_loop(
                                     udid,
                                     dev_name,
                                     usb_mirror_mode,
+                                    dock_status_bar_mode,
+                                    dock_auto_trim_bars,
                                     target_bitrate_mbps,
                                     remote_control_enabled,
                                     Arc::clone(&frames),
@@ -253,6 +270,21 @@ async fn backend_loop(
                                 );
                             }
                         }
+                    }
+                }
+                BackendCommand::SetDockOptions {
+                    status_bar_mode,
+                    auto_trim_bars,
+                } => {
+                    dock_status_bar_mode = status_bar_mode;
+                    dock_auto_trim_bars = auto_trim_bars;
+                    if usb_mirror_mode == UsbMirrorMode::DockConnector
+                        && let Some(tx) = &active_input_tx
+                    {
+                        let _ = tx.send(InputCommand::SetDockOptions {
+                            status_bar_mode,
+                            auto_trim_bars,
+                        });
                     }
                 }
                 BackendCommand::SetBitrateMbps(mbps) => {
@@ -275,6 +307,8 @@ async fn backend_loop(
                                 udid,
                                 dev_name,
                                 usb_mirror_mode,
+                                dock_status_bar_mode,
+                                dock_auto_trim_bars,
                                 target_bitrate_mbps,
                                 remote_control_enabled,
                                 Arc::clone(&frames),
@@ -309,6 +343,8 @@ async fn backend_loop(
                                     udid,
                                     dev_name,
                                     usb_mirror_mode,
+                                    dock_status_bar_mode,
+                                    dock_auto_trim_bars,
                                     target_bitrate_mbps,
                                     remote_control_enabled,
                                     Arc::clone(&frames),

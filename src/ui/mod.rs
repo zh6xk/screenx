@@ -17,8 +17,8 @@ use crate::ocr;
 use crate::recorder::{ScreenRecorder, default_recordings_dir};
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
-    DisplaySettings, FrameStore, InputCommand, OcrResult, RecordMicMode, Rotation, ScaleMode,
-    SystemKey, UsbMirrorMode, VideoFrame,
+    DisplaySettings, DockStatusBarMode, FrameStore, InputCommand, OcrResult, RecordMicMode,
+    Rotation, ScaleMode, SystemKey, UsbMirrorMode, VideoFrame,
 };
 use crate::ui::panels::{
     ActiveDrawer, PinHelperState, draw_display_drawer, draw_ocr_drawer, draw_pin_drawer,
@@ -117,7 +117,7 @@ impl ScreenXApp {
             auto_connect_usb: true,
             control_capable: false,
             airplay_info: None,
-            status_line: "Siap tersambung via USB Dock Connector (Lossless Audio) atau Wi-Fi AirPlay"
+            status_line: "Siap tersambung via USB Dock Connector Murni (Jam & Baterai Asli + Lossless Audio) atau Wi-Fi AirPlay"
                 .to_string(),
             recorder: None,
             rec_saving: false,
@@ -701,6 +701,7 @@ impl ScreenXApp {
         ctx: &egui::Context,
         palette: &MacPalette,
         usb_mode_changed: &mut Option<UsbMirrorMode>,
+        dock_options_changed: &mut Option<(DockStatusBarMode, bool)>,
         bitrate_changed: &mut Option<u32>,
     ) {
         // 1. Slim draggable header bar (38px)
@@ -749,9 +750,15 @@ impl ScreenXApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(match self.settings.usb_mirror_mode {
-                        UsbMirrorMode::DockConnector => {
-                            "• USB Dock Connector • Lossless LPCM Audio".to_string()
-                        }
+                        UsbMirrorMode::DockConnector => match self.settings.dock_status_bar_mode {
+                            DockStatusBarMode::PureNative => {
+                                "• USB Dock Connector Murni • Jam & Baterai Asli • Lossless Audio"
+                                    .to_string()
+                            }
+                            DockStatusBarMode::Presentation941 => {
+                                "• USB Dock Connector (9:41) • Lossless LPCM Audio".to_string()
+                            }
+                        },
                         UsbMirrorMode::CoreDevice => format!(
                             "• {} Mbps Gaming • Low-Latency Audio",
                             self.settings.video_bitrate_mbps
@@ -801,7 +808,7 @@ impl ScreenXApp {
             ui.max_rect().max,
         );
         let card_w = 480.0_f32.min((body_rect.width() - 32.0).max(300.0));
-        let card_h = 430.0_f32.min((body_rect.height() - 24.0).max(320.0));
+        let card_h = 448.0_f32.min((body_rect.height() - 24.0).max(320.0));
         let center_rect = Rect::from_center_size(body_rect.center(), Vec2::new(card_w, card_h));
 
         ui.scope_builder(
@@ -1032,8 +1039,47 @@ impl ScreenXApp {
                                 });
                             });
 
-                            // Row 1: Bitrate presets (only shown when CoreDevice HEVC mode is selected)
-                            if self.settings.usb_mirror_mode == UsbMirrorMode::CoreDevice {
+                            // Row 1: Dock Status Bar Mode (when DockConnector selected) OR Bitrate presets (when CoreDevice selected)
+                            if self.settings.usb_mirror_mode == UsbMirrorMode::DockConnector {
+                                ui.horizontal(|ui| {
+                                    ui.label(semibold(
+                                        "Status Bar",
+                                        tokens::text::CAPTION,
+                                        palette.text_secondary,
+                                    ));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (sb_mode, tip) in [
+                                            (
+                                                DockStatusBarMode::Presentation941,
+                                                "Mode Presentasi 9:41 & baterai penuh ala Apple/DouWan",
+                                            ),
+                                            (
+                                                DockStatusBarMode::PureNative,
+                                                "Dock Connector Murni: menampilkan jam asli & baterai asli iPhone",
+                                            ),
+                                        ] {
+                                            if segment_button(
+                                                ui,
+                                                sb_mode.short_label(),
+                                                self.settings.dock_status_bar_mode == sb_mode,
+                                                palette,
+                                                118.0,
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                                && self.settings.dock_status_bar_mode != sb_mode
+                                            {
+                                                self.settings.dock_status_bar_mode = sb_mode;
+                                                *dock_options_changed = Some((
+                                                    self.settings.dock_status_bar_mode,
+                                                    self.settings.dock_auto_trim_bars,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                });
+                            } else {
                                 ui.horizontal(|ui| {
                                     ui.label(semibold(
                                         "Bitrate PUBG",
@@ -1836,6 +1882,7 @@ impl eframe::App for ScreenXApp {
                 let mut restart_airplay = false;
                 let mut close_drawer = false;
                 let mut usb_mode_changed: Option<UsbMirrorMode> = None;
+                let mut dock_options_changed: Option<(DockStatusBarMode, bool)> = None;
                 let mut bitrate_changed: Option<u32> = None;
                 let mut remote_control_changed: Option<bool> = None;
                 let mut pending_inputs = Vec::new();
@@ -1890,6 +1937,7 @@ impl eframe::App for ScreenXApp {
                                     &mut self.effects_dirty,
                                     &mut restart_airplay,
                                     &mut usb_mode_changed,
+                                    &mut dock_options_changed,
                                     &mut bitrate_changed,
                                     &mut remote_control_changed,
                                     true,
@@ -1909,6 +1957,7 @@ impl eframe::App for ScreenXApp {
                         &ctx,
                         &palette,
                         &mut usb_mode_changed,
+                        &mut dock_options_changed,
                         &mut bitrate_changed,
                     );
                 }
@@ -1924,11 +1973,34 @@ impl eframe::App for ScreenXApp {
                         .cmd_tx
                         .send(BackendCommand::SetUsbMirrorMode(mode));
                     let label = match mode {
-                        UsbMirrorMode::DockConnector => {
-                            "Mode USB diubah ke Dock Connector (ala DouWan)"
-                        }
+                        UsbMirrorMode::DockConnector => match self.settings.dock_status_bar_mode {
+                            DockStatusBarMode::PureNative => {
+                                "Mode USB diubah ke Dock Connector Murni (Jam & Baterai Asli)"
+                            }
+                            DockStatusBarMode::Presentation941 => {
+                                "Mode USB diubah ke Dock Connector (Demo 9:41)"
+                            }
+                        },
                         UsbMirrorMode::CoreDevice => {
                             "Mode USB diubah ke Paired Computer (CoreDevice)"
+                        }
+                    };
+                    self.toast = Some((label.to_string(), Instant::now()));
+                }
+                if let Some((status_bar_mode, auto_trim_bars)) = dock_options_changed {
+                    let _ = self.backend.cmd_tx.send(BackendCommand::SetDockOptions {
+                        status_bar_mode,
+                        auto_trim_bars,
+                    });
+                    let label = match (status_bar_mode, auto_trim_bars) {
+                        (DockStatusBarMode::PureNative, true) => {
+                            "Dock Connector Murni aktif: Jam & Baterai Asli (Auto-Crop ON)"
+                        }
+                        (DockStatusBarMode::PureNative, false) => {
+                            "Dock Connector Murni aktif: Jam & Baterai Asli (Kanvas HDMI Utuh)"
+                        }
+                        (DockStatusBarMode::Presentation941, _) => {
+                            "Mode Presentasi Dock aktif: Status Bar 9:41"
                         }
                     };
                     self.toast = Some((label.to_string(), Instant::now()));

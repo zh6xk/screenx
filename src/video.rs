@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -11,16 +11,460 @@ use tracing::{debug, info, warn};
 
 use crate::state::{FrameStore, Rotation, VideoFrame};
 
+/// Maps an Apple `ProductType` (e.g. `"iPhone15,2"`, `"iPhone12,8"`, `"iPad13,4"`) to its exact
+/// physical `short_edge / long_edge` screen aspect ratio (`0.0` if unknown so dynamic detection runs).
+pub fn native_short_over_long_for_product_type(product_type: &str) -> f32 {
+    let pt = product_type.trim();
+    if pt.is_empty() {
+        return 0.0;
+    }
+    match pt {
+        // iPhone 16 Pro Max / 17 Pro Max (1320 x 2868)
+        "iPhone17,2" | "iPhone18,2" => 1320.0 / 2868.0,
+        // iPhone 16 Pro / 17 Pro (1206 x 2622)
+        "iPhone17,1" | "iPhone18,1" => 1206.0 / 2622.0,
+        // iPhone 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus (1290 x 2796)
+        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => 1290.0 / 2796.0,
+        // iPhone 14 Pro / 15 / 15 Pro / 16 (1179 x 2556)
+        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => 1179.0 / 2556.0,
+        // iPhone 12 Pro Max / 13 Pro Max / 14 Plus (1284 x 2778)
+        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => 1284.0 / 2778.0,
+        // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e (1170 x 2532)
+        "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7" | "iPhone17,5" => {
+            1170.0 / 2532.0
+        }
+        // iPhone XR / 11 (828 x 1792) & XS Max / 11 Pro Max (1242 x 2688)
+        "iPhone11,8" | "iPhone12,1" | "iPhone11,4" | "iPhone11,6" | "iPhone12,5" => {
+            1242.0 / 2688.0
+        }
+        // iPhone X / XS / 11 Pro / 12 mini / 13 mini (1125 x 2436)
+        "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" | "iPhone13,1" | "iPhone14,4" => {
+            1125.0 / 2436.0
+        }
+        // iPhone SE (2nd & 3rd gen) — classic 16:9
+        "iPhone12,8" | "iPhone14,6" => 9.0 / 16.0,
+        // Legacy iPhone 5s / 6 / 6s / 7 / 8 / Plus (iPhone6,*..iPhone10,5 except X)
+        s if s.starts_with("iPhone") => {
+            if let Some((maj_s, _)) = s["iPhone".len()..].split_once(',')
+                && let Ok(maj) = maj_s.parse::<u32>()
+                && maj <= 10
+            {
+                9.0 / 16.0
+            } else {
+                1179.0 / 2556.0
+            }
+        }
+        // iPad Pro 12.9" / 13" (3:4 = 2048 x 2732)
+        s if s.starts_with("iPad") && (s.ends_with(",5") || s.ends_with(",6")) => 2048.0 / 2732.0,
+        // Modern iPad Air / Pro 11" / mini 6 (~0.695..0.699); return 0.0 so outer-matte probe
+        // distinguishes exact 1668:2388 / 1640:2360 / 3:4 without ever clipping!
+        s if s.starts_with("iPad") => 0.0,
+        _ => 0.0,
+    }
+}
+
+/// Lock-free runtime configuration for Pure USB Dock Connector (`"Valeria": false`) HDMI matte trimming.
+pub struct DockMatteConfig {
+    enabled: AtomicBool,
+    short_over_long_bits: AtomicU32,
+    reset_epoch: AtomicU32,
+}
+
+impl DockMatteConfig {
+    pub fn new(enabled: bool, product_type: &str) -> Arc<Self> {
+        let ratio = native_short_over_long_for_product_type(product_type);
+        Arc::new(Self {
+            enabled: AtomicBool::new(enabled),
+            short_over_long_bits: AtomicU32::new(ratio.to_bits()),
+            reset_epoch: AtomicU32::new(1),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::Relaxed);
+        if prev != enabled {
+            self.bump_reset();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_product_type(&self, product_type: &str) {
+        let ratio = native_short_over_long_for_product_type(product_type);
+        let prev = self
+            .short_over_long_bits
+            .swap(ratio.to_bits(), Ordering::Relaxed);
+        if prev != ratio.to_bits() {
+            self.bump_reset();
+        }
+    }
+
+    pub fn short_over_long(&self) -> f32 {
+        f32::from_bits(self.short_over_long_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn bump_reset(&self) {
+        self.reset_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn epoch(&self) -> u32 {
+        self.reset_epoch.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CropRect {
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    is_portrait: bool,
+}
+
+/// Hysteresis-stabilized canonical `IOAV` external-display matte trimmer for Pure USB Dock Connector
+/// (`"Valeria": false`, `DisplaySize: 1920x1200`).
+///
+/// Why canonical geometry + outer-wing verification beats naive black-border scanning:
+/// - In Dark Mode apps (e.g. iOS Settings `#000000` background), the phone's 16pt side margins are also
+///   pure black; snapping strictly to the device's canonical physical aspect ratio prevents dark apps
+///   from ever shrinking or shifting the screen margins.
+/// - During 100% black game loading screens, the trimmer holds its previously committed geometry so the
+///   viewport never jumps.
+/// - Portrait -> Landscape expansion commits in 2 frames (~33 ms) as soon as any UI/game pixels light up
+///   in the outer wings, so wide games like PUBG Mobile are never clipped.
+pub struct DockMatteTrimmer {
+    cfg: Arc<DockMatteConfig>,
+    seen_epoch: u32,
+    frame_dims: (usize, usize),
+    committed: Option<CropRect>,
+    candidate: Option<CropRect>,
+    streak: u8,
+}
+
+impl DockMatteTrimmer {
+    pub fn new(cfg: Arc<DockMatteConfig>) -> Self {
+        let seen_epoch = cfg.epoch();
+        Self {
+            cfg,
+            seen_epoch,
+            frame_dims: (0, 0),
+            committed: None,
+            candidate: None,
+            streak: 0,
+        }
+    }
+
+    pub fn process(
+        &mut self,
+        pixels: Vec<egui::Color32>,
+        w: usize,
+        h: usize,
+    ) -> (Vec<egui::Color32>, usize, usize) {
+        let cur_epoch = self.cfg.epoch();
+        if cur_epoch != self.seen_epoch || self.frame_dims != (w, h) {
+            self.seen_epoch = cur_epoch;
+            self.frame_dims = (w, h);
+            self.committed = None;
+            self.candidate = None;
+            self.streak = 0;
+        }
+
+        if !self.cfg.is_enabled() || w < 320 || h < 320 || pixels.len() != w * h {
+            return (pixels, w, h);
+        }
+
+        let known_r = self.cfg.short_over_long();
+        let frame_short_over_long = (w.min(h) as f32) / (w.max(h) as f32);
+        // Fast O(1) pass-through if iOS already delivered native full-bleed device aspect ratio!
+        if known_r > 0.35 && (frame_short_over_long - known_r).abs() <= 0.022 {
+            return (pixels, w, h);
+        }
+
+        let full_rect = CropRect {
+            x0: 0,
+            y0: 0,
+            w,
+            h,
+            is_portrait: h > w,
+        };
+
+        if let Some(detected) = classify_dock_matte_frame(&pixels, w, h, known_r) {
+            if self.candidate == Some(detected) {
+                self.streak = self.streak.saturating_add(1);
+            } else {
+                self.candidate = Some(detected);
+                self.streak = 1;
+            }
+
+            // Expand out of Portrait in 2 frames (33ms) so Landscape games are never clipped;
+            // enter Portrait in 4 frames (66ms) for rock-solid transition stability.
+            let needed = match (self.committed, detected.is_portrait) {
+                (None, _) => 1,
+                (Some(prev), false) if prev.is_portrait => 2,
+                (Some(prev), _) if detected.w > prev.w || detected.h > prev.h => 2,
+                _ => 4,
+            };
+            if self.streak >= needed {
+                self.committed = Some(detected);
+            }
+        }
+
+        let active = self.committed.unwrap_or(full_rect);
+        if active.x0 == 0 && active.y0 == 0 && active.w == w && active.h == h {
+            return (pixels, w, h);
+        }
+
+        let mut cropped = Vec::with_capacity(active.w * active.h);
+        for row in 0..active.h {
+            let start = (active.y0 + row) * w + active.x0;
+            cropped.extend_from_slice(&pixels[start..start + active.w]);
+        }
+        (cropped, active.w, active.h)
+    }
+}
+
+#[inline]
+fn is_non_matte_pixel(c: egui::Color32) -> bool {
+    c.r() > 10 || c.g() > 10 || c.b() > 10
+}
+
+fn canonical_portrait_rect(w: usize, h: usize, r: f32) -> CropRect {
+    let (pw, ph) = if (h as f32 * r) <= w as f32 {
+        let mut pw = ((h as f32 * r).round() as usize).clamp(64, w) & !1;
+        if (w - pw) % 2 != 0 && pw + 2 <= w {
+            pw += 2;
+        }
+        (pw, h & !1)
+    } else {
+        let mut ph = ((w as f32 / r).round() as usize).clamp(64, h) & !1;
+        if (h - ph) % 2 != 0 && ph + 2 <= h {
+            ph += 2;
+        }
+        (w & !1, ph)
+    };
+    CropRect {
+        x0: (w - pw) / 2,
+        y0: (h - ph) / 2,
+        w: pw,
+        h: ph,
+        is_portrait: true,
+    }
+}
+
+fn canonical_landscape_rect(w: usize, h: usize, r: f32) -> CropRect {
+    let (lw, lh) = if (w as f32 * r) <= h as f32 {
+        let mut lh = ((w as f32 * r).round() as usize).clamp(64, h) & !1;
+        if (h - lh) % 2 != 0 && lh + 2 <= h {
+            lh += 2;
+        }
+        (w & !1, lh)
+    } else {
+        let mut lw = ((h as f32 / r).round() as usize).clamp(64, w) & !1;
+        if (w - lw) % 2 != 0 && lw + 2 <= w {
+            lw += 2;
+        }
+        (lw, h & !1)
+    };
+    CropRect {
+        x0: (w - lw) / 2,
+        y0: (h - lh) / 2,
+        w: lw,
+        h: lh,
+        is_portrait: false,
+    }
+}
+
+fn count_signal_inside(pixels: &[egui::Color32], w: usize, rect: CropRect) -> usize {
+    if rect.w < 16 || rect.h < 16 {
+        return 0;
+    }
+    let step_x = (rect.w / 24).max(2);
+    let step_y = (rect.h / 32).max(2);
+    let mut hits = 0usize;
+    let mut y = rect.y0 + (step_y / 2);
+    let y_end = rect.y0 + rect.h;
+    let x_end = rect.x0 + rect.w;
+    while y < y_end {
+        let row_off = y * w;
+        let mut x = rect.x0 + (step_x / 2);
+        while x < x_end {
+            if is_non_matte_pixel(pixels[row_off + x]) {
+                hits += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    hits
+}
+
+fn count_signal_outside(pixels: &[egui::Color32], w: usize, h: usize, rect: CropRect, guard: usize) -> usize {
+    let gx0 = rect.x0.saturating_sub(guard);
+    let gx1 = (rect.x0 + rect.w + guard).min(w);
+    let gy0 = rect.y0.saturating_sub(guard);
+    let gy1 = (rect.y0 + rect.h + guard).min(h);
+
+    let mut hits = 0usize;
+
+    // Left & right outer wings
+    if gx0 > 4 {
+        let step_x = (gx0 / 16).max(2);
+        let step_y = (h / 32).max(2);
+        let mut y = step_y / 2;
+        while y < h {
+            let row_off = y * w;
+            let mut x = step_x / 2;
+            while x < gx0 {
+                if is_non_matte_pixel(pixels[row_off + x]) {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+    if gx1 + 4 < w {
+        let span = w - gx1;
+        let step_x = (span / 16).max(2);
+        let step_y = (h / 32).max(2);
+        let mut y = step_y / 2;
+        while y < h {
+            let row_off = y * w;
+            let mut x = gx1 + (step_x / 2);
+            while x < w {
+                if is_non_matte_pixel(pixels[row_off + x]) {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+
+    // Top & bottom outer strips
+    if gy0 > 4 {
+        let step_x = (w / 32).max(2);
+        let step_y = (gy0 / 12).max(2);
+        let mut y = step_y / 2;
+        while y < gy0 {
+            let row_off = y * w;
+            let mut x = step_x / 2;
+            while x < w {
+                if is_non_matte_pixel(pixels[row_off + x]) {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+    if gy1 + 4 < h {
+        let span = h - gy1;
+        let step_x = (w / 32).max(2);
+        let step_y = (span / 12).max(2);
+        let mut y = gy1 + (step_y / 2);
+        while y < h {
+            let row_off = y * w;
+            let mut x = step_x / 2;
+            while x < w {
+                if is_non_matte_pixel(pixels[row_off + x]) {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+
+    hits
+}
+
+/// Returns `Some(CropRect)` for confident canonical `Portrait`, `LandscapeFit`, or `FullFrame` content,
+/// or `None` on pure-black transition/loading frames so the caller holds its previous geometry.
+fn classify_dock_matte_frame(
+    pixels: &[egui::Color32],
+    w: usize,
+    h: usize,
+    known_r: f32,
+) -> Option<CropRect> {
+    const GUARD_PX: usize = 6;
+    let ratios: &[f32] = if known_r > 0.35 {
+        std::slice::from_ref(&known_r)
+    } else {
+        // Ordered tightest-to-widest so outer-wing signal prevents clipping wider 16:9 / iPad models
+        &[1179.0 / 2556.0, 9.0 / 16.0, 1668.0 / 2388.0, 3.0 / 4.0]
+    };
+
+    // 1. Check canonical Portrait candidates (outer left/right wings must be 100% pure matte black)
+    let mut any_inner_signal = false;
+    for &r in ratios {
+        let prect = canonical_portrait_rect(w, h, r);
+        let has_portrait_matte = (w - prect.w) >= 24 || (h - prect.h) >= 24;
+        let inner_hits = count_signal_inside(pixels, w, prect);
+        if inner_hits >= 5 {
+            any_inner_signal = true;
+        }
+        if has_portrait_matte && inner_hits >= 5 {
+            let outer_hits = count_signal_outside(pixels, w, h, prect, GUARD_PX);
+            if outer_hits <= 1 {
+                return Some(prect);
+            }
+        }
+    }
+
+    // 2. Check canonical Landscape candidates (outer top/bottom letterbox strips must be pure matte black)
+    for &r in ratios {
+        let lrect = canonical_landscape_rect(w, h, r);
+        let has_landscape_matte = (h - lrect.h) >= 24 || (w - lrect.w) >= 24;
+        let inner_hits = count_signal_inside(pixels, w, lrect);
+        if inner_hits >= 5 {
+            any_inner_signal = true;
+        }
+        if has_landscape_matte && inner_hits >= 5 {
+            let outer_hits = count_signal_outside(pixels, w, h, lrect, GUARD_PX);
+            if outer_hits <= 1 {
+                return Some(lrect);
+            }
+        }
+    }
+
+    // 3. Distinguish full-bleed 16:9 / 16:10 video vs pure-black loading screen
+    let full_rect = CropRect {
+        x0: 0,
+        y0: 0,
+        w: w & !1,
+        h: h & !1,
+        is_portrait: h > w,
+    };
+    if any_inner_signal || count_signal_inside(pixels, w, full_rect) >= 5 {
+        Some(full_rect)
+    } else {
+        None
+    }
+}
+
 /// Zero-dependency native H.264 Annex-B decoder powered by bundled Cisco OpenH264.
 pub struct H264Decoder {
     decoder: Decoder,
     seq: u64,
+    matte_trimmer: Option<DockMatteTrimmer>,
 }
 
 impl H264Decoder {
     pub fn new() -> Result<Self> {
+        Self::with_matte(None)
+    }
+
+    pub fn with_matte(matte_cfg: Option<Arc<DockMatteConfig>>) -> Result<Self> {
         let decoder = Decoder::new().context("Failed to initialize OpenH264 decoder")?;
-        Ok(Self { decoder, seq: 0 })
+        Ok(Self {
+            decoder,
+            seq: 0,
+            matte_trimmer: matte_cfg.map(DockMatteTrimmer::new),
+        })
     }
 
     /// Decode an Annex-B H.264 NAL buffer directly into a zero-copy `egui::ColorImage` buffer.
@@ -37,10 +481,15 @@ impl H264Decoder {
                     std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4)
                 };
                 yuv.write_rgba8(raw_dst);
-                clean_idle_dynamic_island(&mut pixels, w, h);
+                let (final_pixels, fw, fh) = if let Some(ref mut trimmer) = self.matte_trimmer {
+                    trimmer.process(pixels, w, h)
+                } else {
+                    clean_idle_dynamic_island(&mut pixels, w, h);
+                    (pixels, w, h)
+                };
                 self.seq += 1;
                 Some(VideoFrame::from_color_image(
-                    egui::ColorImage::new([w, h], pixels),
+                    egui::ColorImage::new([fw, fh], final_pixels),
                     self.seq,
                 ))
             }
@@ -215,6 +664,16 @@ impl HevcPipeDecoder {
         is_h264: bool,
         force_cpu: bool,
     ) -> Result<Self> {
+        Self::spawn_codec_with_matte(frames, transport_label, is_h264, force_cpu, None)
+    }
+
+    pub fn spawn_codec_with_matte(
+        frames: Arc<FrameStore>,
+        transport_label: String,
+        is_h264: bool,
+        force_cpu: bool,
+        matte_cfg: Option<Arc<DockMatteConfig>>,
+    ) -> Result<Self> {
         let fmt_arg = if is_h264 { "h264" } else { "hevc" };
         let codec_label = if is_h264 { "H.264" } else { "HEVC" };
         let aud_nal: &'static [u8] = if is_h264 { H264_AUD_NAL } else { HEVC_AUD_NAL };
@@ -299,7 +758,15 @@ impl HevcPipeDecoder {
                 "pipe:1",
             ]
         };
-        Self::spawn_with_options(frames, transport_label, &args, aud_nal, codec_label, queue_cap)
+        Self::spawn_with_options(
+            frames,
+            transport_label,
+            &args,
+            aud_nal,
+            codec_label,
+            queue_cap,
+            matte_cfg,
+        )
     }
 
     #[allow(dead_code)]
@@ -308,9 +775,18 @@ impl HevcPipeDecoder {
         transport_label: String,
         ffmpeg_args: &[&str],
     ) -> Result<Self> {
-        Self::spawn_with_options(frames, transport_label, ffmpeg_args, HEVC_AUD_NAL, "HEVC", 8)
+        Self::spawn_with_options(
+            frames,
+            transport_label,
+            ffmpeg_args,
+            HEVC_AUD_NAL,
+            "HEVC",
+            8,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_with_options(
         frames: Arc<FrameStore>,
         transport_label: String,
@@ -318,6 +794,7 @@ impl HevcPipeDecoder {
         aud_nal: &'static [u8],
         codec_label: &'static str,
         queue_cap: usize,
+        matte_cfg: Option<Arc<DockMatteConfig>>,
     ) -> Result<Self> {
         let mut cmd = Command::new("ffmpeg");
         #[cfg(windows)]
@@ -392,6 +869,7 @@ impl HevcPipeDecoder {
             .spawn(move || {
                 let mut reader = std::io::BufReader::with_capacity(256 * 1024, stdout_reader);
                 let mut seq = 0u64;
+                let mut matte_trimmer = matte_cfg.map(DockMatteTrimmer::new);
 
                 while reader_running.load(Ordering::Relaxed) {
                     let Some((w, h, depth)) = read_pam_header(&mut reader) else {
@@ -412,15 +890,20 @@ impl HevcPipeDecoder {
                         break;
                     }
 
-                    clean_idle_dynamic_island(&mut pixels, w, h);
+                    let (final_pixels, fw, fh) = if let Some(ref mut trimmer) = matte_trimmer {
+                        trimmer.process(pixels, w, h)
+                    } else {
+                        clean_idle_dynamic_island(&mut pixels, w, h);
+                        (pixels, w, h)
+                    };
 
                     seq += 1;
                     if seq % 15 == 1 {
-                        if let Some(rot) = detect_visual_orientation(&pixels, w, h) {
+                        if let Some(rot) = detect_visual_orientation(&final_pixels, fw, fh) {
                             frames.report_visual_rotation(rot);
                         }
                     }
-                    let image = egui::ColorImage::new([w, h], pixels);
+                    let image = egui::ColorImage::new([fw, fh], final_pixels);
                     frames.push_frame(
                         VideoFrame::from_color_image(image, seq),
                         codec_label,
@@ -945,6 +1428,73 @@ mod tests {
     #[test]
     fn test_openh264_initializes() {
         assert!(H264Decoder::new().is_ok());
+    }
+
+    #[test]
+    fn test_dock_matte_trimmer_portrait_dark_mode_landscape_and_loading_hold() {
+        let cfg = DockMatteConfig::new(true, "iPhone15,2"); // 1179 / 2556 = 9:19.5
+        let mut trimmer = DockMatteTrimmer::new(Arc::clone(&cfg));
+
+        let w = 1920usize;
+        let h = 1200usize;
+        let black = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 255);
+        let ui_card = egui::Color32::from_rgba_unmultiplied(44, 44, 46, 255);
+        let bright = egui::Color32::from_rgba_unmultiplied(240, 244, 255, 255);
+
+        // 1. Portrait Dark Mode Settings: pure #000000 OLED background including 24px left/right margins,
+        //    with only inset #2C2C2E cards + real clock/battery at top. Must crop to canonical 554x1200
+        //    without chopping off the dark 24px phone margins!
+        let mut dark_portrait = vec![black; w * h];
+        let expected_pw = 554usize;
+        let px0 = (w - expected_pw) / 2; // 683
+        for y in 40..1140 {
+            for x in (px0 + 28)..(px0 + expected_pw - 28) {
+                dark_portrait[y * w + x] = ui_card;
+            }
+        }
+        // Real clock & real battery in top status bar
+        for y in 16..36 {
+            for x in (px0 + 34)..(px0 + 96) {
+                dark_portrait[y * w + x] = bright;
+            }
+            for x in (px0 + expected_pw - 96)..(px0 + expected_pw - 34) {
+                dark_portrait[y * w + x] = bright;
+            }
+        }
+        let (out1, ow1, oh1) = trimmer.process(dark_portrait.clone(), w, h);
+        assert_eq!((ow1, oh1), (expected_pw, h));
+        assert_eq!(out1.len(), expected_pw * h);
+
+        // 2. Rotate to Landscape PUBG Mobile (19.5:9 = 1920 x 886 centered inside 1920 x 1200):
+        //    Must stay Portrait on frame 1 (hysteresis) and commit to 1920 x 886 on frame 2 (33ms)!
+        let expected_lh = 886usize;
+        let ly0 = (h - expected_lh) / 2; // 157
+        let mut pubg_landscape = vec![black; w * h];
+        for y in ly0..(ly0 + expected_lh) {
+            for x in 0..w {
+                pubg_landscape[y * w + x] = egui::Color32::from_rgba_unmultiplied(90, 140, 190, 255);
+            }
+        }
+        let (_, ow_l1, oh_l1) = trimmer.process(pubg_landscape.clone(), w, h);
+        assert_eq!((ow_l1, oh_l1), (expected_pw, h));
+        let (_, ow_l2, oh_l2) = trimmer.process(pubg_landscape, w, h);
+        assert_eq!((ow_l2, oh_l2), (w, expected_lh));
+
+        // 3. Pure-black game loading screen (100% black 1920x1200): must HOLD 1920x886 with zero jump!
+        let pure_black = vec![black; w * h];
+        let (_, ow_blk, oh_blk) = trimmer.process(pure_black, w, h);
+        assert_eq!((ow_blk, oh_blk), (w, expected_lh));
+
+        // 4. Full-bleed 16:10 / 16:9 external TV-Out video: commits to full 1920x1200 in 2 frames
+        let full_video = vec![egui::Color32::from_rgba_unmultiplied(40, 80, 160, 255); w * h];
+        let _ = trimmer.process(full_video.clone(), w, h);
+        let (_, ow_full, oh_full) = trimmer.process(full_video, w, h);
+        assert_eq!((ow_full, oh_full), (w, h));
+
+        // 5. Native Retina frame (1179x2556 -> even 1178x2556) passes through untouched in O(1)
+        let native_p = vec![bright; 1178 * 2556];
+        let (_, nw, nh) = trimmer.process(native_p, 1178, 2556);
+        assert_eq!((nw, nh), (1178, 2556));
     }
 }
 

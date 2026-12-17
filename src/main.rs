@@ -46,6 +46,8 @@ fn main() -> eframe::Result<()> {
         settings.airplay_name.clone(),
         settings.airplay_enabled,
         settings.usb_mirror_mode,
+        settings.dock_status_bar_mode,
+        settings.dock_auto_trim_bars,
         settings.video_bitrate_mbps,
         settings.remote_control_enabled,
     );

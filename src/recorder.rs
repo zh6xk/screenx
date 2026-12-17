@@ -1,32 +1,43 @@
 use std::collections::VecDeque;
-use std::io::Write;
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use crate::audio::{AudioPlayer, resample_stereo_i16};
 use crate::state::{FrameStore, RecordMicMode, Rotation, VideoFrame};
 
+const MIN_VALID_MP4_BYTES: u64 = 1024;
+const STDERR_CAPTURE_MAX_BYTES: usize = 16 * 1024;
+const FINALIZE_WAIT_BUDGET: Duration = Duration::from_secs(15);
+const DROP_FINALIZE_WAIT_BUDGET: Duration = Duration::from_secs(8);
+
 pub struct ScreenRecorder {
     output_path: PathBuf,
     started_at: Instant,
     mic_label: String,
+    encoder_name: String,
     stop: Arc<AtomicBool>,
     rotation_code: Arc<AtomicU8>,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
+    _mic_handle: Option<MicCaptureHandle>,
     video_thread: Option<std::thread::JoinHandle<()>>,
     audio_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_log: Arc<Mutex<String>>,
+    video_frames_written: Arc<AtomicU64>,
+    audio_chunks_written: Arc<AtomicU64>,
     child: Option<Child>,
 }
 
@@ -37,12 +48,51 @@ struct MicCaptureHandle {
 
 unsafe impl Send for MicCaptureHandle {}
 
+struct RunningFfmpegSession {
+    encoder_name: String,
+    stop: Arc<AtomicBool>,
+    rotation_code: Arc<AtomicU8>,
+    video_thread: std::thread::JoinHandle<()>,
+    audio_thread: std::thread::JoinHandle<()>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
+    stderr_log: Arc<Mutex<String>>,
+    video_frames_written: Arc<AtomicU64>,
+    audio_chunks_written: Arc<AtomicU64>,
+    child: Child,
+}
+
 impl ScreenRecorder {
     pub fn start(
         frames: Arc<FrameStore>,
         audio: Arc<AudioPlayer>,
         mic_mode: RecordMicMode,
         initial_rotation: Rotation,
+    ) -> Result<Self> {
+        let rec_dir = default_recordings_dir();
+        std::fs::create_dir_all(&rec_dir).with_context(|| {
+            format!(
+                "Gagal membuat folder rekaman ScreenX di {}",
+                rec_dir.display()
+            )
+        })?;
+        let output_path = unique_recording_path(&rec_dir);
+        Self::start_with_options(
+            frames,
+            audio,
+            mic_mode,
+            initial_rotation,
+            output_path,
+            None,
+        )
+    }
+
+    fn start_with_options(
+        frames: Arc<FrameStore>,
+        audio: Arc<AudioPlayer>,
+        mic_mode: RecordMicMode,
+        initial_rotation: Rotation,
+        output_path: PathBuf,
+        force_nvenc: Option<bool>,
     ) -> Result<Self> {
         let first_frame = frames
             .latest()
@@ -54,41 +104,19 @@ impl ScreenRecorder {
         };
         let (out_w, out_h) = compute_even_record_dims(raw_w, raw_h, 2560);
 
-        let rec_dir = default_recordings_dir();
-        std::fs::create_dir_all(&rec_dir).context("Gagal membuat folder rekaman ScreenX")?;
-        let output_path = rec_dir.join(format!("ScreenX_{}.mp4", timestamp_slug()));
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "Gagal membuat folder rekaman ScreenX di {}",
+                    parent.display()
+                )
+            })?;
+        }
 
-        // Use non-blocking localhost TCP listeners with 250ms write timeouts for BOTH video and audio
-        // so writer threads can NEVER deadlock on Win32 pipes when stopping a recording!
-        let video_listener =
-            TcpListener::bind("127.0.0.1:0").context("Gagal membuka port video rekaman lokal")?;
-        video_listener.set_nonblocking(true).ok();
-        let video_port = video_listener.local_addr()?.port();
+        let ffmpeg_exe = resolve_ffmpeg_exe()?;
 
-        let audio_listener =
-            TcpListener::bind("127.0.0.1:0").context("Gagal membuka port audio rekaman lokal")?;
-        audio_listener.set_nonblocking(true).ok();
-        let audio_port = audio_listener.local_addr()?.port();
-
-        let use_nvenc = has_nvidia_cuda();
-        let child = spawn_ffmpeg_recorder(
-            &output_path,
-            out_w,
-            out_h,
-            video_port,
-            audio_port,
-            use_nvenc,
-        )
-        .or_else(|e| {
-            if use_nvenc {
-                warn!("NVENC recorder spawn fallback to CPU x264: {e}");
-                spawn_ffmpeg_recorder(&output_path, out_w, out_h, video_port, audio_port, false)
-            } else {
-                Err(e)
-            }
-        })?;
-
-        // Optional microphone capture ring (48 kHz interleaved stereo i16)
+        // Optional microphone capture ring (48 kHz interleaved stereo i16).
+        // Kept on `ScreenRecorder` so a fallback respawn from NVENC to libx264 reuses it cleanly.
         let mic_ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(9_600)));
         let (mic_handle, mic_label) = match mic_mode {
             RecordMicMode::PhoneOnly => (None, "Audio HP Saja".to_string()),
@@ -106,142 +134,53 @@ impl ScreenRecorder {
             }
         };
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let rotation_code = Arc::new(AtomicU8::new(rotation_to_u8(initial_rotation)));
+        let try_nvenc = match force_nvenc {
+            Some(v) => v,
+            None => out_w <= 4096 && out_h <= 4096 && probe_h264_nvenc(&ffmpeg_exe),
+        };
+
+        let session = match spawn_and_verify_session(
+            &ffmpeg_exe,
+            &output_path,
+            out_w,
+            out_h,
+            try_nvenc,
+            Arc::clone(&first_frame),
+            initial_rotation,
+            Arc::clone(&frames),
+            Arc::clone(&audio),
+            Arc::clone(&mic_ring),
+        ) {
+            Ok(s) => s,
+            Err(nvenc_err) if try_nvenc && force_nvenc.is_none() => {
+                warn!("NVENC recorder startup failed ({nvenc_err:#}); falling back to CPU libx264");
+                let _ = std::fs::remove_file(&output_path);
+                spawn_and_verify_session(
+                    &ffmpeg_exe,
+                    &output_path,
+                    out_w,
+                    out_h,
+                    false,
+                    first_frame,
+                    initial_rotation,
+                    Arc::clone(&frames),
+                    Arc::clone(&audio),
+                    mic_ring,
+                )
+                .with_context(|| {
+                    format!("Fallback libx264 gagal setelah NVENC error ({nvenc_err})")
+                })?
+            }
+            Err(e) => return Err(e),
+        };
+
         let started_at = Instant::now();
-
-        let (v_tx, v_rx) = bounded::<Arc<VideoFrame>>(4);
-        let (a_tx, a_rx) = bounded::<Vec<i16>>(32);
-        let _ = v_tx.try_send(first_frame);
-
-        frames.set_recorder_tap(Some(v_tx));
-        audio.set_recorder_tap(Some(a_tx));
-
-        // 1. Audio Mixer + 10ms Lockstep Pacer Thread
-        let a_stop = Arc::clone(&stop);
-        let audio_thread = std::thread::Builder::new()
-            .name("screenx-rec-audio".into())
-            .spawn(move || {
-                let _keep_mic_alive = mic_handle;
-                let Some(mut tcp_stream) =
-                    accept_with_stop(&audio_listener, &a_stop, Duration::from_secs(4))
-                else {
-                    return;
-                };
-                let _ = tcp_stream.set_nodelay(true);
-                let _ = tcp_stream.set_write_timeout(Some(Duration::from_millis(250)));
-
-                const CHUNK_STEREO_SAMPLES: usize = 480 * 2; // 10.0 ms @ 48 kHz stereo
-                const MAX_RING_SAMPLES: usize = (48_000 * 2 * 60) / 1000; // 60 ms cap
-
-                let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(9_600);
-                let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
-                let pace_origin = Instant::now();
-                let mut chunk_idx: u64 = 0;
-
-                while !a_stop.load(Ordering::Relaxed) {
-                    while let Ok(pcm) = a_rx.try_recv() {
-                        for s in pcm {
-                            phone_ring.push_back(s);
-                        }
-                    }
-                    if phone_ring.len() > MAX_RING_SAMPLES {
-                        let excess = (phone_ring.len() - (MAX_RING_SAMPLES / 2)) & !1;
-                        phone_ring.drain(..excess);
-                    }
-
-                    {
-                        let mut m_buf = mic_ring.lock();
-                        if m_buf.len() > MAX_RING_SAMPLES {
-                            let excess = (m_buf.len() - (MAX_RING_SAMPLES / 2)) & !1;
-                            m_buf.drain(..excess);
-                        }
-
-                        for i in 0..CHUNK_STEREO_SAMPLES {
-                            let p = phone_ring.pop_front().unwrap_or(0) as f32;
-                            let m = m_buf.pop_front().unwrap_or(0) as f32;
-                            let mixed = (p * 0.92 + m * 0.95).clamp(-32768.0, 32767.0) as i16;
-                            let b = mixed.to_le_bytes();
-                            out_bytes[i * 2] = b[0];
-                            out_bytes[i * 2 + 1] = b[1];
-                        }
-                    }
-
-                    if !write_all_interruptible(&mut tcp_stream, &out_bytes, &a_stop) {
-                        break;
-                    }
-
-                    chunk_idx += 1;
-                    let next_due = pace_origin + Duration::from_millis(chunk_idx * 10);
-                    let now = Instant::now();
-                    if next_due > now {
-                        std::thread::sleep(next_due - now);
-                    }
-                }
-                let _ = tcp_stream.shutdown(std::net::Shutdown::Both);
-            })
-            .ok();
-
-        // 2. Video 60fps Lockstep CFR Pacer Thread
-        let v_stop = Arc::clone(&stop);
-        let v_rot = Arc::clone(&rotation_code);
-        let video_thread = std::thread::Builder::new()
-            .name("screenx-rec-video".into())
-            .spawn(move || {
-                let Some(mut video_stream) =
-                    accept_with_stop(&video_listener, &v_stop, Duration::from_secs(4))
-                else {
-                    return;
-                };
-                let _ = video_stream.set_nodelay(true);
-                let _ = video_stream.set_write_timeout(Some(Duration::from_millis(250)));
-
-                let mut canvas = vec![0u8; out_w * out_h * 4];
-                for px in canvas.chunks_exact_mut(4) {
-                    px[0] = 8;
-                    px[1] = 10;
-                    px[2] = 14;
-                    px[3] = 255;
-                }
-                let mut latest_cached: Option<Arc<VideoFrame>> = None;
-                let mut cached_rot: Option<Rotation> = None;
-                let pace_origin = Instant::now();
-                let mut frame_idx: u64 = 0;
-
-                while !v_stop.load(Ordering::Relaxed) {
-                    let mut got_new = false;
-                    while let Ok(f) = v_rx.try_recv() {
-                        latest_cached = Some(f);
-                        got_new = true;
-                    }
-                    let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
-                    if got_new || cached_rot != Some(rot) {
-                        if let Some(ref f) = latest_cached {
-                            blit_frame_to_rgba_canvas(f, rot, out_w, out_h, &mut canvas);
-                            cached_rot = Some(rot);
-                        }
-                    }
-
-                    if !write_all_interruptible(&mut video_stream, &canvas, &v_stop) {
-                        break;
-                    }
-
-                    frame_idx += 1;
-                    let next_due = pace_origin + Duration::from_nanos(frame_idx * 16_666_667);
-                    let now = Instant::now();
-                    if next_due > now {
-                        std::thread::sleep(next_due - now);
-                    }
-                }
-                let _ = video_stream.shutdown(std::net::Shutdown::Both);
-            })
-            .ok();
-
         info!(
-            "ScreenX recording started -> {} ({}x{} @ 60fps, mic={})",
+            "ScreenX recording started -> {} ({}x{} @ 60fps, encoder={}, mic={})",
             output_path.display(),
             out_w,
             out_h,
+            session.encoder_name,
             mic_label
         );
 
@@ -249,13 +188,19 @@ impl ScreenRecorder {
             output_path,
             started_at,
             mic_label,
-            stop,
-            rotation_code,
+            encoder_name: session.encoder_name,
+            stop: session.stop,
+            rotation_code: session.rotation_code,
             frames,
             audio,
-            video_thread,
-            audio_thread,
-            child: Some(child),
+            _mic_handle: mic_handle,
+            video_thread: Some(session.video_thread),
+            audio_thread: Some(session.audio_thread),
+            stderr_thread: session.stderr_thread,
+            stderr_log: session.stderr_log,
+            video_frames_written: session.video_frames_written,
+            audio_chunks_written: session.audio_chunks_written,
+            child: Some(session.child),
         })
     }
 
@@ -267,30 +212,124 @@ impl ScreenRecorder {
         &self.mic_label
     }
 
+    #[allow(dead_code)]
+    pub fn output_path(&self) -> &Path {
+        &self.output_path
+    }
+
+    #[allow(dead_code)]
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
+
     pub fn set_rotation(&self, rot: Rotation) {
         self.rotation_code
             .store(rotation_to_u8(rot), Ordering::Relaxed);
     }
 
-    /// Stops recording IMMEDIATELY without blocking the UI thread (0.0 ms freeze!).
-    /// Spawns a background finalizer thread that flushes FFmpeg's MP4 trailer and sends the saved path.
-    pub fn stop_async(mut self, done_tx: Sender<(PathBuf, Duration)>) {
+    /// Stops recording, flushes both TCP streams cleanly (`Shutdown::Write`), waits for FFmpeg
+    /// to finalize the MP4 `moov` atom (`+faststart`), and verifies the resulting `.mp4` file
+    /// exists on disk, exceeds 1024 bytes, and has valid `ftyp` + `moov` MP4 boxes.
+    pub fn stop_and_save(mut self) -> Result<(PathBuf, Duration)> {
         let dur = self.started_at.elapsed();
         let out_path = self.output_path.clone();
+        let encoder = self.encoder_name.clone();
 
         self.frames.set_recorder_tap(None);
         self.audio.set_recorder_tap(None);
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self._mic_handle = None;
 
         let v_jh = self.video_thread.take();
         let a_jh = self.audio_thread.take();
+        let stderr_jh = self.stderr_thread.take();
         let child_opt = self.child.take();
+        let stderr_log = Arc::clone(&self.stderr_log);
+        let v_written = self.video_frames_written.load(Ordering::Relaxed);
+        let a_written = self.audio_chunks_written.load(Ordering::Relaxed);
 
+        let finalize = finalize_recorder_handles(
+            v_jh,
+            a_jh,
+            stderr_jh,
+            child_opt,
+            &stderr_log,
+            FINALIZE_WAIT_BUDGET,
+        );
+
+        let stderr_summary = compact_stderr(&finalize.stderr);
+
+        if finalize.timed_out {
+            cleanup_invalid_mp4(&out_path);
+            bail!(
+                "FFmpeg ({encoder}) timeout saat menyimpan MP4 (video_frames={v_written}, audio_chunks={a_written}){}",
+                format_stderr_suffix(&stderr_summary)
+            );
+        }
+
+        if let Some(code) = finalize.exit_code
+            && code != 0
+        {
+            cleanup_invalid_mp4(&out_path);
+            bail!(
+                "FFmpeg ({encoder}) gagal dengan exit code {code} (video_frames={v_written}, audio_chunks={a_written}){}",
+                format_stderr_suffix(&stderr_summary)
+            );
+        }
+
+        let file_len = match verify_mp4_file(&out_path) {
+            Ok(len) => len,
+            Err(verify_err) => {
+                cleanup_invalid_mp4(&out_path);
+                bail!(
+                    "File rekaman MP4 tidak valid di {} ({verify_err}; encoder={encoder}, video_frames={v_written}, audio_chunks={a_written}){}",
+                    out_path.display(),
+                    format_stderr_suffix(&stderr_summary)
+                );
+            }
+        };
+
+        info!(
+            "ScreenX recording saved -> {} ({} bytes, {:.2}s, encoder={}, v_frames={}, a_chunks={})",
+            out_path.display(),
+            file_len,
+            dur.as_secs_f32(),
+            encoder,
+            v_written,
+            a_written
+        );
+
+        Ok((out_path, dur))
+    }
+
+    /// Stops recording without blocking the UI thread and delivers a verified `Result`
+    /// so the UI can distinguish successful saves from FFmpeg failures.
+    #[allow(dead_code)]
+    pub fn stop_async_result(self, done_tx: Sender<Result<(PathBuf, Duration), String>>) {
         std::thread::Builder::new()
             .name("screenx-rec-finalize".into())
             .spawn(move || {
-                finalize_recorder_handles(v_jh, a_jh, child_opt, Duration::from_secs(4));
-                let _ = done_tx.send((out_path, dur));
+                let res = self.stop_and_save().map_err(|e| format!("{e:#}"));
+                let _ = done_tx.send(res);
+            })
+            .ok();
+    }
+
+    /// Stops recording IMMEDIATELY without blocking the UI thread (0.0 ms freeze!).
+    /// Spawns a background finalizer thread that flushes FFmpeg's MP4 trailer, verifies the
+    /// `.mp4` on disk, and sends the saved path (or empty `PathBuf` on error) to `done_tx`.
+    pub fn stop_async(self, done_tx: Sender<(PathBuf, Duration)>) {
+        let started_at = self.started_at;
+        std::thread::Builder::new()
+            .name("screenx-rec-finalize".into())
+            .spawn(move || match self.stop_and_save() {
+                Ok((out_path, dur)) => {
+                    let _ = done_tx.send((out_path, dur));
+                }
+                Err(err) => {
+                    warn!("ScreenX recording failed to save: {err:#}");
+                    let _ = done_tx.send((PathBuf::new(), started_at.elapsed()));
+                }
             })
             .ok();
     }
@@ -300,51 +339,542 @@ impl Drop for ScreenRecorder {
     fn drop(&mut self) {
         self.frames.set_recorder_tap(None);
         self.audio.set_recorder_tap(None);
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self._mic_handle = None;
 
         let v_jh = self.video_thread.take();
         let a_jh = self.audio_thread.take();
+        let stderr_jh = self.stderr_thread.take();
         let child_opt = self.child.take();
+        let stderr_log = Arc::clone(&self.stderr_log);
 
-        if v_jh.is_some() || a_jh.is_some() || child_opt.is_some() {
-            // Never block UI/drop caller; finalize asynchronously
+        if v_jh.is_some() || a_jh.is_some() || stderr_jh.is_some() || child_opt.is_some() {
+            // Never block UI/drop caller; finalize asynchronously with enough time for MP4 moov flush.
             std::thread::Builder::new()
                 .name("screenx-rec-drop".into())
                 .spawn(move || {
-                    finalize_recorder_handles(v_jh, a_jh, child_opt, Duration::from_millis(1500));
+                    let _ = finalize_recorder_handles(
+                        v_jh,
+                        a_jh,
+                        stderr_jh,
+                        child_opt,
+                        &stderr_log,
+                        DROP_FINALIZE_WAIT_BUDGET,
+                    );
                 })
                 .ok();
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_and_verify_session(
+    ffmpeg_exe: &Path,
+    output_path: &Path,
+    out_w: usize,
+    out_h: usize,
+    use_nvenc: bool,
+    first_frame: Arc<VideoFrame>,
+    initial_rotation: Rotation,
+    frames: Arc<FrameStore>,
+    audio: Arc<AudioPlayer>,
+    mic_ring: Arc<Mutex<VecDeque<i16>>>,
+) -> Result<RunningFfmpegSession> {
+    // Non-blocking localhost TCP listeners with bounded write timeouts for BOTH video and audio
+    // so writer threads can NEVER deadlock on Win32 pipes when stopping a recording.
+    let video_listener =
+        TcpListener::bind("127.0.0.1:0").context("Gagal membuka port video rekaman lokal")?;
+    video_listener.set_nonblocking(true).ok();
+    let video_port = video_listener.local_addr()?.port();
+
+    let audio_listener =
+        TcpListener::bind("127.0.0.1:0").context("Gagal membuka port audio rekaman lokal")?;
+    audio_listener.set_nonblocking(true).ok();
+    let audio_port = audio_listener.local_addr()?.port();
+
+    let encoder_name = if use_nvenc {
+        "h264_nvenc".to_string()
+    } else {
+        "libx264".to_string()
+    };
+
+    let mut child = spawn_ffmpeg_recorder(
+        ffmpeg_exe,
+        output_path,
+        out_w,
+        out_h,
+        video_port,
+        audio_port,
+        use_nvenc,
+    )?;
+
+    let stderr_log = Arc::new(Mutex::new(String::new()));
+    let stderr_thread = child.stderr.take().map(|stderr| {
+        let buf = Arc::clone(&stderr_log);
+        let enc_label = encoder_name.clone();
+        std::thread::Builder::new()
+            .name("screenx-rec-stderr".into())
+            .spawn(move || {
+                drain_stderr_stream(stderr, &buf, &enc_label);
+            })
+            .expect("spawn screenx-rec-stderr")
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let rotation_code = Arc::new(AtomicU8::new(rotation_to_u8(initial_rotation)));
+    let v_accepted = Arc::new(AtomicBool::new(false));
+    let a_accepted = Arc::new(AtomicBool::new(false));
+    let video_frames_written = Arc::new(AtomicU64::new(0));
+    let audio_chunks_written = Arc::new(AtomicU64::new(0));
+
+    let (v_tx, v_rx) = bounded::<Arc<VideoFrame>>(4);
+    let (a_tx, a_rx) = bounded::<Vec<i16>>(32);
+    let _ = v_tx.try_send(Arc::clone(&first_frame));
+
+    frames.set_recorder_tap(Some(v_tx));
+    audio.set_recorder_tap(Some(a_tx));
+
+    // 1. Audio Mixer + 10ms Lockstep Pacer Thread
+    let audio_thread = spawn_audio_writer_thread(
+        audio_listener,
+        a_rx,
+        mic_ring,
+        Arc::clone(&stop),
+        Arc::clone(&a_accepted),
+        Arc::clone(&audio_chunks_written),
+    )?;
+
+    // 2. Video 60fps Lockstep CFR Pacer Thread
+    let video_thread = spawn_video_writer_thread(
+        video_listener,
+        v_rx,
+        first_frame,
+        out_w,
+        out_h,
+        Arc::clone(&stop),
+        Arc::clone(&rotation_code),
+        Arc::clone(&v_accepted),
+        Arc::clone(&a_accepted),
+        Arc::clone(&video_frames_written),
+    )?;
+
+    // Verify FFmpeg actually starts, accepts both TCP inputs, and initializes encoders without exiting!
+    let startup_deadline = Instant::now() + Duration::from_secs(6);
+    let mut both_connected_at: Option<Instant> = None;
+
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            frames.set_recorder_tap(None);
+            audio.set_recorder_tap(None);
+            stop.store(true, Ordering::Release);
+            let _ = video_thread.join();
+            let _ = audio_thread.join();
+            if let Some(jh) = stderr_thread {
+                let _ = jh.join();
+            }
+            let err_text = compact_stderr(&stderr_log.lock());
+            bail!(
+                "FFmpeg ({encoder_name}) berhenti saat startup (exit code {:?}){}",
+                status.code(),
+                format_stderr_suffix(&err_text)
+            );
+        }
+
+        let both_connected =
+            v_accepted.load(Ordering::Acquire) && a_accepted.load(Ordering::Acquire);
+        if both_connected {
+            let connected_since = *both_connected_at.get_or_insert_with(Instant::now);
+            // Once FFmpeg has created the MP4 file (meaning avformat_write_header + both encoders succeeded),
+            // wait a brief beat to ensure encoder doesn't crash on frame #1, then hand off live recording!
+            if output_path.is_file() {
+                if connected_since.elapsed() >= Duration::from_millis(60) {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        frames.set_recorder_tap(None);
+                        audio.set_recorder_tap(None);
+                        stop.store(true, Ordering::Release);
+                        let _ = video_thread.join();
+                        let _ = audio_thread.join();
+                        if let Some(jh) = stderr_thread {
+                            let _ = jh.join();
+                        }
+                        let err_text = compact_stderr(&stderr_log.lock());
+                        bail!(
+                            "FFmpeg ({encoder_name}) gagal saat inisialisasi encoder (exit code {:?}){}",
+                            status.code(),
+                            format_stderr_suffix(&err_text)
+                        );
+                    }
+                    break;
+                }
+            } else if connected_since.elapsed() >= Duration::from_millis(1200) {
+                // Both inputs are connected and FFmpeg is still alive (e.g. cold GPU driver init); proceed.
+                break;
+            }
+        }
+
+        if Instant::now() >= startup_deadline {
+            frames.set_recorder_tap(None);
+            audio.set_recorder_tap(None);
+            stop.store(true, Ordering::Release);
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = video_thread.join();
+            let _ = audio_thread.join();
+            if let Some(jh) = stderr_thread {
+                let _ = jh.join();
+            }
+            let err_text = compact_stderr(&stderr_log.lock());
+            bail!(
+                "FFmpeg ({encoder_name}) timeout saat membuka stream video/audio (video_connected={}, audio_connected={}){}",
+                v_accepted.load(Ordering::Acquire),
+                a_accepted.load(Ordering::Acquire),
+                format_stderr_suffix(&err_text)
+            );
+        }
+
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    Ok(RunningFfmpegSession {
+        encoder_name,
+        stop,
+        rotation_code,
+        video_thread,
+        audio_thread,
+        stderr_thread,
+        stderr_log,
+        video_frames_written,
+        audio_chunks_written,
+        child,
+    })
+}
+
+fn spawn_audio_writer_thread(
+    audio_listener: TcpListener,
+    a_rx: Receiver<Vec<i16>>,
+    mic_ring: Arc<Mutex<VecDeque<i16>>>,
+    a_stop: Arc<AtomicBool>,
+    a_accepted: Arc<AtomicBool>,
+    audio_chunks_written: Arc<AtomicU64>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("screenx-rec-audio".into())
+        .spawn(move || {
+            let Some(mut tcp_stream) =
+                accept_with_stop(&audio_listener, &a_stop, Duration::from_secs(10))
+            else {
+                return;
+            };
+            a_accepted.store(true, Ordering::Release);
+            let _ = tcp_stream.set_nodelay(true);
+            let _ = tcp_stream.set_write_timeout(Some(Duration::from_millis(250)));
+
+            const CHUNK_STEREO_SAMPLES: usize = 480 * 2; // 10.0 ms @ 48 kHz stereo
+            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 60) / 1000; // 60 ms cap
+
+            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(9_600);
+            let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
+            let pace_origin = Instant::now();
+            let mut chunk_idx: u64 = 0;
+
+            while !a_stop.load(Ordering::Acquire) {
+                while let Ok(pcm) = a_rx.try_recv() {
+                    for s in pcm {
+                        phone_ring.push_back(s);
+                    }
+                }
+                if phone_ring.len() > MAX_RING_SAMPLES {
+                    let excess = (phone_ring.len() - (MAX_RING_SAMPLES / 2)) & !1;
+                    phone_ring.drain(..excess);
+                }
+
+                {
+                    let mut m_buf = mic_ring.lock();
+                    if m_buf.len() > MAX_RING_SAMPLES {
+                        let excess = (m_buf.len() - (MAX_RING_SAMPLES / 2)) & !1;
+                        m_buf.drain(..excess);
+                    }
+
+                    for i in 0..CHUNK_STEREO_SAMPLES {
+                        let p = phone_ring.pop_front().unwrap_or(0) as f32;
+                        let m = m_buf.pop_front().unwrap_or(0) as f32;
+                        let mixed = (p * 0.92 + m * 0.95).clamp(-32768.0, 32767.0) as i16;
+                        let b = mixed.to_le_bytes();
+                        out_bytes[i * 2] = b[0];
+                        out_bytes[i * 2 + 1] = b[1];
+                    }
+                }
+
+                if !write_frame_interruptible(&mut tcp_stream, &out_bytes, &a_stop) {
+                    break;
+                }
+
+                chunk_idx += 1;
+                audio_chunks_written.store(chunk_idx, Ordering::Relaxed);
+                let next_due = pace_origin + Duration::from_millis(chunk_idx * 10);
+                sleep_until_or_stop(next_due, &a_stop);
+            }
+            let _ = tcp_stream.flush();
+            let _ = tcp_stream.shutdown(Shutdown::Write);
+        })
+        .context("Gagal membuat thread perekam audio")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_video_writer_thread(
+    video_listener: TcpListener,
+    v_rx: Receiver<Arc<VideoFrame>>,
+    initial_frame: Arc<VideoFrame>,
+    out_w: usize,
+    out_h: usize,
+    v_stop: Arc<AtomicBool>,
+    v_rot: Arc<AtomicU8>,
+    v_accepted: Arc<AtomicBool>,
+    a_accepted: Arc<AtomicBool>,
+    video_frames_written: Arc<AtomicU64>,
+) -> Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("screenx-rec-video".into())
+        .spawn(move || {
+            let Some(mut video_stream) =
+                accept_with_stop(&video_listener, &v_stop, Duration::from_secs(10))
+            else {
+                return;
+            };
+            v_accepted.store(true, Ordering::Release);
+            let _ = video_stream.set_nodelay(true);
+            let _ = video_stream.set_write_timeout(Some(Duration::from_millis(250)));
+
+            let mut canvas = vec![0u8; out_w * out_h * 4];
+            fill_canvas_bg(&mut canvas);
+
+            let mut latest_cached: Option<Arc<VideoFrame>> = Some(initial_frame);
+            let mut cached_rot: Option<Rotation> = None;
+            let mut cached_box: Option<(usize, usize, usize, usize)> = None;
+
+            // Blit and send Frame #0 immediately so FFmpeg completes `avformat_find_stream_info`
+            // on Input #0 (`rawvideo`) and immediately opens Input #1 (`s16le` audio TCP)!
+            let init_rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
+            if let Some(ref f) = latest_cached {
+                cached_box = Some(blit_frame_to_rgba_canvas(
+                    f,
+                    init_rot,
+                    out_w,
+                    out_h,
+                    &mut canvas,
+                    cached_box,
+                ));
+                cached_rot = Some(init_rot);
+            }
+
+            if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                let _ = video_stream.flush();
+                let _ = video_stream.shutdown(Shutdown::Write);
+                return;
+            }
+            let mut total_written: u64 = 1;
+            video_frames_written.store(total_written, Ordering::Relaxed);
+
+            // Wait briefly for FFmpeg to connect to the audio TCP input before starting 60fps pacing,
+            // so video and audio timelines stay tightly synchronized from the start.
+            let audio_wait_deadline = Instant::now() + Duration::from_secs(4);
+            let mut last_probe_push = Instant::now();
+            while !a_accepted.load(Ordering::Acquire) && !v_stop.load(Ordering::Acquire) {
+                if Instant::now() >= audio_wait_deadline {
+                    break;
+                }
+                if last_probe_push.elapsed() >= Duration::from_millis(200) {
+                    // Safeguard in case an FFmpeg build requires >1 rawvideo frame during stream probe.
+                    if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                        let _ = video_stream.flush();
+                        let _ = video_stream.shutdown(Shutdown::Write);
+                        return;
+                    }
+                    total_written += 1;
+                    video_frames_written.store(total_written, Ordering::Relaxed);
+                    last_probe_push = Instant::now();
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+
+            let pace_origin = Instant::now();
+            let mut paced_idx: u64 = 0;
+
+            while !v_stop.load(Ordering::Acquire) {
+                let mut got_new = false;
+                while let Ok(f) = v_rx.try_recv() {
+                    latest_cached = Some(f);
+                    got_new = true;
+                }
+                let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
+                if got_new || cached_rot != Some(rot) {
+                    if let Some(ref f) = latest_cached {
+                        cached_box = Some(blit_frame_to_rgba_canvas(
+                            f,
+                            rot,
+                            out_w,
+                            out_h,
+                            &mut canvas,
+                            cached_box,
+                        ));
+                        cached_rot = Some(rot);
+                    }
+                }
+
+                if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                    break;
+                }
+
+                total_written += 1;
+                paced_idx += 1;
+                video_frames_written.store(total_written, Ordering::Relaxed);
+
+                let next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
+                sleep_until_or_stop(next_due, &v_stop);
+            }
+
+            let _ = video_stream.flush();
+            let _ = video_stream.shutdown(Shutdown::Write);
+        })
+        .context("Gagal membuat thread perekam video")
+}
+
+struct FinalizeOutcome {
+    exit_code: Option<i32>,
+    timed_out: bool,
+    stderr: String,
+}
+
 fn finalize_recorder_handles(
     v_jh: Option<std::thread::JoinHandle<()>>,
     a_jh: Option<std::thread::JoinHandle<()>>,
+    stderr_jh: Option<std::thread::JoinHandle<()>>,
     mut child_opt: Option<Child>,
+    stderr_log: &Arc<Mutex<String>>,
     wait_budget: Duration,
-) {
+) -> FinalizeOutcome {
     if let Some(jh) = v_jh {
         let _ = jh.join();
     }
     if let Some(jh) = a_jh {
         let _ = jh.join();
     }
+
+    let mut exit_code: Option<i32> = None;
+    let mut timed_out = false;
+
     if let Some(mut child) = child_opt.take() {
         let deadline = Instant::now() + wait_budget;
         loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(30));
+                Ok(Some(status)) => {
+                    exit_code = status.code();
+                    break;
                 }
-                _ => {
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Ok(None) => {
+                    timed_out = true;
+                    let _ = child.kill();
+                    if let Ok(status) = child.wait() {
+                        exit_code = status.code();
+                    }
+                    break;
+                }
+                Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
                 }
             }
         }
+    }
+
+    if let Some(jh) = stderr_jh {
+        let _ = jh.join();
+    }
+
+    let stderr = stderr_log.lock().clone();
+    FinalizeOutcome {
+        exit_code,
+        timed_out,
+        stderr,
+    }
+}
+
+fn drain_stderr_stream<R: Read>(mut reader: R, buf: &Arc<Mutex<String>>, encoder_name: &str) {
+    let mut chunk = [0u8; 2048];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                let mut g = buf.lock();
+                if g.len() + text.len() > STDERR_CAPTURE_MAX_BYTES {
+                    let keep_from = (g.len() + text.len()).saturating_sub(STDERR_CAPTURE_MAX_BYTES);
+                    let drain_to = keep_from.min(g.len());
+                    if drain_to > 0 {
+                        let safe_boundary = g
+                            .char_indices()
+                            .map(|(i, _)| i)
+                            .find(|&i| i >= drain_to)
+                            .unwrap_or(g.len());
+                        g.drain(..safe_boundary);
+                    }
+                }
+                g.push_str(&text);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let captured = compact_stderr(&buf.lock());
+    if !captured.is_empty() {
+        warn!("FFmpeg recorder ({encoder_name}) stderr: {captured}");
+    }
+}
+
+fn compact_stderr(raw: &str) -> String {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let joined = lines.join(" | ");
+    if joined.len() > 600 {
+        let start = joined.len() - 600;
+        let boundary = joined
+            .char_indices()
+            .map(|(i, _)| i)
+            .find(|&i| i >= start)
+            .unwrap_or(0);
+        format!("...{}", &joined[boundary..])
+    } else {
+        joined
+    }
+}
+
+fn format_stderr_suffix(stderr_summary: &str) -> String {
+    if stderr_summary.is_empty() {
+        String::new()
+    } else {
+        format!(" — FFmpeg: {stderr_summary}")
+    }
+}
+
+fn sleep_until_or_stop(deadline: Instant, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let rem = deadline - now;
+        std::thread::sleep(rem.min(Duration::from_millis(10)));
     }
 }
 
@@ -354,14 +884,14 @@ fn accept_with_stop(
     timeout: Duration,
 ) -> Option<TcpStream> {
     let deadline = Instant::now() + timeout;
-    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 return Some(stream);
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => return None,
         }
@@ -369,25 +899,34 @@ fn accept_with_stop(
     None
 }
 
-fn write_all_interruptible(stream: &mut TcpStream, mut buf: &[u8], stop: &AtomicBool) -> bool {
-    let mut retries = 0u8;
-    while !buf.is_empty() {
-        if stop.load(Ordering::Relaxed) {
+/// Writes one complete video frame or audio chunk to FFmpeg's TCP input.
+/// - If `stop` is already set BEFORE writing byte 0, returns `false` cleanly at the frame boundary.
+/// - If we already wrote partial bytes of the current frame and `stop` becomes `true`, finishes
+///   writing the rest of this frame (with a tight 500ms stall cap) so FFmpeg never receives a
+///   truncated raw frame or split stereo sample at EOF.
+fn write_frame_interruptible(stream: &mut TcpStream, frame: &[u8], stop: &AtomicBool) -> bool {
+    let mut offset = 0usize;
+    let mut stall_retries = 0u16;
+    while offset < frame.len() {
+        if offset == 0 && stop.load(Ordering::Acquire) {
             return false;
         }
-        match stream.write(buf) {
+        match stream.write(&frame[offset..]) {
             Ok(0) => return false,
             Ok(n) => {
-                buf = &buf[n..];
-                retries = 0;
+                offset += n;
+                stall_retries = 0;
             }
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::TimedOut
                     || e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::Interrupted =>
             {
-                retries = retries.saturating_add(1);
-                if retries > 8 {
+                stall_retries = stall_retries.saturating_add(1);
+                // While recording normally, tolerate up to 10s of backpressure (e.g. cold GPU NVENC init);
+                // once stopping, abort after 2 timeouts (500ms) so shutdown can never stall.
+                let max_retries = if stop.load(Ordering::Acquire) { 2 } else { 40 };
+                if stall_retries > max_retries {
                     return false;
                 }
             }
@@ -397,16 +936,218 @@ fn write_all_interruptible(stream: &mut TcpStream, mut buf: &[u8], stop: &Atomic
     true
 }
 
+fn verify_mp4_file(path: &Path) -> Result<u64> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("file tidak ditemukan di {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("path bukan file reguler");
+    }
+    let len = meta.len();
+    if len <= MIN_VALID_MP4_BYTES {
+        bail!("ukuran file terlalu kecil ({len} bytes <= {MIN_VALID_MP4_BYTES} bytes)");
+    }
+
+    let mut file = std::fs::File::open(path).context("gagal membuka file MP4 untuk validasi")?;
+    let mut pos: u64 = 0;
+    let mut has_ftyp = false;
+    let mut has_moov = false;
+    let mut header = [0u8; 8];
+    let mut ext_size = [0u8; 8];
+
+    // Walk top-level ISO-BMFF boxes (`ftyp`, `moov`, `mdat`, `free`, ...).
+    let mut boxes_checked = 0u32;
+    while pos + 8 <= len && boxes_checked < 64 {
+        file.seek(SeekFrom::Start(pos))
+            .context("gagal membaca atom MP4")?;
+        file.read_exact(&mut header)
+            .context("header atom MP4 terpotong")?;
+        let raw_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let box_type = &header[4..8];
+
+        if box_type == b"ftyp" {
+            has_ftyp = true;
+        } else if box_type == b"moov" {
+            has_moov = true;
+        }
+
+        let box_size = if raw_size == 0 {
+            len - pos
+        } else if raw_size == 1 {
+            if pos + 16 > len {
+                bail!("ukuran 64-bit atom MP4 terpotong");
+            }
+            file.read_exact(&mut ext_size)
+                .context("gagal membaca ukuran 64-bit atom MP4")?;
+            u64::from_be_bytes(ext_size)
+        } else {
+            raw_size
+        };
+
+        if box_size < 8 || pos.saturating_add(box_size) > len {
+            break;
+        }
+        pos += box_size;
+        boxes_checked += 1;
+        if has_ftyp && has_moov {
+            break;
+        }
+    }
+
+    if !has_ftyp || !has_moov {
+        bail!("struktur atom MP4 tidak lengkap (ftyp={has_ftyp}, moov={has_moov})");
+    }
+
+    Ok(len)
+}
+
+fn cleanup_invalid_mp4(path: &Path) {
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn default_recordings_dir() -> PathBuf {
     directories::UserDirs::new()
         .and_then(|u| u.video_dir().map(|v| v.join("ScreenX")))
-        .unwrap_or_else(|| PathBuf::from(r"E:\AI\screenX\recordings"))
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("Videos").join("ScreenX"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("ScreenX"))
+}
+
+fn unique_recording_path(rec_dir: &Path) -> PathBuf {
+    let base = format!("ScreenX_{}", timestamp_slug());
+    let first = rec_dir.join(format!("{base}.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    for idx in 2..=999u32 {
+        let candidate = rec_dir.join(format!("{base}_{idx}.mp4"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    rec_dir.join(format!("{base}_{nanos}.mp4"))
+}
+
+fn resolve_ffmpeg_exe() -> Result<PathBuf> {
+    static CACHED: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(p) = CACHED.get()
+        && p.is_file()
+    {
+        return Ok(p.clone());
+    }
+
+    let found = find_ffmpeg_binary().ok_or_else(|| {
+        anyhow!(
+            "FFmpeg tidak ditemukan. Pastikan ffmpeg.exe tersedia di PATH atau di folder aplikasi ScreenX."
+        )
+    })?;
+
+    let _ = CACHED.set(found.clone());
+    Ok(found)
+}
+
+fn find_ffmpeg_binary() -> Option<PathBuf> {
+    #[cfg(windows)]
+    const EXE_NAME: &str = "ffmpeg.exe";
+    #[cfg(not(windows))]
+    const EXE_NAME: &str = "ffmpeg";
+
+    // 1. Bundled next to screenx.exe (highest priority for standalone/installer builds)
+    if let Ok(curr_exe) = std::env::current_exe()
+        && let Some(dir) = curr_exe.parent()
+    {
+        for rel in [EXE_NAME, "bin/ffmpeg.exe", "ffmpeg/bin/ffmpeg.exe"] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 2. Search PATH environment variable directly
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(EXE_NAME);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    // 3. Common Windows installation paths (WinGet, Scoop, Chocolatey, C:\ffmpeg)
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            let local_app = PathBuf::from(local_app);
+            let winget_link = local_app
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join(EXE_NAME);
+            if winget_link.is_file() {
+                return Some(winget_link);
+            }
+            let packages_dir = local_app.join("Microsoft").join("WinGet").join("Packages");
+            if let Ok(entries) = std::fs::read_dir(&packages_dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    if !name.contains("ffmpeg") {
+                        continue;
+                    }
+                    let direct = entry.path().join("bin").join(EXE_NAME);
+                    if direct.is_file() {
+                        return Some(direct);
+                    }
+                    if let Ok(sub_entries) = std::fs::read_dir(entry.path()) {
+                        for sub in sub_entries.flatten() {
+                            let nested = sub.path().join("bin").join(EXE_NAME);
+                            if nested.is_file() {
+                                return Some(nested);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let scoop = PathBuf::from(profile)
+                .join("scoop")
+                .join("shims")
+                .join(EXE_NAME);
+            if scoop.is_file() {
+                return Some(scoop);
+            }
+        }
+
+        for fixed in [
+            r"C:\ffmpeg\bin\ffmpeg.exe",
+            r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+            r"C:\ProgramData\chocolatey\bin\ffmpeg.exe",
+        ] {
+            let p = PathBuf::from(fixed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    None
 }
 
 fn has_nvidia_cuda() -> bool {
     #[cfg(windows)]
     {
-        std::path::Path::new(r"C:\Windows\System32\nvcuda.dll").exists()
+        Path::new(r"C:\Windows\System32\nvcuda.dll").exists()
     }
     #[cfg(not(windows))]
     {
@@ -414,8 +1155,118 @@ fn has_nvidia_cuda() -> bool {
     }
 }
 
+/// Runs a real 1-frame `h264_nvenc` probe against `ffmpeg_exe` and caches the result.
+/// Prevents silent failures on GPUs with `nvcuda.dll` installed but missing/incompatible NVENC.
+fn probe_h264_nvenc(ffmpeg_exe: &Path) -> bool {
+    if !has_nvidia_cuda() {
+        return false;
+    }
+
+    static NVENC_OK: OnceLock<bool> = OnceLock::new();
+    *NVENC_OK.get_or_init(|| {
+        const W: usize = 256;
+        const H: usize = 256;
+        let frame_bytes = vec![128u8; W * H * 3 / 2];
+
+        let mut cmd = Command::new(ffmpeg_exe);
+        configure_hidden_command(&mut cmd);
+        cmd.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p",
+            "-s",
+            "256x256",
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "h264_nvenc",
+            "-preset",
+            "p3",
+            "-rc",
+            "vbr",
+            "-cq",
+            "20",
+            "-b:v",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                warn!("NVENC probe spawn failed: {e}");
+                return false;
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&frame_bytes);
+            drop(stdin);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let success = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status.success(),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+
+        if !success {
+            let mut err_buf = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_buf);
+            }
+            warn!(
+                "h264_nvenc hardware probe unavailable; using CPU libx264{}",
+                format_stderr_suffix(&compact_stderr(&err_buf))
+            );
+        } else {
+            info!("h264_nvenc hardware encoder verified via 1-frame probe");
+        }
+        success
+    })
+}
+
+fn configure_hidden_command(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 fn spawn_ffmpeg_recorder(
-    output_path: &PathBuf,
+    ffmpeg_exe: &Path,
+    output_path: &Path,
     out_w: usize,
     out_h: usize,
     video_port: u16,
@@ -426,43 +1277,40 @@ fn spawn_ffmpeg_recorder(
     let video_tcp = format!("tcp://127.0.0.1:{video_port}");
     let audio_tcp = format!("tcp://127.0.0.1:{audio_port}");
 
-    let mut cmd = Command::new("ffmpeg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let mut cmd = Command::new(ffmpeg_exe);
+    configure_hidden_command(&mut cmd);
 
-    // CRITICAL: `-probesize 32 -analyzeduration 0` BEFORE BOTH rawvideo and s16le inputs!
-    // Without it, FFmpeg buffers 5 MB (26 seconds!) of s16le audio before reading frame #1 of video.
+    // CRITICAL:
+    // 1. `-probesize 32 -analyzeduration 0` BEFORE both rawvideo and s16le inputs so FFmpeg does
+    //    not buffer 5 MB (~26s) of PCM audio before reading frame #1.
+    // 2. Do NOT pass `-thread_queue_size` before `-i`: FFmpeg 9+ changed `-thread_queue_size` to
+    //    a muxer-only output option and aborts with `Invalid argument` if placed on an input URL!
+    // 3. `-use_wallclock_as_timestamps 1` on rawvideo + `-vf setpts=PTS-STARTPTS` + output `-r 60`
+    //    locks video duration 1:1 to real wall-clock time & audio duration even if CPU/GPU load
+    //    briefly dips below 60fps (never produces fast-forward A/V desync!).
     cmd.args([
         "-y",
         "-hide_banner",
         "-loglevel",
-        "error",
+        "warning",
         "-probesize",
         "32",
         "-analyzeduration",
         "0",
-        "-thread_queue_size",
-        "64",
+        "-use_wallclock_as_timestamps",
+        "1",
         "-f",
         "rawvideo",
         "-pix_fmt",
         "rgba",
         "-s",
         &size_arg,
-        "-r",
-        "60",
         "-i",
         &video_tcp,
         "-probesize",
         "32",
         "-analyzeduration",
         "0",
-        "-thread_queue_size",
-        "256",
         "-f",
         "s16le",
         "-ar",
@@ -471,6 +1319,14 @@ fn spawn_ffmpeg_recorder(
         "2",
         "-i",
         &audio_tcp,
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a:0",
+        "-vf",
+        "setpts=PTS-STARTPTS",
+        "-r",
+        "60",
     ]);
 
     if use_nvenc {
@@ -479,8 +1335,12 @@ fn spawn_ffmpeg_recorder(
             "h264_nvenc",
             "-preset",
             "p3",
+            "-rc",
+            "vbr",
             "-cq",
             "20",
+            "-b:v",
+            "0",
             "-pix_fmt",
             "yuv420p",
         ]);
@@ -497,13 +1357,29 @@ fn spawn_ffmpeg_recorder(
         ]);
     }
 
-    cmd.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"])
-        .arg(output_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Gagal menjalankan FFmpeg untuk merekam MP4")
+    cmd.args([
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-movflags",
+        "+faststart",
+    ])
+    .arg(output_path)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .spawn()
+    .with_context(|| {
+        format!(
+            "Gagal menjalankan FFmpeg ({}) untuk merekam MP4",
+            ffmpeg_exe.display()
+        )
+    })
 }
 
 fn start_mic_capture(
@@ -676,17 +1552,34 @@ fn compute_even_record_dims(w: usize, h: usize, max_long_edge: usize) -> (usize,
     (ow, oh)
 }
 
+fn fill_canvas_bg(dst: &mut [u8]) {
+    for px in dst.chunks_exact_mut(4) {
+        px[0] = 8;
+        px[1] = 10;
+        px[2] = 14;
+        px[3] = 255;
+    }
+}
+
 fn blit_frame_to_rgba_canvas(
     frame: &VideoFrame,
     rot: Rotation,
     out_w: usize,
     out_h: usize,
     dst: &mut [u8],
-) {
+    prev_box: Option<(usize, usize, usize, usize)>,
+) -> (usize, usize, usize, usize) {
     let src_w = frame.width;
     let src_h = frame.height;
-    if src_w == 0 || src_h == 0 {
-        return;
+    let rgba = frame.rgba_bytes();
+    if src_w == 0
+        || src_h == 0
+        || out_w == 0
+        || out_h == 0
+        || rgba.len() < src_w.saturating_mul(src_h).saturating_mul(4)
+        || dst.len() < out_w.saturating_mul(out_h).saturating_mul(4)
+    {
+        return prev_box.unwrap_or((0, 0, 0, 0));
     }
 
     let (disp_w, disp_h) = match rot {
@@ -699,14 +1592,65 @@ fn blit_frame_to_rgba_canvas(
     let box_h = ((disp_h as f32 * scale).round() as usize).clamp(1, out_h);
     let off_x = (out_w - box_w) / 2;
     let off_y = (out_h - box_h) / 2;
+    let current_box = (off_x, off_y, box_w, box_h);
 
-    if box_w < out_w || box_h < out_h {
-        for px in dst.chunks_exact_mut(4) {
-            px[0] = 8;
-            px[1] = 10;
-            px[2] = 14;
-            px[3] = 255;
+    if (box_w < out_w || box_h < out_h) && prev_box != Some(current_box) {
+        fill_canvas_bg(dst);
+    }
+
+    // Fast path for 1:1 unrotated scanline copy (avoids 3M scalar pixel copies on 1179x2556 -> 1180x2556).
+    if rot == Rotation::Deg0 && box_w == src_w && box_h == src_h {
+        let row_bytes = src_w * 4;
+        for by in 0..src_h {
+            let src_base = by * row_bytes;
+            let dst_base = ((off_y + by) * out_w + off_x) * 4;
+            dst[dst_base..dst_base + row_bytes]
+                .copy_from_slice(&rgba[src_base..src_base + row_bytes]);
         }
+        return current_box;
+    }
+
+    // SAFETY: `[u8; 4]` has alignment 1; lengths were validated above against `src_w*src_h*4` and `out_w*out_h*4`.
+    let src_px: &[[u8; 4]] =
+        unsafe { std::slice::from_raw_parts(rgba.as_ptr().cast::<[u8; 4]>(), src_w * src_h) };
+    let dst_px: &mut [[u8; 4]] =
+        unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<[u8; 4]>(), out_w * out_h) };
+
+    // Cache-blocked 32x32 tile transpose fast paths for 1:1 90° and 270° rotations (avoids L1 thrashing).
+    if rot == Rotation::Deg270 && box_w == src_h && box_h == src_w {
+        const TILE: usize = 32;
+        for by0 in (0..box_h).step_by(TILE) {
+            let by_end = (by0 + TILE).min(box_h);
+            for bx0 in (0..box_w).step_by(TILE) {
+                let bx_end = (bx0 + TILE).min(box_w);
+                for by in by0..by_end {
+                    let sx = src_w - 1 - by;
+                    let dst_row = (off_y + by) * out_w + off_x;
+                    for bx in bx0..bx_end {
+                        dst_px[dst_row + bx] = src_px[bx * src_w + sx];
+                    }
+                }
+            }
+        }
+        return current_box;
+    }
+    if rot == Rotation::Deg90 && box_w == src_h && box_h == src_w {
+        const TILE: usize = 32;
+        let sy_max = src_h - 1;
+        for by0 in (0..box_h).step_by(TILE) {
+            let by_end = (by0 + TILE).min(box_h);
+            for bx0 in (0..box_w).step_by(TILE) {
+                let bx_end = (bx0 + TILE).min(box_w);
+                for by in by0..by_end {
+                    let sx = by;
+                    let dst_row = (off_y + by) * out_w + off_x;
+                    for bx in bx0..bx_end {
+                        dst_px[dst_row + bx] = src_px[(sy_max - bx) * src_w + sx];
+                    }
+                }
+            }
+        }
+        return current_box;
     }
 
     let mut x_lut = vec![0usize; box_w];
@@ -714,19 +1658,16 @@ fn blit_frame_to_rgba_canvas(
         *slot = ((bx * disp_w) / box_w).min(disp_w - 1);
     }
 
-    let rgba = frame.rgba_bytes();
     for by in 0..box_h {
         let dy = ((by * disp_h) / box_h).min(disp_h - 1);
-        let dst_row_base = ((off_y + by) * out_w + off_x) * 4;
-        let dst_row = &mut dst[dst_row_base..dst_row_base + box_w * 4];
+        let dst_row_base = (off_y + by) * out_w + off_x;
+        let dst_row = &mut dst_px[dst_row_base..dst_row_base + box_w];
 
         match rot {
             Rotation::Deg0 => {
-                let src_row_base = dy * src_w * 4;
+                let src_row_base = dy * src_w;
                 for bx in 0..box_w {
-                    let si = src_row_base + x_lut[bx] * 4;
-                    let di = bx * 4;
-                    dst_row[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                    dst_row[bx] = src_px[src_row_base + x_lut[bx]];
                 }
             }
             Rotation::Deg90 => {
@@ -734,32 +1675,28 @@ fn blit_frame_to_rgba_canvas(
                 for bx in 0..box_w {
                     let sx = dy;
                     let sy = sy_const - x_lut[bx];
-                    let si = (sy * src_w + sx) * 4;
-                    let di = bx * 4;
-                    dst_row[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                    dst_row[bx] = src_px[sy * src_w + sx];
                 }
             }
             Rotation::Deg180 => {
                 let sy = src_h - 1 - dy;
-                let src_row_base = sy * src_w * 4;
+                let src_row_base = sy * src_w;
                 let sx_max = src_w - 1;
                 for bx in 0..box_w {
-                    let si = src_row_base + (sx_max - x_lut[bx]) * 4;
-                    let di = bx * 4;
-                    dst_row[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                    dst_row[bx] = src_px[src_row_base + (sx_max - x_lut[bx])];
                 }
             }
             Rotation::Deg270 => {
                 let sx = src_w - 1 - dy;
                 for bx in 0..box_w {
                     let sy = x_lut[bx];
-                    let si = (sy * src_w + sx) * 4;
-                    let di = bx * 4;
-                    dst_row[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+                    dst_row[bx] = src_px[sy * src_w + sx];
                 }
             }
         }
     }
+
+    current_box
 }
 
 fn rotation_to_u8(r: Rotation) -> u8 {
@@ -804,4 +1741,367 @@ fn timestamp_slug() -> String {
     let year = if m <= 2 { y + 1 } else { y };
 
     format!("{year:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{YuvChromaLayout, YuvVideoFrame};
+
+    struct CleanupFile(Option<PathBuf>);
+
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    fn make_synthetic_i420_frame(width: usize, height: usize, seq: u64) -> YuvVideoFrame {
+        let y_len = width * height;
+        let (cw, ch) = YuvChromaLayout::I420.chroma_dims(width, height);
+        let c_len = cw * ch;
+        let mut data = vec![0u8; y_len + c_len * 2];
+
+        let luma_shift = ((seq * 11) % 180) as u8;
+        for row in 0..height {
+            let base = row * width;
+            let row_val = ((row * 255) / height.max(1)) as u8;
+            let val = row_val.wrapping_add(luma_shift);
+            data[base..base + width].fill(val);
+        }
+
+        let u_val = 90u8.wrapping_add(((seq * 7) % 80) as u8);
+        let v_val = 170u8.wrapping_sub(((seq * 5) % 80) as u8);
+        data[y_len..y_len + c_len].fill(u_val);
+        data[y_len + c_len..].fill(v_val);
+
+        YuvVideoFrame::from_packed(width, height, YuvChromaLayout::I420, false, data, seq, None)
+    }
+
+    fn make_stereo_sine_pcm(phase_frames: &mut u64, stereo_frames: usize) -> Vec<i16> {
+        let mut out = Vec::with_capacity(stereo_frames * 2);
+        for _ in 0..stereo_frames {
+            let t = (*phase_frames as f32) / 48_000.0;
+            let l = ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 14_000.0) as i16;
+            let r = ((2.0 * std::f32::consts::PI * 880.0 * t).sin() * 14_000.0) as i16;
+            out.push(l);
+            out.push(r);
+            *phase_frames += 1;
+        }
+        out
+    }
+
+    fn resolve_ffprobe_for_test(ffmpeg_exe: &Path) -> Option<PathBuf> {
+        #[cfg(windows)]
+        const PROBE_NAME: &str = "ffprobe.exe";
+        #[cfg(not(windows))]
+        const PROBE_NAME: &str = "ffprobe";
+
+        if let Some(dir) = ffmpeg_exe.parent() {
+            let sibling = dir.join(PROBE_NAME);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(PROBE_NAME);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    fn assert_mp4_has_h264_and_aac(
+        path: &Path,
+        expected_w: usize,
+        expected_h: usize,
+        ffmpeg_exe: &Path,
+    ) {
+        let meta = std::fs::metadata(path).expect("output MP4 metadata must exist");
+        assert!(meta.is_file(), "output MP4 must be a regular file");
+        assert!(
+            meta.len() > 10_240,
+            "output MP4 must be > 10 KB, got {} bytes",
+            meta.len()
+        );
+
+        let atom_bytes = verify_mp4_file(path).expect("output MP4 must have valid ftyp+moov atoms");
+        assert_eq!(atom_bytes, meta.len());
+
+        if let Some(ffprobe_exe) = resolve_ffprobe_for_test(ffmpeg_exe) {
+            let out = Command::new(&ffprobe_exe)
+                .args([
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,width,height,sample_rate,channels,nb_frames,duration",
+                    "-of",
+                    "compact=p=0",
+                ])
+                .arg(path)
+                .output()
+                .expect("ffprobe must execute");
+            assert!(
+                out.status.success(),
+                "ffprobe failed on {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            println!("ffprobe ({}):\n{}", path.display(), stdout.trim());
+
+            let parse_field = |line: &str, key: &str| -> Option<String> {
+                line.split('|').find_map(|part| {
+                    part.trim()
+                        .strip_prefix(&format!("{key}="))
+                        .map(|v| v.trim().to_string())
+                })
+            };
+
+            let video_line = stdout
+                .lines()
+                .find(|l| {
+                    l.contains("codec_type=video")
+                        && l.contains("codec_name=h264")
+                        && l.contains(&format!("width={expected_w}"))
+                        && l.contains(&format!("height={expected_h}"))
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "MP4 missing expected H.264 {expected_w}x{expected_h} video stream:\n{stdout}"
+                    )
+                });
+            let audio_line = stdout
+                .lines()
+                .find(|l| {
+                    l.contains("codec_type=audio")
+                        && l.contains("codec_name=aac")
+                        && l.contains("sample_rate=48000")
+                        && l.contains("channels=2")
+                })
+                .unwrap_or_else(|| {
+                    panic!("MP4 missing expected 48kHz stereo AAC audio stream:\n{stdout}")
+                });
+
+            let v_frames: u64 = parse_field(video_line, "nb_frames")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let v_dur: f64 = parse_field(video_line, "duration")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+            let a_dur: f64 = parse_field(audio_line, "duration")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+
+            assert!(
+                v_frames >= 25,
+                "expected >= 25 encoded H.264 frames (~60fps), got {v_frames} ({video_line})"
+            );
+            assert!(
+                v_dur >= 0.45 && a_dur >= 0.45,
+                "expected both video ({v_dur:.2}s) and audio ({a_dur:.2}s) >= 0.45s"
+            );
+            assert!(
+                (v_dur - a_dur).abs() <= 0.45,
+                "video ({v_dur:.2}s) and audio ({a_dur:.2}s) durations drifted apart"
+            );
+        }
+    }
+
+    #[test]
+    fn test_screen_recorder_writes_playable_mp4_with_audio() {
+        let ffmpeg_exe = resolve_ffmpeg_exe().expect("ffmpeg.exe must be available for E2E test");
+        let rec_dir = default_recordings_dir();
+        assert_eq!(
+            rec_dir.file_name().and_then(|n| n.to_str()),
+            Some("ScreenX"),
+            "default_recordings_dir must end with ScreenX, got {}",
+            rec_dir.display()
+        );
+
+        let frames = FrameStore::new();
+        let audio = Arc::new(AudioPlayer::new());
+        audio.set_muted(true); // Keep speakers silent while tapping pre-mute 48 kHz PCM to recorder.
+
+        // === Case 1: Real production ScreenRecorder::start() into Videos\ScreenX ===
+        // Starts with 1179x2556 portrait YuvVideoFrame (Deg0), rotates mid-recording to Deg270,
+        // and switches to 2556x1179 landscape YuvVideoFrame while feeding 48 kHz stereo PCM.
+        frames.push_yuv_frame(
+            make_synthetic_i420_frame(1179, 2556, 1),
+            "H.264",
+            "USB Dock Connector",
+        );
+
+        let recorder = ScreenRecorder::start(
+            Arc::clone(&frames),
+            Arc::clone(&audio),
+            RecordMicMode::PhoneOnly,
+            Rotation::Deg0,
+        )
+        .expect("ScreenRecorder::start must succeed");
+        let encoder_used = recorder.encoder_name().to_string();
+        let mut guard1 = CleanupFile(Some(recorder.output_path().to_path_buf()));
+
+        let mut phase = 0u64;
+        let run_start = Instant::now();
+        let mut seq = 2u64;
+        let mut rotated = false;
+        while run_start.elapsed() < Duration::from_millis(850) {
+            if !rotated && run_start.elapsed() >= Duration::from_millis(420) {
+                recorder.set_rotation(Rotation::Deg270);
+                rotated = true;
+            }
+            if seq % 2 == 0 {
+                let (w, h) = if rotated {
+                    (2556, 1179)
+                } else {
+                    (1179, 2556)
+                };
+                frames.push_yuv_frame(
+                    make_synthetic_i420_frame(w, h, seq),
+                    "H.264",
+                    "USB Dock Connector",
+                );
+            }
+            let pcm = make_stereo_sine_pcm(&mut phase, 1024);
+            audio.push_pcm_i16_stereo_at_rate(&pcm, 48_000);
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (saved_path, dur) = recorder
+            .stop_and_save()
+            .expect("stop_and_save must produce valid portrait MP4");
+        guard1.0 = Some(saved_path.clone());
+        assert_eq!(
+            saved_path.parent(),
+            Some(rec_dir.as_path()),
+            "saved MP4 must be inside Videos\\ScreenX"
+        );
+        let size1 = std::fs::metadata(&saved_path).unwrap().len();
+        println!(
+            "Case 1 (Portrait 1180x2556 + Deg270/landscape transition): path={} size={} bytes dur={:.2}s encoder={}",
+            saved_path.display(),
+            size1,
+            dur.as_secs_f32(),
+            encoder_used
+        );
+        assert_mp4_has_h264_and_aac(&saved_path, 1180, 2556, &ffmpeg_exe);
+        drop(guard1);
+
+        // === Case 2: Initial Deg270 rotated (2556x1180 landscape) + forced libx264 fallback ===
+        frames.push_yuv_frame(
+            make_synthetic_i420_frame(1179, 2556, 100),
+            "H.264",
+            "USB Dock Connector",
+        );
+        let temp_landscape = std::env::temp_dir().join(format!(
+            "screenx_test_landscape_x264_{}.mp4",
+            std::process::id()
+        ));
+        let mut guard2 = CleanupFile(Some(temp_landscape.clone()));
+
+        let rec_x264 = ScreenRecorder::start_with_options(
+            Arc::clone(&frames),
+            Arc::clone(&audio),
+            RecordMicMode::PhoneOnly,
+            Rotation::Deg270,
+            temp_landscape,
+            Some(false),
+        )
+        .expect("libx264 fallback recorder start must succeed");
+        assert_eq!(rec_x264.encoder_name(), "libx264");
+
+        let run_start2 = Instant::now();
+        let mut seq2 = 101u64;
+        while run_start2.elapsed() < Duration::from_millis(800) {
+            if seq2 % 2 == 0 {
+                frames.push_yuv_frame(
+                    make_synthetic_i420_frame(1179, 2556, seq2),
+                    "H.264",
+                    "USB Dock Connector",
+                );
+            }
+            let pcm = make_stereo_sine_pcm(&mut phase, 1024);
+            audio.push_pcm_i16_stereo_at_rate(&pcm, 48_000);
+            seq2 += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (saved_x264, dur2) = rec_x264
+            .stop_and_save()
+            .expect("stop_and_save must produce valid libx264 landscape MP4");
+        guard2.0 = Some(saved_x264.clone());
+        let size2 = std::fs::metadata(&saved_x264).unwrap().len();
+        println!(
+            "Case 2 (Deg270 Landscape 2556x1180, libx264): path={} size={} bytes dur={:.2}s",
+            saved_x264.display(),
+            size2,
+            dur2.as_secs_f32()
+        );
+        assert_mp4_has_h264_and_aac(&saved_x264, 2556, 1180, &ffmpeg_exe);
+        drop(guard2);
+    }
+
+    #[test]
+    fn test_verify_mp4_rejects_missing_tiny_or_corrupt_files() {
+        let missing = std::env::temp_dir().join("screenx_definitely_missing_file.mp4");
+        let _ = std::fs::remove_file(&missing);
+        assert!(verify_mp4_file(&missing).is_err());
+
+        let tiny = std::env::temp_dir().join(format!("screenx_tiny_{}.mp4", std::process::id()));
+        let _guard_tiny = CleanupFile(Some(tiny.clone()));
+        std::fs::write(&tiny, vec![0u8; 512]).unwrap();
+        assert!(verify_mp4_file(&tiny).is_err());
+
+        let corrupt =
+            std::env::temp_dir().join(format!("screenx_corrupt_{}.mp4", std::process::id()));
+        let _guard_corrupt = CleanupFile(Some(corrupt.clone()));
+        std::fs::write(&corrupt, vec![0xAAu8; 4096]).unwrap();
+        assert!(verify_mp4_file(&corrupt).is_err());
+    }
+
+    #[test]
+    fn test_recorder_surfaces_ffmpeg_stderr_on_unwritable_output_path() {
+        let frames = FrameStore::new();
+        let audio = Arc::new(AudioPlayer::new());
+        audio.set_muted(true);
+        frames.push_yuv_frame(
+            make_synthetic_i420_frame(320, 240, 1),
+            "H.264",
+            "USB Dock Connector",
+        );
+
+        // Passing an existing directory as the output `.mp4` path forces FFmpeg to fail opening the muxer.
+        let bad_dir =
+            std::env::temp_dir().join(format!("screenx_bad_out_dir_{}", std::process::id()));
+        std::fs::create_dir_all(&bad_dir).unwrap();
+
+        let err = match ScreenRecorder::start_with_options(
+            Arc::clone(&frames),
+            Arc::clone(&audio),
+            RecordMicMode::PhoneOnly,
+            Rotation::Deg0,
+            bad_dir.clone(),
+            Some(false),
+        ) {
+            Ok(rec) => rec
+                .stop_and_save()
+                .expect_err("recording to a directory path must return an error"),
+            Err(e) => e,
+        };
+        let _ = std::fs::remove_dir_all(&bad_dir);
+        let msg = format!("{err:#}");
+        println!("Captured FFmpeg failure diagnostic: {msg}");
+        assert!(
+            msg.contains("FFmpeg"),
+            "error must include FFmpeg diagnostics, got: {msg}"
+        );
+    }
 }

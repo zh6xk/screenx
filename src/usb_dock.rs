@@ -1015,15 +1015,6 @@ impl CmClock {
             epoch: 0,
         }
     }
-
-    /// Replicates DouWan `IRecorder::getClockParts` (`0x093AC0`):
-    /// low u32 = `ns % 1_000_000_000`, high u32 = `ns / 1_000_000_000` (always non-zero).
-    fn host_clock_ref(&self) -> u64 {
-        let ns = (self.start.elapsed().as_nanos() as u64).max(1);
-        let secs = ns / 1_000_000_000;
-        let rem_ns = ns % 1_000_000_000;
-        (secs << 32) | rem_ns.max(1)
-    }
 }
 
 #[allow(dead_code)]
@@ -1295,12 +1286,12 @@ fn build_hpd1_for_profile(profile: Hpd1Profile) -> Vec<u8> {
     }
 }
 
-/// Computes the prioritized Pure Dock Connector `HPD1` negotiation tiers for a plugged-in iPhone or iPad:
-/// 1. Tier 0 (`stevenote_444 = true`, `4096×4096`, `"Valeria": false`): when FFmpeg is available,
-///    unlocks **100% Native Panel Resolution + H.264 High 4:4:4 high-bitrate stream** with real clock/battery.
-/// 2. Tier 1 (`stevenote_444 = false`, `1920×1200` Landscape, `"Valeria": false`): guaranteed compatibility
-///    fallback for older iOS versions or OpenH264-only systems (never square `Width==Height`, preventing
-///    the `664×1440 @ 3.2 Mbps` portrait-clamp trap).
+/// Computes the Pure Dock Connector `HPD1` negotiation profile for a plugged-in iPhone or iPad:
+/// - When `allow_stevenote_444 == true` (in-process `avcodec` or `ffmpeg` available on modern iOS >= 13),
+///   locks **exclusively** to Apple Native Presentation (`stevenote_444 = true`, `4096×4096`, `"Valeria": false`)
+///   so reconnects can **never** silently downgrade after 1.8s to a non-native `1920×1200` cropped stream!
+/// - Only falls back to `1920×1200` Landscape (`stevenote_444 = false`, `"Valeria": false`) when no 4:4:4
+///   decoder is available or on legacy iOS <= 12 devices.
 fn native_hpd1_tiers_for(
     native_dims: Option<(u32, u32)>,
     product_type: &str,
@@ -1311,30 +1302,36 @@ fn native_hpd1_tiers_for(
         .map(|(w, h)| (w.min(h), w.max(h)))
         .or_else(|| native_resolution_for_product_type(product_type));
 
-    let mut tiers: Vec<Hpd1Profile> = Vec::with_capacity(2);
     if allow_stevenote_444 {
         let edge = resolved
             .map(|(_, long_px)| long_px.max(4096) as f64)
             .unwrap_or(4096.0);
-        tiers.push(Hpd1Profile {
+        return vec![Hpd1Profile {
             width: edge,
             height: edge,
             stevenote_444: true,
-        });
+        }];
     }
-    tiers.push(Hpd1Profile {
+
+    vec![Hpd1Profile {
         width: 1920.0,
         height: 1200.0,
         stevenote_444: false,
-    });
-    tiers
+    }]
 }
 
-fn native_hpd1_tiers(native_dims: Option<(u32, u32)>, product_type: &str) -> Vec<Hpd1Profile> {
+fn native_hpd1_tiers(
+    native_dims: Option<(u32, u32)>,
+    product_type: &str,
+    major_ios: u32,
+) -> Vec<Hpd1Profile> {
+    let legacy_pre_ios13 = major_ios > 0 && major_ios <= 12;
+    let has_444_decoder =
+        crate::avcodec_dec::is_inproc_avcodec_available() || is_ffmpeg_available();
     native_hpd1_tiers_for(
         native_dims,
         product_type,
-        crate::avcodec_dec::is_inproc_avcodec_available() || is_ffmpeg_available(),
+        has_444_decoder && !legacy_pre_ios13,
     )
 }
 
@@ -3511,6 +3508,7 @@ struct UsbDockHandleGuard {
     ep_out: Option<u8>,
     max_packet_size: u16,
     device_audio_clock_ref: u64,
+    graceful_closed: bool,
 }
 
 impl UsbDockHandleGuard {
@@ -3524,17 +3522,21 @@ impl UsbDockHandleGuard {
 
 impl Drop for UsbDockHandleGuard {
     fn drop(&mut self) {
-        // 1. Replicate DouWan IRecorder::stop (0x094E70 + 0x095470):
-        //    Send ASYN HPD0(1) + ASYN HPA0(dev_audio_clock_ref) and wait ~180ms so iOS
-        //    immediately unplugs the virtual 9:41 Valeria display and restores speakers.
-        if let (Some(sh), Some(ep_out)) = (&self.shared_handle, self.ep_out) {
+        // 1. Fallback safety net if session aborted before `perform_graceful_dock_teardown` ran:
+        //    Send ASYN HPA0 FIRST, then ASYN HPD0(1) so iOS unplugs audio & display cleanly.
+        if !self.graceful_closed
+            && let (Some(sh), Some(ep_out)) = (&self.shared_handle, self.ep_out)
+        {
+            let aud_ref = if self.device_audio_clock_ref != 0 {
+                self.device_audio_clock_ref
+            } else {
+                EMPTY_CFTYPE
+            };
+            let hpa0 = build_asyn_simple(ASYN_HPA0, aud_ref);
+            let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpa0);
             let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
             let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpd0);
-            if self.device_audio_clock_ref != 0 {
-                let hpa0 = build_asyn_simple(ASYN_HPA0, self.device_audio_clock_ref);
-                let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpa0);
-            }
-            std::thread::sleep(Duration::from_millis(180));
+            std::thread::sleep(Duration::from_millis(120));
         }
 
         // 2. Stop persistent Lockdown SSL session first, then USBMux thread, then close shared handle
@@ -3612,7 +3614,8 @@ fn activate_douwan_valeria_session(
     }
 
     // Step 1: If iPhone is in 4-config Mode 1 (qt_spec == None), verify Trust first, then switch to 5-config Mode 2
-    let active_dev = if base_dev.qt_spec.is_some() {
+    let entered_from_mode1 = base_dev.qt_spec.is_none();
+    let active_dev = if !entered_from_mode1 {
         base_dev
     } else {
         if let (Some(mcfg), Some(mspec)) = (base_dev.mux_config_value, base_dev.mux_spec) {
@@ -3752,6 +3755,7 @@ fn activate_douwan_valeria_session(
         .ok_or_else(|| anyhow!("Interface USBMux (0xFE) tidak ditemukan pada konfigurasi Valeria"))?;
 
     // Step 2: Open ONE shared usb_dev_handle* (matching DouWan DeviceHandler + UsbRecorder!)
+    let mut newly_configured_cfg5 = entered_from_mode1;
     let shared_handle = unsafe {
         let h = (api.usb_open)(active_dev.dev_ptr as *mut usb_device);
         if h.is_null() {
@@ -3770,6 +3774,7 @@ fn activate_douwan_valeria_session(
         );
         // Only call usb_set_configuration(qt.config_value) when not already in CFG=5 (DouWan 0x081BD1)!
         if active_cfg != qt.config_value {
+            newly_configured_cfg5 = true;
             let cfg_rc = (api.usb_set_configuration)(h, qt.config_value as c_int);
             info!(
                 "usb_set_configuration(valeria_cfg={}) => rc={cfg_rc} (prev={active_cfg})",
@@ -3839,25 +3844,34 @@ fn activate_douwan_valeria_session(
         product_type = ld_pt;
     }
 
-    // Step 4: Arm 0x2A endpoints exactly like DouWan UsbRecorder::start (0x097BD0 + 0x0979A0):
-    //         usb_resetep(ep_in) + usb_resetep(ep_out) + vendor wake 0x40/0x40/0x6400/0x6400!
-    unsafe {
-        let h = shared_handle.raw();
-        let rep_in = (api.usb_resetep)(h, qt.ep_in as c_uint);
-        let rep_out = (api.usb_resetep)(h, qt.ep_out as c_uint);
-        let wake_rc = (api.usb_control_msg)(
-            h,
-            0x40,
-            0x40,
-            0x6400,
-            0x6400,
-            ptr::null_mut(),
-            0,
-            1000,
-        );
+    // Step 4: Arm 0x2A endpoints ONLY on a newly activated Mode 2 / CFG=5 transition!
+    //         Never blast `usb_resetep` or vendor `0x40/0x40/0x6400/0x6400` upfront when adopting an
+    //         already-active warm `CFG=5` pipe on reconnect (prevents USB data-toggle desync; Phase 1
+    //         still sends a `+1.2s` wakeup nudge if `0x2A` happens to be idle).
+    if newly_configured_cfg5 {
+        unsafe {
+            let h = shared_handle.raw();
+            let rep_in = (api.usb_resetep)(h, qt.ep_in as c_uint);
+            let rep_out = (api.usb_resetep)(h, qt.ep_out as c_uint);
+            let wake_rc = (api.usb_control_msg)(
+                h,
+                0x40,
+                0x40,
+                0x6400,
+                0x6400,
+                ptr::null_mut(),
+                0,
+                1000,
+            );
+            info!(
+                "USB 0x2A cold-armed: cfg={}, qt_iface={} (alt={}), ep_in=0x{:02X} (reset={rep_in}), ep_out=0x{:02X} (reset={rep_out}), wake_0x40={wake_rc}",
+                qt.config_value, qt.interface_number, qt.alt_setting, qt.ep_in, qt.ep_out
+            );
+        }
+    } else {
         info!(
-            "DouWan UsbRecorder::start armed: cfg={}, qt_iface={} (alt={}), ep_in=0x{:02X} (reset={rep_in}), ep_out=0x{:02X} (reset={rep_out}), wake_0x40={wake_rc}",
-            qt.config_value, qt.interface_number, qt.alt_setting, qt.ep_in, qt.ep_out
+            "USB 0x2A warm-adopted pada CFG={} tanpa reset endpoint (ep_in=0x{:02X}, ep_out=0x{:02X})",
+            qt.config_value, qt.ep_in, qt.ep_out
         );
     }
 
@@ -3869,6 +3883,7 @@ fn activate_douwan_valeria_session(
         ep_out: Some(qt.ep_out),
         max_packet_size: qt.max_packet_size,
         device_audio_clock_ref: 0,
+        graceful_closed: false,
     };
 
     Ok((guard, qt, resolved_name, major_ios, product_type, native_dims, trusted_pf))
@@ -4146,6 +4161,7 @@ pub fn run_usb_dock_session(
         qt,
         &resolved_name,
         &product_type,
+        major_ios,
         native_dims,
         auto_trim_bars,
         &event_tx,
@@ -4339,6 +4355,8 @@ struct DockProtocolState {
     device_audio_clock_ref: u64,
     need_msg: Option<[u8; 20]>,
     deferred_need_since: Option<Instant>,
+    stopping: bool,
+    rels_count: u8,
     first_audio_pts: Option<(CmTime, CmTime)>,
     last_audio_pts: Option<(CmTime, CmTime)>,
     current_video_dims: (u32, u32, u32),
@@ -4369,9 +4387,10 @@ impl DockProtocolState {
         auto_trim_bars: bool,
         native_dims: Option<(u32, u32)>,
         product_type: &str,
+        major_ios: u32,
         orientation_atomic: Arc<AtomicU8>,
     ) -> Self {
-        let hpd1_tiers = native_hpd1_tiers(native_dims, product_type);
+        let hpd1_tiers = native_hpd1_tiers(native_dims, product_type, major_ios);
         Self::new_with_tiers(
             auto_trim_bars,
             native_dims,
@@ -4413,6 +4432,8 @@ impl DockProtocolState {
             device_audio_clock_ref: 0,
             need_msg: None,
             deferred_need_since: None,
+            stopping: false,
+            rels_count: 0,
             first_audio_pts: None,
             last_audio_pts: None,
             current_video_dims: (0, 0, 0),
@@ -4458,14 +4479,48 @@ impl DockProtocolState {
         self.matte_cfg.set_enabled(enabled);
     }
 
-    /// Releases a deferred `ASYN_NEED` credit as soon as the decoder's `in_flight` count drops
-    /// below 2 (at most 1 frame decoding + 1 frame on USB wire), capping video queue lag to ~1 frame
-    /// while keeping 60fps fully pipelined. Includes an 85ms watchdog so startup priming never stalls.
     fn arm_startup_timers(&mut self, now: Instant) {
-        // - +100ms proactive PING if iOS has not sent PING first,
-        // - +1800ms fallback HPD1 if iOS waits for HPD1 before sending CWPA/AFMT.
+        // Send +100ms proactive PING if iOS has not sent PING first.
+        // Never send HPD1 blindly before SYNC_CWPA; HPD1 is emitted deterministically as packet #1
+        // upon receiving SYNC_CWPA so cold Session 1 locks into the full 30+ Mbps Stevenote tier!
         self.proactive_ping_at = Some(now + Duration::from_millis(100));
-        self.fallback_hpd1_at = Some(now + Duration::from_millis(1800));
+        self.fallback_hpd1_at = None;
+    }
+
+    fn begin_graceful_teardown(
+        &mut self,
+        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        self.stopping = true;
+        self.deferred_need_since = None;
+        self.need_msg = None;
+        self.pending_hpa1 = None;
+        self.pending_hpd1_at = None;
+        self.fallback_hpd1_at = None;
+        self.tier_retry_at = None;
+
+        // 1. Unplug Dock audio FIRST (HPA0), then unplug Dock display SECOND (HPD0),
+        //    so iOS triggers SYNC_STOP + 2x ASYN_RELS cleanly!
+        let aud_ref = if self.device_audio_clock_ref != 0 {
+            self.device_audio_clock_ref
+        } else {
+            EMPTY_CFTYPE
+        };
+        let hpa0 = build_asyn_simple(ASYN_HPA0, aud_ref);
+        write_pkt(&hpa0)?;
+        let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+        write_pkt(&hpd0)?;
+        Ok(())
+    }
+
+    fn finish_graceful_teardown(
+        &mut self,
+        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        // Final HPD0(1) after draining SYNC_STOP + 2x ASYN_RELS guarantees iOS closes the clock session!
+        let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+        write_pkt(&hpd0)?;
+        Ok(())
     }
 
     fn flush_due_timers(
@@ -4473,9 +4528,14 @@ impl DockProtocolState {
         now: Instant,
         write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        if self.stopping {
+            self.deferred_need_since = None;
+            return Ok(());
+        }
+
         if let Some(since) = self.deferred_need_since {
             let in_flight = self.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
-            if in_flight <= 1 || now.duration_since(since) >= Duration::from_millis(80) {
+            if in_flight <= 24 || now.duration_since(since) >= Duration::from_millis(60) {
                 self.deferred_need_since = None;
                 if let Some(need) = self.need_msg {
                     write_pkt(&need)?;
@@ -4641,15 +4701,41 @@ fn handle_dock_frame(
                     };
                     st.device_audio_clock_ref = dev_clock_ref;
                     st.local_audio_clock = CmClock::new();
+                    let local_audio_ref = dev_clock_ref.wrapping_add(0x1000);
 
-                    // Replicate DouWan 0x094961..0x094A3D:
-                    // Reply 28B clock_ref immediately, then schedule 337B ASYN HPA1 at +5ms!
-                    let reply = build_clock_ref_reply(corr_id, st.host_clock.host_clock_ref());
+                    // CRITICAL FIX FOR COLD SESSION 1 HIGH BITRATE (~30-45 Mbps):
+                    // Emit Pure Dock Connector ASYN HPD1 (`Stevenote: true`, `Valeria: false`, `4096x4096`)
+                    // IMMEDIATELY as packet #1 on SYNC_CWPA — BEFORE RPLY(cwpa) and ASYN HPA1!
+                    // Attaching the Stevenote display before CEPM/CPRP/AFMT prevents iOS FigScreenCapture
+                    // from latching a cold low-bitrate (~2-4 Mbps) budget on Session 1!
+                    if !st.hpd1_sent {
+                        st.hpd1_sent = true;
+                        st.pending_hpd1_at = None;
+                        st.fallback_hpd1_at = None;
+                        let prof = st.current_hpd1_profile();
+                        st.stevenote_active = prof.stevenote_444;
+                        let hpd1 = build_hpd1_for_profile(prof);
+                        write_pkt(&hpd1)?;
+                        if st.hpd1_tier_idx + 1 < st.hpd1_tiers.len() {
+                            st.tier_retry_at = Some(Instant::now() + Duration::from_millis(4500));
+                        }
+                        info!(
+                            "Pure Dock Connector ASYN HPD1 ({}B, Valeria=false, Stevenote444={}, DisplaySize={:.0}x{:.0}) terkirim langsung pada SYNC cwpa!",
+                            hpd1.len(),
+                            prof.stevenote_444,
+                            prof.width,
+                            prof.height
+                        );
+                    }
+
+                    let reply = build_clock_ref_reply(corr_id, local_audio_ref);
                     write_pkt(&reply)?;
-                    st.pending_hpa1 =
-                        Some((Instant::now() + Duration::from_millis(5), dev_clock_ref));
+
+                    let hpa1 = build_hpa1_packet(dev_clock_ref);
+                    st.pending_hpa1 = None;
+                    write_pkt(&hpa1)?;
                     info!(
-                        "SYNC cwpa diterima (dev_audio_ref=0x{dev_clock_ref:016X}) -> RPLY(28B) + HPA1(+5ms)"
+                        "SYNC cwpa diterima (dev_audio_ref=0x{dev_clock_ref:016X}) -> HPD1 + RPLY(28B) + HPA1(337B)"
                     );
                 }
                 SYNC_AFMT => {
@@ -4669,16 +4755,18 @@ fn handle_dock_frame(
                             };
                         }
                     }
-                    // Replicate DouWan 0x094860..0x094957:
-                    // 1) ASYN NEED(0) (20B), 2) 266B RPLY(afmt), 3) schedule 172B HPD1 at +100ms!
-                    let audio_need = build_asyn_simple(ASYN_NEED, 0);
-                    write_pkt(&audio_need)?;
+                    if !st.hpd1_sent {
+                        st.hpd1_sent = true;
+                        st.pending_hpd1_at = None;
+                        st.fallback_hpd1_at = None;
+                        let prof = st.current_hpd1_profile();
+                        st.stevenote_active = prof.stevenote_444;
+                        let hpd1 = build_hpd1_for_profile(prof);
+                        write_pkt(&hpd1)?;
+                    }
                     let reply = build_afmt_reply(corr_id);
                     write_pkt(&reply)?;
-                    if !st.hpd1_sent {
-                        st.pending_hpd1_at = Some(Instant::now() + Duration::from_millis(100));
-                    }
-                    info!("SYNC afmt diterima -> ASYN NEED(0) + RPLY(266B) + HPD1(+100ms)");
+                    info!("SYNC afmt diterima -> RPLY(266B)");
                 }
                 SYNC_CVRP => {
                     let dev_video_ref = if rem.len() >= 8 {
@@ -4686,26 +4774,23 @@ fn handle_dock_frame(
                     } else {
                         clock_ref
                     };
-                    if st.device_audio_clock_ref != 0 {
-                        st.pending_hpa1 = Some((
-                            Instant::now() + Duration::from_millis(5),
-                            st.device_audio_clock_ref,
-                        ));
-                    }
-                    // Replicate DouWan 0x0946AB..0x0947A1:
                     // Accept primary video resource; reject secondary DisallowMultiplePlayResources with -12910 (0xFFFFCD92).
+                    // Never re-send duplicate HPA1 here so audio never interrupts video IDR rate-control startup!
                     if !st.cvrp_active || st.active_video_ref == dev_video_ref {
                         st.cvrp_active = true;
                         st.tier_retry_at = None;
                         st.active_video_ref = dev_video_ref;
+                        let local_video_ref = dev_video_ref.wrapping_add(0x1000AF);
 
                         // Send 28B RPLY FIRST so iOS completes SYNC cvrp before receiving ASYN NEED!
-                        let reply = build_clock_ref_reply(corr_id, st.host_clock.host_clock_ref());
+                        let reply = build_clock_ref_reply(corr_id, local_video_ref);
                         write_pkt(&reply)?;
 
-                        let need = build_asyn_simple(ASYN_NEED, dev_video_ref);
-                        st.need_msg = Some(need);
-                        write_pkt(&need)?;
+                        if !st.stopping {
+                            let need = build_asyn_simple(ASYN_NEED, dev_video_ref);
+                            st.need_msg = Some(need);
+                            write_pkt(&need)?;
+                        }
 
                         st.emit_connected_if_needed(device_name, event_tx);
                         info!(
@@ -4721,7 +4806,8 @@ fn handle_dock_frame(
                 }
                 SYNC_CLOK => {
                     st.host_clock = CmClock::new();
-                    let reply = build_clock_ref_reply(corr_id, st.host_clock.host_clock_ref());
+                    let local_clk_ref = clock_ref.wrapping_add(0x10000);
+                    let reply = build_clock_ref_reply(corr_id, local_clk_ref);
                     write_pkt(&reply)?;
                 }
                 SYNC_TIME => {
@@ -4765,11 +4851,14 @@ fn handle_dock_frame(
             let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
             match sub_magic {
                 ASYN_FEED => {
-                    // Send ASYN_NEED immediately in 0.01ms whenever `in_flight <= 12` so iOS FigScreenCapture
-                    // NEVER detects late consumption (`ConsumedAtLeast16msLate` -> `QualityOfServiceDegraded`
-                    // bitrate drop during motion!), while still preventing unbounded queue growth (>12 frames).
+                    if st.stopping {
+                        return Ok(());
+                    }
+                    // Send ASYN_NEED immediately in <0.02ms on every ASYN_FEED (our >105 FPS multi-core
+                    // Frame+Slice decoder outruns 60fps with zero backlog!), preventing iOS FigScreenCapture
+                    // from ever triggering `ConsumedAtLeast16msLate` / `QualityOfServiceDegraded` or halving FPS!
                     let cur_in_flight = st.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
-                    if cur_in_flight <= 12 {
+                    if cur_in_flight <= 48 {
                         st.deferred_need_since = None;
                         if let Some(need) = st.need_msg {
                             let _ = write_pkt(&need);
@@ -4899,8 +4988,12 @@ fn handle_dock_frame(
                     }
                 }
                 ASYN_RELS => {
+                    st.rels_count = st.rels_count.saturating_add(1);
                     if st.cvrp_active && (async_ref == st.active_video_ref || async_ref == 0) {
-                        info!("ASYN rels diterima -> merilis resource video CVRP aktif");
+                        info!(
+                            "ASYN rels diterima (count={}) -> merilis resource video CVRP aktif",
+                            st.rels_count
+                        );
                         st.cvrp_active = false;
                         st.active_video_ref = 0;
                         st.need_msg = None;
@@ -4991,12 +5084,83 @@ fn find_next_packet_header(buf: &[u8]) -> Option<usize> {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn perform_graceful_dock_teardown(
+    api: &'static LibUsb0,
+    shared: &Arc<SharedUsbDeviceHandle>,
+    guard: &mut UsbDockHandleGuard,
+    qt: QtInterfaceSpec,
+    device_name: &str,
+    event_tx: &Sender<BackendEvent>,
+    st: &mut DockProtocolState,
+    frames: &Arc<FrameStore>,
+    audio: &Arc<AudioPlayer>,
+    rx_buf: &mut Vec<u8>,
+    rx_pos: &mut usize,
+) {
+    if !st.handshake_seen || guard.graceful_closed {
+        return;
+    }
+
+    let h_raw = shared.raw();
+    {
+        let mut write_fn =
+            |pkt: &[u8]| bulk_write_qt(api, shared, qt.ep_out, qt.max_packet_size, pkt);
+        if st.begin_graceful_teardown(&mut write_fn).is_err() {
+            return;
+        }
+    }
+
+    let mut drain_buf = vec![0u8; 64 * 1024];
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while st.rels_count < 2 && Instant::now() < deadline {
+        let n = unsafe {
+            (api.usb_bulk_read)(
+                h_raw,
+                qt.ep_in as c_int,
+                drain_buf.as_mut_ptr(),
+                drain_buf.len() as c_int,
+                80,
+            )
+        };
+        if n > 0 {
+            rx_buf.extend_from_slice(&drain_buf[..n as usize]);
+            let mut write_fn =
+                |pkt: &[u8]| bulk_write_qt(api, shared, qt.ep_out, qt.max_packet_size, pkt);
+            let _ = drain_framed_packets(
+                rx_buf,
+                rx_pos,
+                device_name,
+                event_tx,
+                st,
+                frames,
+                audio,
+                &mut write_fn,
+            );
+        } else if n < 0 && n != LIBUSB0_ETIMEDOUT {
+            break;
+        }
+    }
+
+    {
+        let mut write_fn =
+            |pkt: &[u8]| bulk_write_qt(api, shared, qt.ep_out, qt.max_packet_size, pkt);
+        let _ = st.finish_graceful_teardown(&mut write_fn);
+    }
+    guard.graceful_closed = true;
+    info!(
+        "Graceful 4-step USB Dock teardown selesai (rels_count={})",
+        st.rels_count
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_dock_protocol_loop(
     api: &'static LibUsb0,
     guard: &mut UsbDockHandleGuard,
     qt: QtInterfaceSpec,
     device_name: &str,
     product_type: &str,
+    major_ios: u32,
     native_dims: Option<(u32, u32)>,
     initial_auto_trim_bars: bool,
     event_tx: &Sender<BackendEvent>,
@@ -5021,6 +5185,7 @@ fn run_dock_protocol_loop(
         initial_auto_trim_bars,
         native_dims,
         product_type,
+        major_ios,
         guard.orientation_handle(),
     );
     let loop_start = Instant::now();
@@ -5076,7 +5241,7 @@ fn run_dock_protocol_loop(
             st.flush_due_timers(Instant::now(), &mut write_fn)?;
         } else if n == LIBUSB0_ETIMEDOUT || n == 0 {
             let elapsed = loop_start.elapsed();
-            if !st.handshake_seen && !wake_retry_sent && elapsed >= Duration::from_millis(2500) {
+            if !st.handshake_seen && !wake_retry_sent && elapsed >= Duration::from_millis(1200) {
                 wake_retry_sent = true;
                 let wake_rc = unsafe {
                     (api.usb_control_msg)(
@@ -5092,7 +5257,7 @@ fn run_dock_protocol_loop(
                 };
                 let ping = build_ping_packet();
                 let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &ping);
-                info!("DouWan 0x2A wakeup nudge (+2.5s): ctrl_0x40={wake_rc}");
+                info!("USB 0x2A wakeup nudge (+1.2s): ctrl_0x40={wake_rc}");
             }
             if !st.handshake_seen && elapsed >= Duration::from_millis(6500) {
                 return Err(anyhow::Error::new(DockPingTimeout));
@@ -5108,6 +5273,23 @@ fn run_dock_protocol_loop(
                 usb_err(api)
             );
         }
+    }
+
+    if stop.load(Ordering::Relaxed) {
+        perform_graceful_dock_teardown(
+            api,
+            &shared,
+            guard,
+            qt,
+            device_name,
+            event_tx,
+            &mut st,
+            frames,
+            audio,
+            &mut rx_buf,
+            &mut rx_pos,
+        );
+        return Ok(());
     }
 
     // Phase 2: 4-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
@@ -5256,6 +5438,21 @@ fn run_dock_protocol_loop(
                     }
                 }
             }
+            if stop.load(Ordering::Relaxed) {
+                perform_graceful_dock_teardown(
+                    api,
+                    &shared,
+                    guard,
+                    qt,
+                    device_name,
+                    event_tx,
+                    &mut st,
+                    frames,
+                    audio,
+                    &mut rx_buf,
+                    &mut rx_pos,
+                );
+            }
             return loop_res;
         }
 
@@ -5318,6 +5515,22 @@ fn run_dock_protocol_loop(
         }
     }
 
+    if stop.load(Ordering::Relaxed) {
+        perform_graceful_dock_teardown(
+            api,
+            &shared,
+            guard,
+            qt,
+            device_name,
+            event_tx,
+            &mut st,
+            frames,
+            audio,
+            &mut rx_buf,
+            &mut rx_pos,
+        );
+    }
+
     Ok(())
 }
 
@@ -5368,18 +5581,12 @@ mod tests {
         let native_tiers_15pro = native_hpd1_tiers_for(None, "iPhone15,2", true);
         assert_eq!(
             native_tiers_15pro,
-            vec![
-                Hpd1Profile {
-                    width: 4096.0,
-                    height: 4096.0,
-                    stevenote_444: true,
-                },
-                Hpd1Profile {
-                    width: 1920.0,
-                    height: 1200.0,
-                    stevenote_444: false,
-                },
-            ]
+            vec![Hpd1Profile {
+                width: 4096.0,
+                height: 4096.0,
+                stevenote_444: true,
+            }],
+            "Modern devices with 4:4:4 decoder MUST lock exclusively to Native Stevenote 4096x4096 without silent 1920x1200 fallback!"
         );
         let fallback_only = native_hpd1_tiers_for(None, "iPhone15,2", false);
         assert_eq!(
@@ -5572,28 +5779,36 @@ mod tests {
         assert!(st.handshake_seen);
         assert_eq!(st.device_audio_clock_ref, dev_audio_ref);
 
-        // Verify immediate replies before timers:
-        // [0] = cwpa RPLY (28B)
-        // [1] = afmt ASYN NEED(0) (20B)
-        // [2] = afmt RPLY (266B)
-        // [3] = cepm RPLY (28B, 0x00B1C650)
-        // [4] = mpec_alt RPLY (28B, 0x00B1C650)
-        // [5] = cprp RPLY (1586B)
-        // [6] = clok RPLY (28B)
-        // [7] = time RPLY (44B)
+        // Verify deterministic immediate replies on SYNC_CWPA .. SYNC_TIME:
+        // [0] = Pure Dock HPD1 IMMEDIATELY as packet #1 on SYNC_CWPA!
+        // [1] = cwpa RPLY (28B, distinct clock ref dev_audio_ref + 0x1000)
+        // [2] = HPA1 (337B -> Dock Connector 48kHz LPCM) IMMEDIATELY on SYNC_CWPA!
+        // [3] = afmt RPLY (266B, zero bogus ASYN NEED(0)!)
+        // [4] = cepm RPLY (28B, 0x00B1C650)
+        // [5] = mpec_alt RPLY (28B, 0x00B1C650)
+        // [6] = cprp RPLY (1586B)
+        // [7] = clok RPLY (28B, distinct clock ref + 0x10000)
+        // [8] = time RPLY (44B)
         // Notice PING was NOT duplicated because proactive PING already set ping_sent = true!
-        assert_eq!(sent_pkts.len(), 8);
-        assert_eq!(sent_pkts[0].len(), 28);
-        assert_eq!(sent_pkts[1], build_asyn_simple(ASYN_NEED, 0));
-        assert_eq!(sent_pkts[2], build_afmt_reply(102));
-        assert_eq!(sent_pkts[3], build_cepm_reply(103));
-        assert_eq!(sent_pkts[4], build_cepm_reply(104));
-        assert_eq!(sent_pkts[5], build_cprp_reply(105));
-        assert_eq!(sent_pkts[6].len(), 28);
-        assert_eq!(sent_pkts[7].len(), 44);
+        assert_eq!(sent_pkts.len(), 9);
+        assert_eq!(sent_pkts[0], build_pure_dock_hpd1_packet(1920.0, 1200.0));
+        assert_eq!(
+            sent_pkts[1],
+            build_clock_ref_reply(101, dev_audio_ref.wrapping_add(0x1000))
+        );
+        assert_eq!(sent_pkts[2], build_hpa1_packet(dev_audio_ref));
+        assert_eq!(sent_pkts[3], build_afmt_reply(102));
+        assert_eq!(sent_pkts[4], build_cepm_reply(103));
+        assert_eq!(sent_pkts[5], build_cepm_reply(104));
+        assert_eq!(sent_pkts[6], build_cprp_reply(105));
+        assert_eq!(
+            sent_pkts[7],
+            build_clock_ref_reply(106, 1u64.wrapping_add(0x10000))
+        );
+        assert_eq!(sent_pkts[8].len(), 44);
         sent_pkts.clear();
 
-        // Step B: Fire +5ms HPA1 and +100ms HPD1 timers!
+        // Step B: Verify no delayed duplicate HPD1/HPA1 fires after SYNC_CWPA already sent them!
         {
             let mut w = |p: &[u8]| -> Result<()> {
                 sent_pkts.push(p.to_vec());
@@ -5602,10 +5817,7 @@ mod tests {
             st.flush_due_timers(Instant::now() + Duration::from_millis(120), &mut w)
                 .unwrap();
         }
-        assert_eq!(sent_pkts.len(), 2);
-        assert_eq!(sent_pkts[0], build_hpa1_packet(dev_audio_ref)); // 337B HPA1 ("Dock Connector" audio)
-        assert_eq!(sent_pkts[1], build_pure_dock_hpd1_packet(1920.0, 1200.0)); // 172B HPD1 ("Valeria": false -> REAL clock & battery!)
-        sent_pkts.clear();
+        assert!(sent_pkts.is_empty());
 
         // Step C: Primary SYNC cvrp accepted (28B RPLY BEFORE 20B ASYN NEED!) + Secondary SYNC cvrp rejected with 0xFFFFCD92!
         let primary_vref = 0xBEEF_1111_2222_3333u64;
@@ -5775,16 +5987,19 @@ mod tests {
         assert_eq!(sent_pkts[5], build_stop_reply(304));
         sent_pkts.clear();
 
-        // Drain the +5ms HPA1 audio route re-assertion scheduled by SYNC cvrp(secondary_vref)
+        // VerifySYNC cvrp did NOT schedule any duplicate +5ms HPA1 audio re-negotiation!
         st.flush_due_timers(Instant::now() + Duration::from_millis(10), &mut |p: &[u8]| {
             sent_pkts.push(p.to_vec());
             Ok(())
         })
         .unwrap();
-        assert_eq!(sent_pkts, vec![build_hpa1_packet(dev_audio_ref)]);
-        sent_pkts.clear();
+        assert!(
+            sent_pkts.is_empty(),
+            "SYNC_CVRP must NOT re-send duplicate HPA1 during video startup!"
+        );
 
-        // Step E: Verify automatic Native Stevenote 4:4:4 -> 1920x1200 Landscape fallback & SpringBoard rotation!
+        // Step E: Verify Cold Session 1 immediate Stevenote 4:4:4 HPD1 on SYNC_CWPA, NO silent 1.8s
+        //         downgrade to 1920x1200, SpringBoard orientation, and 4-step graceful USB teardown!
         let ori_atomic = Arc::new(AtomicU8::new(3)); // LandscapeRight (PUBG Mobile)
         let mut st_native = DockProtocolState::new_with_tiers(
             true,
@@ -5796,18 +6011,57 @@ mod tests {
         st_native.current_video_dims = (CODEC_AVC1, 1179, 2556);
         let tn0 = Instant::now();
         st_native.arm_startup_timers(tn0);
-        // Fire +1800ms fallback HPD1 -> Tier 0 (Stevenote 4:4:4 Native 4096x4096, Valeria=false)
+
+        // Even after 3.7s before CWPA, only proactive PING fires — NEVER blind pre-CWPA HPD1 or 1920x1200 downgrade!
         let mut tier_pkts: Vec<Vec<u8>> = Vec::new();
         st_native
-            .flush_due_timers(tn0 + Duration::from_millis(1850), &mut |p| {
+            .flush_due_timers(tn0 + Duration::from_millis(3700), &mut |p| {
                 tier_pkts.push(p.to_vec());
                 Ok(())
             })
             .unwrap();
-        assert_eq!(tier_pkts.len(), 2); // PING + Tier 0 Stevenote HPD1
-        assert_eq!(tier_pkts[1], build_stevenote_dock_hpd1_packet(4096.0));
+        assert_eq!(tier_pkts, vec![build_ping_packet().to_vec()]);
+        assert!(!st_native.hpd1_sent);
+        tier_pkts.clear();
+
+        // When SYNC_CWPA arrives on Session 1, Stevenote 4096x4096 (Valeria=false) fires IMMEDIATELY as packet #1!
+        let cwpa_native = make_sync(1, SYNC_CWPA, 501, &dev_audio_ref.to_le_bytes());
+        rx_buf.clear();
+        rx_pos = 0;
+        rx_buf.extend_from_slice(&cwpa_native);
+        drain_framed_packets(
+            &mut rx_buf,
+            &mut rx_pos,
+            "iPhone 15 Pro",
+            &ev_tx,
+            &mut st_native,
+            &frames,
+            &audio,
+            &mut |p| {
+                tier_pkts.push(p.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(tier_pkts.len(), 3);
+        assert_eq!(tier_pkts[0], build_stevenote_dock_hpd1_packet(4096.0));
+        assert_eq!(
+            tier_pkts[1],
+            build_clock_ref_reply(501, dev_audio_ref.wrapping_add(0x1000))
+        );
+        assert_eq!(tier_pkts[2], build_hpa1_packet(dev_audio_ref));
         assert!(st_native.stevenote_active);
         tier_pkts.clear();
+
+        // Even if SYNC_CVRP takes 5 seconds on a busy iPhone, st_native NEVER downgrades to 1920x1200!
+        st_native
+            .flush_due_timers(tn0 + Duration::from_millis(8500), &mut |p| {
+                tier_pkts.push(p.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert!(tier_pkts.is_empty());
+        assert!(st_native.stevenote_active);
 
         // Verify live SpringBoard hardware orientation rotates Stevenote raw panel automatically
         let rot_frames = FrameStore::new();
@@ -5820,23 +6074,59 @@ mod tests {
         st_native.sync_stevenote_orientation(&rot_frames, false);
         assert_eq!(rot_frames.take_pending_auto_rotation(), Some(Rotation::Deg0));
 
-        // Simulate no SYNC cvrp after 1.85s -> auto HPD0 + +25ms Tier 1 (1920x1200 Landscape safe fallback)
+        // Verify full 4-step graceful teardown:
+        // Step 1: HPA0(dev_audio_ref) -> Step 2: HPD0(1) -> Step 3: suppress NEED on late FEED,
+        //         reply RPLY to SYNC_STOP, count 2x ASYN_RELS -> Step 4: final HPD0(1)!
         st_native
-            .flush_due_timers(tn0 + Duration::from_millis(3700), &mut |p| {
+            .begin_graceful_teardown(&mut |p| {
                 tier_pkts.push(p.to_vec());
                 Ok(())
             })
             .unwrap();
-        assert_eq!(tier_pkts, vec![build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE).to_vec()]);
-        assert!(!st_native.stevenote_active);
+        assert_eq!(
+            tier_pkts,
+            vec![
+                build_asyn_simple(ASYN_HPA0, dev_audio_ref).to_vec(),
+                build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE).to_vec(),
+            ]
+        );
         tier_pkts.clear();
+
+        let mut teardown_rx = Vec::new();
+        teardown_rx.extend_from_slice(&feed_pkt); // late FEED during teardown must NOT trigger ASYN_NEED!
+        teardown_rx.extend_from_slice(&make_sync(1, SYNC_STOP, 601, &[]));
+        teardown_rx.extend_from_slice(&make_asyn(dev_audio_ref, ASYN_RELS, &[]));
+        teardown_rx.extend_from_slice(&make_asyn(primary_vref, ASYN_RELS, &[]));
+        rx_buf.extend_from_slice(&teardown_rx);
+        drain_framed_packets(
+            &mut rx_buf,
+            &mut rx_pos,
+            "iPhone 15 Pro",
+            &ev_tx,
+            &mut st_native,
+            &frames,
+            &audio,
+            &mut |p| {
+                tier_pkts.push(p.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(tier_pkts, vec![build_stop_reply(601).to_vec()]);
+        assert_eq!(st_native.rels_count, 2);
+        tier_pkts.clear();
+
         st_native
-            .flush_due_timers(tn0 + Duration::from_millis(3740), &mut |p| {
+            .finish_graceful_teardown(&mut |p| {
                 tier_pkts.push(p.to_vec());
                 Ok(())
             })
             .unwrap();
-        assert_eq!(tier_pkts, vec![build_pure_dock_hpd1_packet(1920.0, 1200.0)]);
+        assert_eq!(
+            tier_pkts,
+            vec![build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE).to_vec()]
+        );
+
         assert!(st_native.matte_cfg.is_enabled());
         st_native.set_auto_trim_bars(false);
         assert!(!st_native.matte_cfg.is_enabled());

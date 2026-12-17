@@ -1106,7 +1106,7 @@ impl HevcPipeDecoder {
                 "pipe:1",
             ]
         } else {
-            info!("Using zero-swscale low-delay CPU {codec_label} -> Y4M decoder (60fps Native Retina mode)");
+            info!("Using zero-swscale multi-core Frame+Slice CPU {codec_label} -> Y4M decoder (60fps Native Retina mode)");
             vec![
                 "-hide_banner",
                 "-loglevel",
@@ -1118,11 +1118,9 @@ impl HevcPipeDecoder {
                 "-analyzeduration",
                 "0",
                 "-threads",
-                "8",
+                "4",
                 "-thread_type",
-                "slice",
-                "-flags",
-                "+low_delay",
+                "frame+slice",
                 "-f",
                 fmt_arg,
                 "-i",
@@ -1478,6 +1476,11 @@ impl HevcPipeDecoder {
     #[allow(dead_code)]
     pub fn push_nal_reliable(&mut self, annex_b: Vec<u8>) -> Result<()> {
         self.push_nal_nonblocking(annex_b, true, &[])
+    }
+
+    #[allow(dead_code)]
+    pub fn close_input(&mut self) {
+        self.nal_tx.take();
     }
 }
 
@@ -2354,7 +2357,14 @@ mod tests {
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        // Close stdin pipe at EOF so FFmpeg's 4-thread frame-threading pipeline flushes the final 3 frames
+        dec.close_input();
+        let drain_until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while (frames.stats().frames_received as usize) < total_send
+            && std::time::Instant::now() < drain_until
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         let st = frames.stats();
         latencies_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());

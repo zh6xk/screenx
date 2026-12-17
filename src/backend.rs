@@ -65,9 +65,10 @@ fn spawn_usb_dock_worker(
     event_tx: Sender<BackendEvent>,
     stop: Arc<AtomicBool>,
     busy_flag: Arc<AtomicBool>,
-) {
-    busy_flag.store(true, Ordering::Relaxed);
-    std::thread::Builder::new()
+) -> Option<std::thread::JoinHandle<()>> {
+    busy_flag.store(true, Ordering::SeqCst);
+    let worker_busy = Arc::clone(&busy_flag);
+    let jh = std::thread::Builder::new()
         .name("usb-dock-session".into())
         .spawn(move || {
             match run_usb_dock_session(
@@ -92,9 +93,13 @@ fn spawn_usb_dock_worker(
                     let _ = event_tx.send(BackendEvent::Disconnected);
                 }
             }
-            busy_flag.store(false, Ordering::Relaxed);
+            worker_busy.store(false, Ordering::SeqCst);
         })
         .ok();
+    if jh.is_none() {
+        busy_flag.store(false, Ordering::SeqCst);
+    }
+    jh
 }
 
 /// Runs automatic zero-reboot Composite Parent driver installation for `pid` in a blocking task.
@@ -283,13 +288,21 @@ async fn backend_loop(
 
     let mut active_stop: Option<Arc<AtomicBool>> = None;
     let mut active_input_tx: Option<Sender<InputCommand>> = None;
+    let mut active_usb_join: Option<std::thread::JoinHandle<()>> = None;
     let mut dock_auto_trim_bars: bool = initial_dock_auto_trim_bars;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 BackendCommand::ConnectUsb(udid) => {
-                    stop_active(&mut active_stop, &mut active_input_tx, &frames);
+                    stop_active(
+                        &mut active_stop,
+                        &mut active_input_tx,
+                        &mut active_usb_join,
+                        &usb_session_busy,
+                        &frames,
+                    )
+                    .await;
                     let dev_name = known_names
                         .lock()
                         .get(&udid)
@@ -300,7 +313,7 @@ async fn backend_loop(
                     active_stop = Some(Arc::clone(&stop));
                     active_input_tx = Some(in_tx);
 
-                    spawn_usb_dock_worker(
+                    active_usb_join = spawn_usb_dock_worker(
                         udid,
                         dev_name,
                         dock_auto_trim_bars,
@@ -327,8 +340,14 @@ async fn backend_loop(
                     }
                 }
                 BackendCommand::Disconnect => {
-                    usb_session_busy.store(false, Ordering::Relaxed);
-                    stop_active(&mut active_stop, &mut active_input_tx, &frames);
+                    stop_active(
+                        &mut active_stop,
+                        &mut active_input_tx,
+                        &mut active_usb_join,
+                        &usb_session_busy,
+                        &frames,
+                    )
+                    .await;
                     audio.flush();
                     let _ = event_tx.send(BackendEvent::Disconnected);
                     frames.request_repaint();
@@ -365,14 +384,23 @@ fn spawn_airplay(
     });
 }
 
-fn stop_active(
+async fn stop_active(
     active_stop: &mut Option<Arc<AtomicBool>>,
     active_input_tx: &mut Option<Sender<InputCommand>>,
+    active_usb_join: &mut Option<std::thread::JoinHandle<()>>,
+    usb_session_busy: &Arc<AtomicBool>,
     frames: &Arc<FrameStore>,
 ) {
     if let Some(flag) = active_stop.take() {
-        flag.store(true, Ordering::Relaxed);
+        flag.store(true, Ordering::SeqCst);
     }
     *active_input_tx = None;
+    if let Some(jh) = active_usb_join.take() {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = jh.join();
+        })
+        .await;
+    }
+    usb_session_busy.store(false, Ordering::SeqCst);
     frames.clear();
 }

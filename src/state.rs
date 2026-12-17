@@ -1,9 +1,58 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
+
+/// Monotonic Windows QPC tick timestamp (10 MHz on Windows 10/11) used for sub-millisecond
+/// hardware VBlank synchronization and jitter-free frame pacing.
+#[inline]
+pub fn qpc_now_ticks() -> i64 {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        }
+        let mut t: i64 = 0;
+        unsafe {
+            let _ = QueryPerformanceCounter(&mut t);
+        }
+        t
+    }
+    #[cfg(not(windows))]
+    {
+        use std::sync::OnceLock;
+        static ORIGIN: OnceLock<Instant> = OnceLock::new();
+        let o = ORIGIN.get_or_init(Instant::now);
+        o.elapsed().as_nanos() as i64 / 100
+    }
+}
+
+/// Windows QPC frequency in ticks per second.
+#[inline]
+pub fn qpc_frequency() -> i64 {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        static FREQ: OnceLock<i64> = OnceLock::new();
+        *FREQ.get_or_init(|| {
+            unsafe extern "system" {
+                fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+            }
+            let mut f: i64 = 10_000_000;
+            unsafe {
+                let _ = QueryPerformanceFrequency(&mut f);
+            }
+            f.max(1)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        10_000_000
+    }
+}
 
 /// Planar / Semi-Planar YUV chroma layout uploaded directly to the Direct3D 9 / OpenGL GPU shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +187,8 @@ struct AutoRotationState {
 pub struct FrameStore {
     latest: Mutex<Option<Arc<VideoFrame>>>,
     latest_yuv: Mutex<Option<Arc<YuvVideoFrame>>>,
+    yuv_pacing_queue: Mutex<VecDeque<(Arc<YuvVideoFrame>, i64)>>,
+    smooth_vsync_enabled: AtomicBool,
     image_pool: Mutex<Vec<egui::ColorImage>>,
     yuv_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     render_wake: Arc<(Mutex<u64>, Condvar)>,
@@ -175,6 +226,8 @@ impl FrameStore {
         Arc::new(Self {
             latest: Mutex::new(None),
             latest_yuv: Mutex::new(None),
+            yuv_pacing_queue: Mutex::new(VecDeque::with_capacity(4)),
+            smooth_vsync_enabled: AtomicBool::new(true),
             image_pool: Mutex::new(Vec::with_capacity(4)),
             yuv_pool: Arc::new(Mutex::new(Vec::with_capacity(6))),
             render_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
@@ -202,6 +255,27 @@ impl FrameStore {
 
     pub fn set_native_stage_active(&self, active: bool) {
         self.native_stage_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn set_smooth_vsync_enabled(&self, enabled: bool) {
+        let prev = self.smooth_vsync_enabled.swap(enabled, Ordering::Relaxed);
+        if prev && !enabled {
+            self.yuv_pacing_queue.lock().clear();
+        }
+    }
+
+    /// Pops the next queued YUV frame for Native VSync pacing along with its arrival QPC tick
+    /// and the number of frames still waiting behind it.
+    pub fn pop_paced_yuv(&self) -> Option<(Arc<YuvVideoFrame>, i64, usize)> {
+        let mut q = self.yuv_pacing_queue.lock();
+        let (frame, arrival_qpc) = q.pop_front()?;
+        let remaining = q.len();
+        Some((frame, arrival_qpc, remaining))
+    }
+
+    /// Returns how many frames are currently buffered in the Native VSync micro-jitter queue.
+    pub fn paced_yuv_len(&self) -> usize {
+        self.yuv_pacing_queue.lock().len()
     }
 
     pub fn is_native_stage_active(&self) -> bool {
@@ -362,6 +436,16 @@ impl FrameStore {
             }
         }
 
+        if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
+            let now_qpc = qpc_now_ticks();
+            let mut q = self.yuv_pacing_queue.lock();
+            // Hard cap at 3 frames so micro-jitter absorption can NEVER build runaway latency.
+            while q.len() >= 3 {
+                q.pop_front();
+            }
+            q.push_back((Arc::clone(&arc_yuv), now_qpc));
+        }
+
         let _prev_yuv = self.latest_yuv.lock().replace(arc_yuv);
 
         // Wake the dedicated Direct3D 9 / OpenGL render thread immediately!
@@ -426,6 +510,7 @@ impl FrameStore {
     pub fn clear(&self) {
         *self.latest.lock() = None;
         *self.latest_yuv.lock() = None;
+        self.yuv_pacing_queue.lock().clear();
         self.image_pool.lock().clear();
         self.yuv_pool.lock().clear();
         *self.auto_rot.lock() = AutoRotationState::default();
@@ -716,6 +801,40 @@ impl VideoColorSpace {
     pub const ALL: [Self; 2] = [Self::Bt601, Self::Bt709];
 }
 
+/// Native Hardware VSync & frame pacing mode for the GPU video stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VSyncMode {
+    /// Hardware VBlank Clock (`DwmGetCompositionTimingInfo`) + Adaptive PLL micro-jitter pacer
+    /// + Triple-Buffered Flip Model `Present(1)` for silk-smooth cadence (exact 2-3-2-3 on 144Hz,
+    /// 1-1-1-1 on 60Hz, 2-2-2-2 on 120Hz).
+    #[default]
+    NativeSmooth,
+    /// Immediate latest-frame presentation synced directly to hardware VSync (`Present(1)`).
+    LowLatency,
+    /// Zero VSync wait (`DXGI_PRESENT_ALLOW_TEARING` / `INTERVAL_IMMEDIATE` / `wglSwapIntervalEXT(0)`).
+    Off,
+}
+
+impl VSyncMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NativeSmooth => "Native VSync",
+            Self::LowLatency => "VSync (Low Lat)",
+            Self::Off => "Off (Zero Wait)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::NativeSmooth => "VSync",
+            Self::LowLatency => "VSync-LL",
+            Self::Off => "NoVSync",
+        }
+    }
+
+    pub const ALL: [Self; 3] = [Self::NativeSmooth, Self::LowLatency, Self::Off];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplaySettings {
     pub dark_mode: bool,
@@ -737,6 +856,8 @@ pub struct DisplaySettings {
     pub render_engine: VideoRenderEngine,
     #[serde(default)]
     pub color_space: VideoColorSpace,
+    #[serde(default)]
+    pub vsync_mode: VSyncMode,
     #[serde(default = "default_true")]
     pub anti_aliasing: bool,
 }
@@ -758,6 +879,7 @@ impl Default for DisplaySettings {
             hw_decoder: HwDecoderMode::Auto,
             render_engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
+            vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
         }
     }

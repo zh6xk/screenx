@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::state::{
-    FrameStore, Rotation, VideoColorSpace, VideoFrame, VideoRenderEngine, YuvChromaLayout,
-    YuvVideoFrame,
+    FrameStore, Rotation, VSyncMode, VideoColorSpace, VideoFrame, VideoRenderEngine,
+    YuvChromaLayout, YuvVideoFrame, qpc_frequency, qpc_now_ticks,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct StageConfig {
     pub parent_maximized_or_fullscreen: bool,
     pub engine: VideoRenderEngine,
     pub color_space: VideoColorSpace,
+    pub vsync_mode: VSyncMode,
     pub anti_aliasing: bool,
     pub rotation: Rotation,
 }
@@ -38,9 +39,144 @@ impl Default for StageConfig {
             parent_maximized_or_fullscreen: false,
             engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
+            vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
             rotation: Rotation::Deg0,
         }
+    }
+}
+
+/// Hardware display VBlank grid snapshot queried from Windows DWM (`DwmGetCompositionTimingInfo`).
+#[derive(Debug, Clone, Copy)]
+pub struct VBlankClock {
+    /// Last hardware VBlank timestamp in QPC ticks.
+    pub qpc_vblank: i64,
+    /// Exact hardware display refresh period in QPC ticks (e.g. `69_444` @ 10MHz = 144 Hz,
+    /// `166_667` = 60 Hz, `83_333` = 120 Hz).
+    pub qpc_refresh: i64,
+}
+
+/// Adaptive Phase-Locked Loop (PLL) + Hardware VBlank Quantizer for silky-smooth Native VSync.
+///
+/// Absorbs USB bulk & H.264 decode arrival jitter (~2–4 ms) with a sub-frame (~7.5 ms) cushion and
+/// snaps every presentation strictly onto the monitor's real hardware VBlank grid:
+/// - 60 Hz monitor + 60 fps iPhone  -> exact `1-1-1-1` VBlanks (zero 33 ms micro-freezes)
+/// - 120 Hz monitor + 60 fps iPhone -> exact `2-2-2-2` VBlanks
+/// - 144 Hz monitor + 60 fps iPhone -> exact `2-3-2-3-2` VBlanks (zero 1-tick / 4-tick judder)
+pub struct NativeVSyncPacer {
+    qpc_freq: i64,
+    ema_interval_qpc: f64,
+    last_arrival_qpc: i64,
+    next_target_qpc: i64,
+    last_scheduled_vblank: i64,
+}
+
+impl NativeVSyncPacer {
+    pub fn new(qpc_freq: i64) -> Self {
+        let f = qpc_freq.max(1);
+        Self {
+            qpc_freq: f,
+            ema_interval_qpc: (f as f64) / 60.0,
+            last_arrival_qpc: 0,
+            next_target_qpc: 0,
+            last_scheduled_vblank: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.last_arrival_qpc = 0;
+        self.next_target_qpc = 0;
+        self.last_scheduled_vblank = 0;
+    }
+
+    /// Computes `(wake_qpc, target_vblank_qpc)` for a frame that arrived at `arrival_qpc`.
+    /// `wake_qpc` is placed `1.8 ms` before `target_vblank_qpc` so GPU YUV upload + Catmull-Rom
+    /// draw finishes right before scanout and `Present(1)` flips cleanly on `target_vblank_qpc`.
+    pub fn schedule_frame(
+        &mut self,
+        arrival_qpc: i64,
+        now_qpc: i64,
+        remaining_in_queue: usize,
+        vblank: VBlankClock,
+    ) -> (i64, i64) {
+        let ticks_per_ms = (self.qpc_freq as f64) / 1000.0;
+        let refresh = vblank.qpc_refresh.max((ticks_per_ms * 2.0) as i64);
+
+        if self.last_arrival_qpc > 0 {
+            let dt = arrival_qpc - self.last_arrival_qpc;
+            let min_dt = (4.0 * ticks_per_ms) as i64;
+            let max_dt = (50.0 * ticks_per_ms) as i64;
+            if dt >= min_dt && dt <= max_dt {
+                self.ema_interval_qpc = self.ema_interval_qpc * 0.90 + (dt as f64) * 0.10;
+                // Gentle crystal-rate attraction toward canonical iOS cadences (120 / 60 / 30 Hz)
+                for hz in [120.0_f64, 60.0, 30.0] {
+                    let canon = (self.qpc_freq as f64) / hz;
+                    if ((self.ema_interval_qpc - canon) / canon).abs() < 0.035 {
+                        self.ema_interval_qpc = self.ema_interval_qpc * 0.75 + canon * 0.25;
+                        break;
+                    }
+                }
+            }
+        }
+        self.last_arrival_qpc = arrival_qpc;
+
+        let interval = self.ema_interval_qpc.max(4.0 * ticks_per_ms);
+        // Cushion = half a monitor refresh (max round-down shift) + 5.0 ms USB/decode jitter & GPU upload margin.
+        // At 144 Hz: ~8.5 ms (~0.5 frame); at 120 Hz: ~9.2 ms; at 60 Hz: ~13.3 ms (< 1 frame).
+        let cushion = (0.5 * (refresh as f64) + 5.0 * ticks_per_ms)
+            .clamp(7.0 * ticks_per_ms, 13.5 * ticks_per_ms);
+        let max_gap = (2.5 * interval) as i64;
+
+        let is_discontinuity = self.next_target_qpc == 0
+            || self.last_scheduled_vblank == 0
+            || (now_qpc - self.last_scheduled_vblank) > max_gap
+            || (self.next_target_qpc - now_qpc).abs() > max_gap;
+
+        if is_discontinuity {
+            // Cold start or resume from static screen -> zero artificial delay on the very first frame!
+            self.next_target_qpc = arrival_qpc + cushion.round() as i64;
+            let k = ((now_qpc - vblank.qpc_vblank) as f64 / refresh as f64).ceil() as i64;
+            let first_vb = vblank.qpc_vblank + k * refresh;
+            self.last_scheduled_vblank = first_vb;
+            return (now_qpc, first_vb);
+        }
+
+        // Advance ideal continuous presentation clock by one exact source frame interval.
+        self.next_target_qpc += interval.round() as i64;
+
+        // PLL drift & queue-depth servo: eliminates iPhone-vs-PC crystal drift while preventing
+        // USB arrival jitter from leaking into the VBlank cadence.
+        let ideal_from_arrival = arrival_qpc + cushion.round() as i64;
+        let err = ideal_from_arrival - self.next_target_qpc;
+        if remaining_in_queue >= 2 {
+            let catchup = (err as f64 * 0.35).round() as i64;
+            self.next_target_qpc = (self.next_target_qpc + catchup).min(now_qpc);
+        } else {
+            let max_nudge = 0.35 * ticks_per_ms;
+            let nudge = (err as f64 * 0.05).clamp(-max_nudge, max_nudge);
+            self.next_target_qpc += nudge.round() as i64;
+        }
+
+        // Hard latency ceiling: never schedule more than 1.25 frames ahead of current time.
+        let max_future = now_qpc + (1.25 * interval) as i64;
+        if self.next_target_qpc > max_future {
+            self.next_target_qpc = max_future;
+        }
+
+        // Quantize continuous presentation target onto the exact hardware VBlank grid.
+        let k = ((self.next_target_qpc - vblank.qpc_vblank) as f64 / refresh as f64).round() as i64;
+        let mut target_vblank = vblank.qpc_vblank + k * refresh;
+        // Physical causality: never target a VBlank already in the past or <= previous frame's VBlank!
+        while target_vblank < now_qpc || target_vblank <= self.last_scheduled_vblank {
+            target_vblank += refresh;
+        }
+        self.last_scheduled_vblank = target_vblank;
+
+        // Wake 1.8 ms before target hardware VBlank so GPU upload + HLSL 5.0 draw completes
+        // right before scanout and Present(1) flips cleanly on `target_vblank`.
+        let lead = (1.8 * ticks_per_ms) as i64;
+        let wake_qpc = (target_vblank - lead).max(now_qpc).min(target_vblank);
+        (wake_qpc, target_vblank)
     }
 }
 
@@ -183,6 +319,9 @@ impl VideoStageController {
         self.shared
             .frames
             .set_native_stage_active(cfg.visible);
+        self.shared
+            .frames
+            .set_smooth_vsync_enabled(cfg.vsync_mode == VSyncMode::NativeSmooth);
 
         if cfg != self.last_sent {
             self.last_sent = cfg;
@@ -688,11 +827,187 @@ mod win32_stage {
         }
     }
 
+    /// RAII guard enabling 1 ms Windows system timer resolution (`winmm!timeBeginPeriod`)
+    /// and Windows MMCSS (`avrt!AvSetMmThreadCharacteristicsW("Games")`) so Windows DWM & CPU
+    /// scheduling never preempt the Native VSync presentation thread.
+    struct MmcssAndTimerGuard {
+        _winmm: Option<libloading::Library>,
+        time_end_period: Option<unsafe extern "system" fn(u32) -> u32>,
+        _avrt: Option<libloading::Library>,
+        av_revert: Option<unsafe extern "system" fn(isize) -> i32>,
+        mmcss_handle: isize,
+    }
+
+    impl MmcssAndTimerGuard {
+        fn enter() -> Self {
+            let mut winmm_lib = None;
+            let mut time_end = None;
+            if let Ok(lib) = unsafe { libloading::Library::new("winmm.dll") } {
+                unsafe {
+                    if let (Ok(begin_fn), Ok(end_fn)) = (
+                        lib.get::<unsafe extern "system" fn(u32) -> u32>(b"timeBeginPeriod\0"),
+                        lib.get::<unsafe extern "system" fn(u32) -> u32>(b"timeEndPeriod\0"),
+                    ) {
+                        if begin_fn(1) == 0 {
+                            time_end = Some(*end_fn);
+                        }
+                    }
+                }
+                winmm_lib = Some(lib);
+            }
+
+            let mut avrt_lib = None;
+            let mut av_revert = None;
+            let mut mmcss_handle: isize = 0;
+            if let Ok(lib) = unsafe { libloading::Library::new("avrt.dll") } {
+                unsafe {
+                    if let (Ok(set_fn), Ok(rev_fn)) = (
+                        lib.get::<unsafe extern "system" fn(*const u16, *mut u32) -> isize>(
+                            b"AvSetMmThreadCharacteristicsW\0",
+                        ),
+                        lib.get::<unsafe extern "system" fn(isize) -> i32>(
+                            b"AvRevertMmThreadCharacteristics\0",
+                        ),
+                    ) {
+                        let task_name: Vec<u16> = "Games\0".encode_utf16().collect();
+                        let mut task_idx: u32 = 0;
+                        let h = set_fn(task_name.as_ptr(), &mut task_idx);
+                        if h != 0 {
+                            mmcss_handle = h;
+                            av_revert = Some(*rev_fn);
+                        }
+                    }
+                }
+                avrt_lib = Some(lib);
+            }
+
+            Self {
+                _winmm: winmm_lib,
+                time_end_period: time_end,
+                _avrt: avrt_lib,
+                av_revert,
+                mmcss_handle,
+            }
+        }
+    }
+
+    impl Drop for MmcssAndTimerGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.mmcss_handle != 0
+                    && let Some(rev) = self.av_revert
+                {
+                    let _ = rev(self.mmcss_handle);
+                }
+                if let Some(end) = self.time_end_period {
+                    let _ = end(1);
+                }
+            }
+        }
+    }
+
+    /// Sub-millisecond Windows 10/11 High-Resolution Waitable Timer (`~0.5 ms` wakeup precision).
+    struct HiResSleeper {
+        handle: Option<windows::Win32::Foundation::HANDLE>,
+        qpc_freq: i64,
+    }
+
+    impl HiResSleeper {
+        fn new(qpc_freq: i64) -> Self {
+            use windows::Win32::System::Threading::{
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
+            };
+            use windows::core::PCWSTR;
+            const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+                .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS))
+                .ok()
+            };
+            Self {
+                handle,
+                qpc_freq: qpc_freq.max(1),
+            }
+        }
+
+        fn sleep_until_qpc(&self, target_qpc: i64, stop: &AtomicBool) {
+            use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let now = qpc_now_ticks();
+            let rem_ticks = target_qpc - now;
+            if rem_ticks <= 0 {
+                return;
+            }
+            // Convert QPC ticks to 100-ns relative units (clamped to <= 25 ms so we never stall)
+            let wait_100ns = ((rem_ticks as i128 * 10_000_000) / self.qpc_freq as i128)
+                .clamp(1, 250_000) as i64;
+            if let Some(h) = self.handle {
+                let due: i64 = -wait_100ns;
+                unsafe {
+                    if SetWaitableTimer(h, &due, 0, None, None, false).is_ok() {
+                        let _ = WaitForSingleObject(h, 30);
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_micros((wait_100ns / 10).max(100) as u64));
+        }
+    }
+
+    impl Drop for HiResSleeper {
+        fn drop(&mut self) {
+            if let Some(h) = self.handle.take() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    /// Reads the live hardware display VBlank clock from Windows DWM (`DwmGetCompositionTimingInfo`).
+    fn query_dwm_vblank_clock(qpc_freq: i64) -> VBlankClock {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+        let mut info = DWM_TIMING_INFO {
+            cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info).is_ok() } {
+            let mut period = info.qpcRefreshPeriod as i64;
+            if period <= 0 && info.rateRefresh.uiNumerator > 0 {
+                period = ((qpc_freq as i128 * info.rateRefresh.uiDenominator as i128)
+                    / info.rateRefresh.uiNumerator as i128) as i64;
+            }
+            if period > 0 && info.qpcVBlank > 0 {
+                return VBlankClock {
+                    qpc_vblank: info.qpcVBlank as i64,
+                    qpc_refresh: period,
+                };
+            }
+        }
+        VBlankClock {
+            qpc_vblank: qpc_now_ticks(),
+            qpc_refresh: (qpc_freq / 60).max(1),
+        }
+    }
+
     pub fn run_stage_thread(shared: Arc<StageShared>) {
-        // THREAD_PRIORITY_ABOVE_NORMAL (1) for rock-steady 60fps VSync pacing.
+        // THREAD_PRIORITY_ABOVE_NORMAL (1) + Windows MMCSS ("Games") + 1 ms system timer resolution
+        // for rock-steady hardware VBlank pacing.
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), 1);
         }
+        let _mmcss_guard = MmcssAndTimerGuard::enter();
+        let qpc_freq = qpc_frequency();
+        let hi_res_sleeper = HiResSleeper::new(qpc_freq);
+        let mut vsync_pacer = NativeVSyncPacer::new(qpc_freq);
 
         let wake = shared.frames.render_wake_handle();
         let mut seen_wake: u64 = 0;
@@ -828,16 +1143,18 @@ mod win32_stage {
                             match created {
                                 Ok(b) => {
                                     info!(
-                                        "ScreenX native video stage active: {} ({}x{}, {})",
+                                        "ScreenX native video stage active: {} ({}x{}, {}, {})",
                                         b.engine().label(),
                                         cfg.w,
                                         cfg.h,
+                                        cfg.vsync_mode.label(),
                                         cfg.color_space.label()
                                     );
                                     backend = Some(b);
                                     last_rendered_seq = 0;
                                     last_rendered_cfg = None;
                                     consecutive_render_errs = 0;
+                                    vsync_pacer.reset();
                                 }
                                 Err(e) => {
                                     warn!("Failed to create native video stage renderer: {e:#}");
@@ -890,9 +1207,44 @@ mod win32_stage {
                 && let Some(ref mut b) = backend
             {
                 let cfg_changed = last_rendered_cfg != Some(cfg);
-                if let Some(yf) = shared.frames.latest_yuv() {
+                if cfg_changed
+                    && last_rendered_cfg.is_some_and(|prev| prev.vsync_mode != cfg.vsync_mode)
+                {
+                    vsync_pacer.reset();
+                }
+
+                // In Native VSync (Smooth) mode, pull frames from the 3-slot micro-jitter FIFO
+                // and lock presentation onto the monitor's exact hardware VBlank grid.
+                let next_yuv = if cfg.vsync_mode == VSyncMode::NativeSmooth {
+                    if let Some((yf, arrival_qpc, remaining)) = shared.frames.pop_paced_yuv() {
+                        Some((yf, Some((arrival_qpc, remaining))))
+                    } else if cfg_changed {
+                        shared.frames.latest_yuv().map(|yf| (yf, None))
+                    } else {
+                        None
+                    }
+                } else {
+                    shared.frames.latest_yuv().map(|yf| (yf, None))
+                };
+
+                if let Some((yf, paced_meta)) = next_yuv {
                     let yseq = yf.seq;
                     if yseq != last_rendered_seq || cfg_changed {
+                        if let Some((arrival_qpc, remaining)) = paced_meta {
+                            let now_qpc = qpc_now_ticks();
+                            let vblank = query_dwm_vblank_clock(qpc_freq);
+                            let (wake_qpc, _target_vb) = vsync_pacer.schedule_frame(
+                                arrival_qpc,
+                                now_qpc,
+                                remaining,
+                                vblank,
+                            );
+                            if wake_qpc > now_qpc {
+                                hi_res_sleeper.sleep_until_qpc(wake_qpc, &shared.stop);
+                                pump_messages();
+                            }
+                        }
+
                         match b.render_yuv_arc(yf, &cfg) {
                             Ok(()) => {
                                 last_rendered_seq = yseq;
@@ -934,11 +1286,15 @@ mod win32_stage {
             if reset_backend {
                 backend = None;
                 consecutive_render_errs = 0;
+                vsync_pacer.reset();
             }
 
             pump_messages();
 
-            if !presented {
+            let has_more_paced = cfg.visible
+                && cfg.vsync_mode == VSyncMode::NativeSmooth
+                && shared.frames.paced_yuv_len() > 0;
+            if !presented && !has_more_paced {
                 let (lock, cv) = &*wake;
                 let mut g = lock.lock();
                 if *g == seen_wake && !shared.stop.load(Ordering::Acquire) {
@@ -987,10 +1343,12 @@ pub mod d3d11_backend {
         DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::{
-        DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter,
-        IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+        DXGI_PRESENT_ALLOW_TEARING, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter, IDXGIDevice1, IDXGIFactory2,
+        IDXGIFactory5, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChainMedia,
     };
     use windows::Win32::System::Threading::WaitForSingleObject;
     use windows::core::{BOOL, Interface, PCSTR};
@@ -1154,6 +1512,9 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
         rast_state: ID3D11RasterizerState,
         waitable_obj: Option<HANDLE>,
         swap_flags: u32,
+        buffer_count: u32,
+        allow_tearing: bool,
+        drr_applied_mode: Option<bool>,
         bb_w: u32,
         bb_h: u32,
         tex_y: D3d11PlaneTex,
@@ -1236,23 +1597,46 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                     .GetParent()
                     .map_err(|e| anyhow!("IDXGIAdapter::GetParent(IDXGIFactory2) failed: {e}"))?;
 
+                // Query Windows 10/11 DXGI tearing support so VSync Off uses true zero-wait
+                // `DXGI_PRESENT_ALLOW_TEARING` without ever recreating the swapchain!
+                let mut allow_tearing = false;
+                if let Ok(f5) = factory.cast::<IDXGIFactory5>() {
+                    let mut tearing_flag: BOOL = BOOL(0);
+                    if f5
+                        .CheckFeatureSupport(
+                            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                            (&mut tearing_flag as *mut BOOL).cast(),
+                            std::mem::size_of::<BOOL>() as u32,
+                        )
+                        .is_ok()
+                        && tearing_flag.as_bool()
+                    {
+                        allow_tearing = true;
+                    }
+                }
+
                 let hwnd_w = HWND(hwnd as *mut c_void);
+                let f_wait = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+                let f_tear = if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                };
+                // Prefer Triple-Buffered Flip Model (`BufferCount = 3`) so DWM scanout release
+                // never stalls the next GPU upload during Native VSync!
                 let try_configs = [
-                    (
-                        DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-                    ),
-                    (
-                        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-                    ),
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 0u32),
-                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 0u32),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait | f_tear),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait | f_tear),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait),
+                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 3u32, f_wait),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, 0u32),
+                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, 0u32),
                 ];
 
-                let mut swap_chain_opt: Option<(IDXGISwapChain1, u32)> = None;
+                let mut swap_chain_opt: Option<(IDXGISwapChain1, u32, u32)> = None;
                 let mut last_err = String::new();
-                for (swap_effect, flags) in try_configs {
+                for (swap_effect, buf_count, flags) in try_configs {
                     let desc = DXGI_SWAP_CHAIN_DESC1 {
                         Width: bw,
                         Height: bh,
@@ -1263,7 +1647,7 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                             Quality: 0,
                         },
                         BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                        BufferCount: 2,
+                        BufferCount: buf_count,
                         Scaling: DXGI_SCALING_STRETCH,
                         SwapEffect: swap_effect,
                         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -1271,7 +1655,7 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                     };
                     match factory.CreateSwapChainForHwnd(&device, hwnd_w, &desc, None, None) {
                         Ok(sc) => {
-                            swap_chain_opt = Some((sc, flags));
+                            swap_chain_opt = Some((sc, buf_count, flags));
                             break;
                         }
                         Err(e) => {
@@ -1279,8 +1663,10 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                         }
                     }
                 }
-                let (swap_chain, swap_flags) = swap_chain_opt
+                let (swap_chain, buffer_count, swap_flags) = swap_chain_opt
                     .ok_or_else(|| anyhow!("CreateSwapChainForHwnd (Flip Model) failed: {last_err}"))?;
+                let tearing_active =
+                    (swap_flags & (DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32)) != 0;
 
                 let _ = factory.MakeWindowAssociation(hwnd_w, DXGI_MWA_NO_ALT_ENTER);
 
@@ -1407,6 +1793,9 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                     rast_state,
                     waitable_obj,
                     swap_flags,
+                    buffer_count,
+                    allow_tearing: tearing_active,
+                    drr_applied_mode: None,
                     bb_w: bw,
                     bb_h: bh,
                     tex_y: D3d11PlaneTex::default(),
@@ -1445,7 +1834,7 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 self.rtv = None;
                 self.swap_chain
                     .ResizeBuffers(
-                        2,
+                        self.buffer_count,
                         tw,
                         th,
                         DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1630,13 +2019,67 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 self.context.PSSetShaderResources(0, Some(&[None, None, None]));
 
                 if do_present {
-                    let hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+                    self.sync_drr_present_duration(cfg.vsync_mode == VSyncMode::NativeSmooth);
+                    let hr = if cfg.vsync_mode == VSyncMode::Off {
+                        if self.allow_tearing {
+                            let r = self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                            if r.is_err() {
+                                self.swap_chain.Present(0, DXGI_PRESENT(0))
+                            } else {
+                                r
+                            }
+                        } else {
+                            self.swap_chain.Present(0, DXGI_PRESENT(0))
+                        }
+                    } else {
+                        self.swap_chain.Present(1, DXGI_PRESENT(0))
+                    };
                     if hr.is_err() {
                         bail!("D3D11 Present failed: 0x{:08X}", hr.0 as u32);
                     }
                 }
             }
             Ok(())
+        }
+
+        /// Requests exact integer 60 Hz / 120 Hz custom present duration on Windows 11 DRR/VRR
+        /// displays via `IDXGISwapChainMedia::SetPresentDuration` (safe no-op if panel doesn't support it).
+        fn sync_drr_present_duration(&mut self, enable_native_smooth: bool) {
+            if self.drr_applied_mode == Some(enable_native_smooth) {
+                return;
+            }
+            self.drr_applied_mode = Some(enable_native_smooth);
+            let Ok(media) = self.swap_chain.cast::<IDXGISwapChainMedia>() else {
+                return;
+            };
+            unsafe {
+                if !enable_native_smooth {
+                    let _ = media.SetPresentDuration(0);
+                    return;
+                }
+                // Try exact 120 Hz (83,333 * 100ns) first, then exact 60 Hz (166,667 * 100ns).
+                for desired in [83_333u32, 166_667u32] {
+                    let mut smaller: u32 = 0;
+                    let mut larger: u32 = 0;
+                    if media
+                        .CheckPresentDurationSupport(desired, &mut smaller, &mut larger)
+                        .is_ok()
+                    {
+                        let matched = if smaller > 0 && smaller.abs_diff(desired) <= 200 {
+                            Some(smaller)
+                        } else if larger > 0 && larger.abs_diff(desired) <= 200 {
+                            Some(larger)
+                        } else {
+                            None
+                        };
+                        if let Some(dur) = matched {
+                            let _ = media.SetPresentDuration(dur);
+                            debug!("DXGI DRR custom present duration active: {dur} (100ns)");
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         fn wait_frame_latency(&self) {
@@ -1858,7 +2301,18 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 let g = *base.add(off + 1);
                 let r = *base.add(off + 2);
                 self.context.Unmap(&staging, 0);
-                let hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+                let hr = if cfg.vsync_mode == VSyncMode::Off && self.allow_tearing {
+                    let r = self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                    if r.is_err() {
+                        self.swap_chain.Present(0, DXGI_PRESENT(0))
+                    } else {
+                        r
+                    }
+                } else if cfg.vsync_mode == VSyncMode::Off {
+                    self.swap_chain.Present(0, DXGI_PRESENT(0))
+                } else {
+                    self.swap_chain.Present(1, DXGI_PRESENT(0))
+                };
                 if hr.is_err() {
                     bail!("D3D11 test Present failed: 0x{:08X}", hr.0 as u32);
                 }
@@ -1910,6 +2364,7 @@ pub mod d3d9_backend {
     const D3DPRESENTFLAG_YUV_BT601: u32 = 0x0000_0080;
     const D3DPRESENTFLAG_YUV_BT709: u32 = 0x0000_0100;
     const D3DPRESENT_INTERVAL_ONE: u32 = 1;
+    const D3DPRESENT_INTERVAL_IMMEDIATE: u32 = 0x8000_0000;
 
     const D3DCLEAR_TARGET: u32 = 1;
     const D3DPT_TRIANGLESTRIP: u32 = 5;
@@ -2075,6 +2530,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
         bb_w: u32,
         bb_h: u32,
         bb_cs: VideoColorSpace,
+        bb_vsync: bool,
         tex_y: DynamicTex,
         tex_u: DynamicTex,
         tex_v: DynamicTex,
@@ -2087,6 +2543,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             w: u32,
             h: u32,
             cs: VideoColorSpace,
+            vsync_on: bool,
         ) -> D3dPresentParameters {
             let cs_flag = match cs {
                 VideoColorSpace::Bt601 => D3DPRESENTFLAG_YUV_BT601,
@@ -2106,7 +2563,11 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                 auto_depth_stencil_format: 0,
                 flags: D3DPRESENTFLAG_VIDEO | cs_flag,
                 full_screen_refresh_rate_in_hz: 0,
-                presentation_interval: D3DPRESENT_INTERVAL_ONE,
+                presentation_interval: if vsync_on {
+                    D3DPRESENT_INTERVAL_ONE
+                } else {
+                    D3DPRESENT_INTERVAL_IMMEDIATE
+                },
             }
         }
 
@@ -2142,7 +2603,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                 ) -> i32;
                 let create_dev: FnCreateDeviceEx = std::mem::transmute(vtable_slot(d3d9, 20));
 
-                let mut pp = Self::make_present_params(hwnd, w, h, cs);
+                let mut pp = Self::make_present_params(hwnd, w, h, cs, true);
                 let mut dev: *mut c_void = ptr::null_mut();
                 let mut hr_dev = create_dev(
                     d3d9,
@@ -2157,7 +2618,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                     &mut dev,
                 );
                 if hr_dev < 0 || dev.is_null() {
-                    pp = Self::make_present_params(hwnd, w, h, cs);
+                    pp = Self::make_present_params(hwnd, w, h, cs, true);
                     hr_dev = create_dev(
                         d3d9,
                         D3DADAPTER_DEFAULT,
@@ -2206,6 +2667,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                     bb_w: w.max(1),
                     bb_h: h.max(1),
                     bb_cs: cs,
+                    bb_vsync: true,
                     tex_y: DynamicTex::default(),
                     tex_u: DynamicTex::default(),
                     tex_v: DynamicTex::default(),
@@ -2308,16 +2770,28 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             self.tex_rgba.release();
         }
 
-        fn ensure_backbuffer(&mut self, w: u32, h: u32, cs: VideoColorSpace) -> Result<()> {
+        fn ensure_backbuffer(
+            &mut self,
+            w: u32,
+            h: u32,
+            cs: VideoColorSpace,
+            vsync_on: bool,
+        ) -> Result<()> {
             let tw = w.max(1);
             let th = h.max(1);
-            if self.bb_w == tw && self.bb_h == th && self.bb_cs == cs {
+            if self.bb_w == tw && self.bb_h == th && self.bb_cs == cs && self.bb_vsync == vsync_on {
                 return Ok(());
             }
-            self.reset_device(tw, th, cs)
+            self.reset_device(tw, th, cs, vsync_on)
         }
 
-        fn reset_device(&mut self, w: u32, h: u32, cs: VideoColorSpace) -> Result<()> {
+        fn reset_device(
+            &mut self,
+            w: u32,
+            h: u32,
+            cs: VideoColorSpace,
+            vsync_on: bool,
+        ) -> Result<()> {
             self.release_dynamic_textures();
             type FnResetEx = unsafe extern "system" fn(
                 *mut c_void,
@@ -2326,7 +2800,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             ) -> i32;
             unsafe {
                 let reset_ex: FnResetEx = std::mem::transmute(vtable_slot(self.dev, 132));
-                let mut pp = Self::make_present_params(self.hwnd, w, h, cs);
+                let mut pp = Self::make_present_params(self.hwnd, w, h, cs, vsync_on);
                 let hr = reset_ex(self.dev, &mut pp, ptr::null_mut());
                 if hr < 0 {
                     bail!("IDirect3DDevice9Ex::ResetEx failed: 0x{:08X}", hr as u32);
@@ -2335,6 +2809,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             self.bb_w = w.max(1);
             self.bb_h = h.max(1);
             self.bb_cs = cs;
+            self.bb_vsync = vsync_on;
             self.apply_fixed_render_states();
             Ok(())
         }
@@ -2555,7 +3030,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
 
                 let hr = present_ex(self.dev, ptr::null(), ptr::null(), 0, ptr::null(), 0);
                 if hr < 0 {
-                    let _ = self.reset_device(vp_w, vp_h, cfg.color_space);
+                    let _ = self.reset_device(
+                        vp_w,
+                        vp_h,
+                        cfg.color_space,
+                        cfg.vsync_mode != VSyncMode::Off,
+                    );
                     bail!("PresentEx returned 0x{:08X} (device reset)", hr as u32);
                 }
             }
@@ -2567,7 +3047,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             frame: Arc<YuvVideoFrame>,
             cfg: &StageConfig,
         ) -> Result<()> {
-            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
+            self.ensure_backbuffer(
+                cfg.w.max(1) as u32,
+                cfg.h.max(1) as u32,
+                cfg.color_space,
+                cfg.vsync_mode != VSyncMode::Off,
+            )?;
             let fw = frame.width;
             let fh = frame.height;
             let full_range = frame.full_range;
@@ -2636,7 +3121,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
 
         #[cfg(test)]
         pub fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
-            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
+            self.ensure_backbuffer(
+                cfg.w.max(1) as u32,
+                cfg.h.max(1) as u32,
+                cfg.color_space,
+                cfg.vsync_mode != VSyncMode::Off,
+            )?;
 
             let (y_plane, u_plane, v_plane) = frame.planes();
             let (cw, ch) = frame.layout.chroma_dims(frame.width, frame.height);
@@ -2705,7 +3195,12 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
         }
 
         pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
-            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
+            self.ensure_backbuffer(
+                cfg.w.max(1) as u32,
+                cfg.h.max(1) as u32,
+                cfg.color_space,
+                cfg.vsync_mode != VSyncMode::Off,
+            )?;
             Self::upload_plane(
                 self.dev,
                 &mut self.tex_rgba,
@@ -3032,6 +3527,8 @@ void main(void) {
         hglrc: isize,
         wgl_make_current: FnWglMakeCurrent,
         wgl_delete_context: FnWglDeleteContext,
+        wgl_swap_interval: Option<FnWglSwapIntervalEXT>,
+        last_vsync_on: bool,
         gl_viewport: FnGlViewport,
         gl_clear_color: FnGlClearColor,
         gl_clear: FnGlClear,
@@ -3125,12 +3622,15 @@ void main(void) {
                     }};
                 }
 
-                // Hardware VSync lock (`wglSwapIntervalEXT(1)`), matching DouWan
+                // Hardware VSync lock (`wglSwapIntervalEXT(1)`), toggleable live with VSyncMode
                 let swap_ext = wgl_get_proc(c"wglSwapIntervalEXT".as_ptr());
-                if !swap_ext.is_null() {
-                    let swap_interval: FnWglSwapIntervalEXT = std::mem::transmute(swap_ext);
-                    let _ = swap_interval(1);
-                }
+                let wgl_swap_interval: Option<FnWglSwapIntervalEXT> = if !swap_ext.is_null() {
+                    let f: FnWglSwapIntervalEXT = std::mem::transmute(swap_ext);
+                    let _ = f(1);
+                    Some(f)
+                } else {
+                    None
+                };
 
                 let gl_viewport: FnGlViewport = *gl_lib.get(b"glViewport\0")?;
                 let gl_clear_color: FnGlClearColor = *gl_lib.get(b"glClearColor\0")?;
@@ -3259,6 +3759,8 @@ void main(void) {
                     hglrc,
                     wgl_make_current,
                     wgl_delete_context,
+                    wgl_swap_interval,
+                    last_vsync_on: true,
                     gl_viewport,
                     gl_clear_color,
                     gl_clear,
@@ -3353,7 +3855,7 @@ void main(void) {
         }
 
         unsafe fn draw_ndc_quad_and_swap(
-            &self,
+            &mut self,
             src_w: usize,
             src_h: usize,
             cfg: &StageConfig,
@@ -3398,6 +3900,13 @@ void main(void) {
                     stride,
                     (2 * std::mem::size_of::<f32>()) as *const c_void,
                 );
+                if let Some(swap_fn) = self.wgl_swap_interval {
+                    let vsync_on = cfg.vsync_mode != VSyncMode::Off;
+                    if vsync_on != self.last_vsync_on {
+                        let _ = swap_fn(if vsync_on { 1 } else { 0 });
+                        self.last_vsync_on = vsync_on;
+                    }
+                }
                 (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
                 let _ = SwapBuffers(self.hdc);
             }
@@ -3705,6 +4214,7 @@ mod tests {
                 parent_maximized_or_fullscreen: false,
                 engine: VideoRenderEngine::Direct3D11,
                 color_space: VideoColorSpace::Bt601,
+                vsync_mode: VSyncMode::NativeSmooth,
                 anti_aliasing: true,
                 rotation: Rotation::Deg270,
             };
@@ -3718,10 +4228,11 @@ mod tests {
                 "D3D11 BT.601 Bicubic mismatch: got {px11_601:?}"
             );
 
-            // Live ResizeBuffers + switch to BT.709 + NV12 + Point filter (zero texture reallocation!)
+            // Live ResizeBuffers + switch to BT.709 + NV12 + Point filter + VSync Off (ALLOW_TEARING)
             cfg11.w = 640;
             cfg11.h = 360;
             cfg11.color_space = VideoColorSpace::Bt709;
+            cfg11.vsync_mode = VSyncMode::Off;
             cfg11.anti_aliasing = false;
             cfg11.rotation = Rotation::Deg0;
             let px11_709 = d3d11
@@ -3751,6 +4262,7 @@ mod tests {
                 parent_maximized_or_fullscreen: false,
                 engine: VideoRenderEngine::Direct3D9,
                 color_space: VideoColorSpace::Bt601,
+                vsync_mode: VSyncMode::NativeSmooth,
                 anti_aliasing: false,
                 rotation: Rotation::Deg270,
             };
@@ -3795,6 +4307,7 @@ mod tests {
                 parent_maximized_or_fullscreen: false,
                 engine: VideoRenderEngine::OpenGL,
                 color_space: VideoColorSpace::Bt601,
+                vsync_mode: VSyncMode::NativeSmooth,
                 anti_aliasing: false,
                 rotation: Rotation::Deg270,
             };
@@ -3822,5 +4335,65 @@ mod tests {
             );
         }
         win32_stage::destroy_test_hwnd(hwnd_gl);
+    }
+
+    #[test]
+    fn test_native_vsync_pacer_60hz_120hz_144hz_jitter_cadence() {
+        let qpc_freq: i64 = 10_000_000;
+        let ticks_per_ms = 10_000i64;
+        let src_period = (qpc_freq as f64) / 60.0; // 16.6667 ms iPhone 60 fps
+
+        // Deterministic ±3.0 ms synthetic USB bulk + decode jitter pattern
+        let jitter_ms: [f64; 10] = [0.0, 2.8, -2.5, 3.0, -2.9, 1.7, -1.9, 2.4, -2.6, 0.9];
+
+        for (refresh_hz, min_ticks, max_ticks) in [(60.0_f64, 1i64, 1i64), (120.0, 2, 2), (144.0, 2, 3)] {
+            let mut pacer = NativeVSyncPacer::new(qpc_freq);
+            let refresh_qpc = ((qpc_freq as f64) / refresh_hz).round() as i64;
+            let vblank_origin = 1_000_000i64;
+            let mut prev_vb = 0i64;
+            let mut deltas = Vec::new();
+
+            for i in 0..90usize {
+                let ideal = vblank_origin + ((i as f64) * src_period).round() as i64;
+                let jit = (jitter_ms[i % jitter_ms.len()] * ticks_per_ms as f64).round() as i64;
+                let arrival = ideal + jit;
+                let k_now = (arrival - vblank_origin).div_euclid(refresh_qpc);
+                let vb = VBlankClock {
+                    qpc_vblank: vblank_origin + k_now * refresh_qpc,
+                    qpc_refresh: refresh_qpc,
+                };
+                let (wake, target_vb) = pacer.schedule_frame(arrival, arrival, 0, vb);
+                // Lead time ensures we never wake past the target VBlank!
+                assert!(
+                    wake <= target_vb,
+                    "Refresh {refresh_hz}Hz frame {i}: wake ({wake}) > target_vb ({target_vb})"
+                );
+                if i >= 10 {
+                    let ticks = ((target_vb - prev_vb) as f64 / refresh_qpc as f64).round() as i64;
+                    deltas.push(ticks);
+                }
+                prev_vb = target_vb;
+            }
+
+            for (idx, &d) in deltas.iter().enumerate() {
+                assert!(
+                    (min_ticks..=max_ticks).contains(&d),
+                    "NativeVSyncPacer @ {refresh_hz}Hz broke cadence at sample {idx}: delta={d} VBlanks (expected {min_ticks}..={max_ticks}), sequence={:?}",
+                    &deltas[..deltas.len().min(20)]
+                );
+            }
+
+            // Verify static-screen resume hits 0 ms artificial wait on the very first new frame
+            let resume_now = prev_vb + 500 * ticks_per_ms;
+            let vb_resume = VBlankClock {
+                qpc_vblank: resume_now - refresh_qpc / 2,
+                qpc_refresh: refresh_qpc,
+            };
+            let (resume_wake, _) = pacer.schedule_frame(resume_now, resume_now, 0, vb_resume);
+            assert_eq!(
+                resume_wake, resume_now,
+                "Static screen resume must present immediately with 0 ms pacer wait!"
+            );
+        }
     }
 }

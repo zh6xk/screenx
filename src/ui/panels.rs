@@ -4,7 +4,8 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke
 
 use crate::ocr;
 use crate::state::{
-    DisplaySettings, GlassStyle, HwDecoderMode, OcrResult, VideoColorSpace, VideoRenderEngine,
+    DisplaySettings, GlassStyle, HwDecoderMode, OcrResult, VSyncMode, VideoColorSpace,
+    VideoRenderEngine,
 };
 use crate::ui::theme::{
     MacPalette, drawer_header, ink_pill_button, section_card, segment_button, semibold,
@@ -265,6 +266,27 @@ pub fn draw_display_drawer(
                         .show_ui(ui, |ui| {
                             for cs in VideoColorSpace::ALL {
                                 ui.selectable_value(&mut settings.color_space, cs, cs.label());
+                            }
+                        });
+                });
+
+                ui.add_space(tokens::space::XS);
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [110.0, 26.0],
+                        egui::Label::new(
+                            RichText::new("VSync")
+                                .size(tokens::text::CAPTION)
+                                .color(palette.text_secondary),
+                        ),
+                    );
+                    egui::ComboBox::from_id_salt("video-vsync-mode")
+                        .width(row_combo_w)
+                        .selected_text(settings.vsync_mode.label())
+                        .show_ui(ui, |ui| {
+                            for vm in VSyncMode::ALL {
+                                ui.selectable_value(&mut settings.vsync_mode, vm, vm.label());
                             }
                         });
                 });

@@ -1214,23 +1214,24 @@ impl ScreenXApp {
                         Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
                     };
                     let eng_lbl = self.settings.render_engine.short_label();
+                    let vs_lbl = self.settings.vsync_mode.short_label();
                     let cs_lbl = self.settings.color_space.label();
                     let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
                         if compact {
                             format!("{dev_title} • {disp_w}×{disp_h} • {:.0} fps", stats.fps)
                         } else if stats.bitrate_mbps > 0.1 {
                             format!(
-                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {:.1} Mbps  •  {eng_lbl} {cs_lbl}",
+                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {:.1} Mbps  •  {eng_lbl} {vs_lbl} {cs_lbl}",
                                 stats.fps, stats.bitrate_mbps
                             )
                         } else {
                             format!(
-                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {eng_lbl} {cs_lbl}",
+                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {eng_lbl} {vs_lbl} {cs_lbl}",
                                 stats.fps
                             )
                         }
                     } else {
-                        format!("{dev_title}  •  {eng_lbl}")
+                        format!("{dev_title}  •  {eng_lbl} {vs_lbl}")
                     };
                     ui.label(semibold(info_str, 11.5, Color32::from_gray(236)));
 
@@ -1538,6 +1539,7 @@ impl ScreenXApp {
             parent_maximized_or_fullscreen: self.is_maximized || self.is_fullscreen,
             engine: self.settings.render_engine,
             color_space: self.settings.color_space,
+            vsync_mode: self.settings.vsync_mode,
             anti_aliasing: self.settings.anti_aliasing,
             rotation: self.settings.rotation,
         };
@@ -1899,6 +1901,7 @@ impl eframe::App for ScreenXApp {
         // Synchronize the native Direct3D 9 / OpenGL child HWND after layout is finalized
         self.pending_stage_cfg.engine = self.settings.render_engine;
         self.pending_stage_cfg.color_space = self.settings.color_space;
+        self.pending_stage_cfg.vsync_mode = self.settings.vsync_mode;
         self.pending_stage_cfg.anti_aliasing = self.settings.anti_aliasing;
         self.pending_stage_cfg.rotation = self.settings.rotation;
         if let Some(ref mut vs) = self.video_stage {

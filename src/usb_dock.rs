@@ -20,10 +20,11 @@ use tracing::{debug, info, warn};
 
 use crate::audio::AudioPlayer;
 use crate::state::{
-    BackendEvent, ConnectionTransport, DiscoveredDevice, DockStatusBarMode, FrameStore,
-    InputCommand, Rotation,
+    BackendEvent, ConnectionTransport, DiscoveredDevice, FrameStore, InputCommand, Rotation,
 };
-use crate::video::{DockMatteConfig, H264Decoder, HevcPipeDecoder};
+use crate::video::{
+    DockMatteConfig, H264Decoder, HevcPipeDecoder, native_resolution_for_product_type,
+};
 
 // ============================================================================
 // libusb-win32 (libusb0.dll) Exact 1-Byte-Packed ABI (from lusb0_usb.h)
@@ -197,62 +198,78 @@ pub(crate) struct LibUsb0 {
 unsafe impl Send for LibUsb0 {}
 unsafe impl Sync for LibUsb0 {}
 
-static LIBUSB0: OnceLock<std::result::Result<LibUsb0, String>> = OnceLock::new();
+static LIBUSB0: OnceLock<LibUsb0> = OnceLock::new();
+static LIBUSB0_INIT_LOCK: Mutex<()> = Mutex::new(());
 pub(crate) static LIBUSB0_SCAN_LOCK: Mutex<()> = Mutex::new(());
 static DOCK_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
-    match LIBUSB0.get_or_init(|| unsafe {
-        let lib = libloading::Library::new("libusb0.dll").map_err(|e| {
-            format!(
-                "libusb0.dll tidak ditemukan ({e}). Pastikan filter driver libusb-win32 terpasang untuk iPhone."
-            )
-        })?;
-        let usb_init: FnUsbInit = *lib.get(b"usb_init\0").map_err(|e| e.to_string())?;
+    if let Some(api) = LIBUSB0.get() {
+        return Ok(api);
+    }
+    let _init_guard = LIBUSB0_INIT_LOCK.lock().unwrap();
+    if let Some(api) = LIBUSB0.get() {
+        return Ok(api);
+    }
+    let loaded = unsafe {
+        let lib = libloading::Library::new("libusb0.dll")
+            .or_else(|e| {
+                if let Some(local_dll) = crate::usb_driver::ensure_local_libusb0_dll() {
+                    libloading::Library::new(&local_dll).map_err(|_| e)
+                } else {
+                    Err(e)
+                }
+            })
+            .map_err(|e| {
+                anyhow!(
+                    "libusb0.dll tidak ditemukan ({e}). Driver USB Dock Connector sedang disiapkan."
+                )
+            })?;
+        let usb_init: FnUsbInit = *lib.get(b"usb_init\0").map_err(|e| anyhow!("{e}"))?;
         let usb_find_busses: FnUsbFindBusses =
-            *lib.get(b"usb_find_busses\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_find_busses\0").map_err(|e| anyhow!("{e}"))?;
         let usb_find_devices: FnUsbFindDevices =
-            *lib.get(b"usb_find_devices\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_find_devices\0").map_err(|e| anyhow!("{e}"))?;
         let usb_get_busses: FnUsbGetBusses =
-            *lib.get(b"usb_get_busses\0").map_err(|e| e.to_string())?;
-        let usb_open: FnUsbOpen = *lib.get(b"usb_open\0").map_err(|e| e.to_string())?;
-        let usb_close: FnUsbClose = *lib.get(b"usb_close\0").map_err(|e| e.to_string())?;
-        let usb_reset: FnUsbReset = *lib.get(b"usb_reset\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_get_busses\0").map_err(|e| anyhow!("{e}"))?;
+        let usb_open: FnUsbOpen = *lib.get(b"usb_open\0").map_err(|e| anyhow!("{e}"))?;
+        let usb_close: FnUsbClose = *lib.get(b"usb_close\0").map_err(|e| anyhow!("{e}"))?;
+        let usb_reset: FnUsbReset = *lib.get(b"usb_reset\0").map_err(|e| anyhow!("{e}"))?;
         let usb_get_string_simple: FnUsbGetStringSimple = *lib
             .get(b"usb_get_string_simple\0")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| anyhow!("{e}"))?;
         let usb_set_configuration: FnUsbSetConfiguration = *lib
             .get(b"usb_set_configuration\0")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| anyhow!("{e}"))?;
         let usb_claim_interface: FnUsbClaimInterface = *lib
             .get(b"usb_claim_interface\0")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| anyhow!("{e}"))?;
         let usb_release_interface: FnUsbReleaseInterface = *lib
             .get(b"usb_release_interface\0")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| anyhow!("{e}"))?;
         let usb_set_altinterface: FnUsbSetAltInterface = *lib
             .get(b"usb_set_altinterface\0")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| anyhow!("{e}"))?;
         let usb_clear_halt: FnUsbClearHalt =
-            *lib.get(b"usb_clear_halt\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_clear_halt\0").map_err(|e| anyhow!("{e}"))?;
         let usb_resetep: FnUsbResetEp =
-            *lib.get(b"usb_resetep\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_resetep\0").map_err(|e| anyhow!("{e}"))?;
         let usb_control_msg: FnUsbControlMsg =
-            *lib.get(b"usb_control_msg\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_control_msg\0").map_err(|e| anyhow!("{e}"))?;
         let usb_bulk_write: FnUsbBulkWrite =
-            *lib.get(b"usb_bulk_write\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_bulk_write\0").map_err(|e| anyhow!("{e}"))?;
         let usb_bulk_read: FnUsbBulkRead =
-            *lib.get(b"usb_bulk_read\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_bulk_read\0").map_err(|e| anyhow!("{e}"))?;
         let usb_bulk_setup_async = lib.get(b"usb_bulk_setup_async\0").ok().map(|f| *f);
         let usb_submit_async = lib.get(b"usb_submit_async\0").ok().map(|f| *f);
         let usb_reap_async_nocancel = lib.get(b"usb_reap_async_nocancel\0").ok().map(|f| *f);
         let usb_cancel_async = lib.get(b"usb_cancel_async\0").ok().map(|f| *f);
         let usb_free_async = lib.get(b"usb_free_async\0").ok().map(|f| *f);
         let usb_strerror: FnUsbStrError =
-            *lib.get(b"usb_strerror\0").map_err(|e| e.to_string())?;
+            *lib.get(b"usb_strerror\0").map_err(|e| anyhow!("{e}"))?;
 
         usb_init();
-        Ok(LibUsb0 {
+        LibUsb0 {
             _lib: lib,
             usb_find_busses,
             usb_find_devices,
@@ -276,15 +293,9 @@ pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
             usb_cancel_async,
             usb_free_async,
             usb_strerror,
-        })
-    }) {
-        Ok(api) => Ok(api),
-        Err(msg) => Err(anyhow!("{msg}")),
-    }
-}
-
-pub fn is_dock_driver_available() -> bool {
-    libusb0().is_ok()
+        }
+    };
+    Ok(LIBUSB0.get_or_init(|| loaded))
 }
 
 pub(crate) fn usb_err(api: &LibUsb0) -> String {
@@ -1225,41 +1236,51 @@ fn build_asyn_simple(subtype: u32, clock_ref: u64) -> [u8; 20] {
     pkt
 }
 
-/// Exact 172-byte (`0xAC`) Pure USB Dock Connector `ASYN HPD1` packet (`0x437B60` + `IRecorder::sendHpd1`
-/// `0x095029..0x095088` `mode[2]` AND `QuickTime.cpp` `SCREEN_MODE_DEVICE_BASE`):
-/// - `"Valeria": Bool(false)` -> Pure hardware Dock Connector (`"Dock Connector"`) with **real clock & real battery**
-///   (zero `SBSSetStatusBarShowsOverridesForRecording` `9:41` override!),
-/// - `"DisplaySize": {"Width": 1920.0, "Height": 1200.0}` (`0x409E000000000000`, `0x4092C00000000000`).
-fn build_pure_dock_hpd1_packet() -> Vec<u8> {
-    build_douwan_hpd1_packet_custom(false, 1920.0, 1200.0)
-}
-
-/// Exact 172-byte (`0xAC`) DouWan `9:41` Presentation `ASYN HPD1` packet (`0x437B60` + `0x095020` `mode[1]`):
-/// - `"Valeria": Bool(true)` -> activates `9:41` status bar clock & full battery indicator,
-/// - `"DisplaySize": {"Width": 1024.0, "Height": 720.0}`.
-fn build_valeria_941_hpd1_packet() -> Vec<u8> {
-    build_douwan_hpd1_packet_custom(true, 1024.0, 720.0)
-}
-
-fn build_hpd1_packet_for_mode(mode: DockStatusBarMode) -> Vec<u8> {
-    match mode {
-        DockStatusBarMode::PureNative => build_pure_dock_hpd1_packet(),
-        DockStatusBarMode::Presentation941 => build_valeria_941_hpd1_packet(),
-    }
-}
-
-fn build_douwan_hpd1_packet_custom(valeria: bool, max_w: f64, max_h: f64) -> Vec<u8> {
+/// Exact 172-byte (`0xAC`) Pure USB Dock Connector `ASYN HPD1` packet:
+/// - `"Valeria": Bool(false)` -> Pure hardware Dock Connector (`"Dock Connector"`) with
+///   **real clock & real battery** (zero `9:41` status bar override!).
+/// - `"DisplaySize": {"Width": width, "Height": height}` -> requests the plugged-in iPhone/iPad's
+///   native pixel resolution (with automatic fallback to universal `1920.0 x 1200.0` if needed).
+fn build_pure_dock_hpd1_packet(width: f64, height: f64) -> Vec<u8> {
     let dict = serialize_string_dict(&[
-        ("Valeria", DictVal::Bool(valeria)),
+        ("Valeria", DictVal::Bool(false)),
         (
             "DisplaySize",
             DictVal::Dict(vec![
-                ("Width", DictVal::F64(max_w)),
-                ("Height", DictVal::F64(max_h)),
+                ("Width", DictVal::F64(width)),
+                ("Height", DictVal::F64(height)),
             ]),
         ),
     ]);
     build_asyn_dict_packet(ASYN_HPD1, EMPTY_CFTYPE, &dict)
+}
+
+/// Computes the prioritized `DisplaySize` negotiation tiers for a plugged-in iPhone or iPad:
+/// 1. Tier 0 — Full Native Square (`native_long x native_long`, clamped to `1920..=2880`):
+///    renders **100% native Retina pixels in BOTH Portrait AND Landscape** with zero rotation flash.
+/// 2. Tier 1 — Native Landscape (`native_long x native_short`): fallback if an iOS version rejects square `DisplaySize`.
+/// 3. Tier 2 — Universal Apple Safe (`1920.0 x 1200.0`): guaranteed compatibility fallback for older devices.
+fn native_hpd1_tiers(native_dims: Option<(u32, u32)>, product_type: &str) -> Vec<(f64, f64)> {
+    let resolved = native_dims
+        .filter(|&(w, h)| w >= 320 && h >= 320)
+        .map(|(w, h)| (w.min(h), w.max(h)))
+        .or_else(|| native_resolution_for_product_type(product_type));
+
+    let mut tiers: Vec<(f64, f64)> = Vec::with_capacity(3);
+    if let Some((short_px, long_px)) = resolved {
+        let long_c = ((long_px.clamp(1920, 2880) + 1) & !1) as f64;
+        let short_c = ((short_px.clamp(1080, 2160) + 1) & !1) as f64;
+        tiers.push((long_c, long_c));
+        let landscape = (long_c, short_c);
+        if !tiers.contains(&landscape) {
+            tiers.push(landscape);
+        }
+    }
+    let fallback = (1920.0, 1200.0);
+    if !tiers.contains(&fallback) {
+        tiers.push(fallback);
+    }
+    tiers
 }
 
 /// Exact 337-byte (`0x151`) DouWan `ASYN HPA1` packet (`0x437C10` + `IRecorder::sendAsyn` `0x093880`),
@@ -2905,25 +2926,74 @@ impl Drop for PersistentLockdownSession {
     }
 }
 
+async fn query_lockdown_native_screen(
+    ld: &mut LockdownClient,
+    product_type: &str,
+) -> Option<(u32, u32)> {
+    let as_f64 = |v: &plist::Value| -> Option<f64> {
+        v.as_real()
+            .or_else(|| v.as_unsigned_integer().map(|n| n as f64))
+            .or_else(|| v.as_signed_integer().map(|n| n as f64))
+    };
+
+    if let Ok(itunes) = ld.get_value(None, Some("com.apple.mobile.iTunes")).await
+        && let Some(dict) = itunes.as_dictionary()
+    {
+        let w = dict
+            .get("ScreenWidth")
+            .or_else(|| dict.get("MainScreenWidth"))
+            .and_then(as_f64);
+        let h = dict
+            .get("ScreenHeight")
+            .or_else(|| dict.get("MainScreenHeight"))
+            .and_then(as_f64);
+        let scale = dict
+            .get("ScreenScaleFactor")
+            .or_else(|| dict.get("MainScreenScaleFactor"))
+            .and_then(as_f64)
+            .unwrap_or(1.0);
+
+        if let (Some(mut wf), Some(mut hf)) = (w, h)
+            && wf >= 240.0
+            && hf >= 240.0
+        {
+            if wf.max(hf) < 1200.0 && (2.0..=4.0).contains(&scale) {
+                wf *= scale;
+                hf *= scale;
+            }
+            let wi = wf.round() as u32;
+            let hi = hf.round() as u32;
+            let short = wi.min(hi);
+            let long = wi.max(hi);
+            if (640..=4096).contains(&short) && (960..=4096).contains(&long) {
+                return Some((short, long));
+            }
+        }
+    }
+
+    native_resolution_for_product_type(product_type)
+}
+
 impl PersistentLockdownSession {
     /// Replicates DouWan `IRecorder::handleShake` (`0x093B20`):
     /// Opens a persistent `lockdownd` SSL session with `Label = "iOSScreenCaptureAssistant"`
-    /// (running interactive `Pair` first if no trusted `PairRecord` exists yet), starts
-    /// `com.apple.mobile.heartbeat` keep-alive, and **keeps the Lockdown SSL session open**
-    /// for the entire lifetime of the USB `0xFF/0x2A` Dock Connector session.
+    /// (running interactive `Pair` first if no trusted `PairRecord` exists yet), queries the
+    /// device's exact native screen resolution, starts `com.apple.mobile.heartbeat` keep-alive,
+    /// and **keeps the Lockdown SSL session open** for the entire lifetime of the USB `0xFF/0x2A` session.
+    #[allow(clippy::type_complexity)]
     fn start(
         mux: &EmbeddedUsbMuxDaemon,
         udid: &str,
         event_tx: &Sender<BackendEvent>,
         outer_stop: &AtomicBool,
-    ) -> Result<(Self, Option<String>, u32, String, PairingFile)> {
+    ) -> Result<(Self, Option<String>, u32, String, Option<(u32, u32)>, PairingFile)> {
         let cmd_tx = mux.cmd_tx.clone();
         let udid_owned = udid.to_string();
         let ev_tx = event_tx.clone();
         let stop_ld = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_ld);
         let (ready_tx, ready_rx) =
-            unbounded::<Result<(Option<String>, u32, String, PairingFile)>>();
+            unbounded::<Result<(Option<String>, u32, String, Option<(u32, u32)>, PairingFile)>>();
 
         let join = std::thread::Builder::new()
             .name("usb-dock-lockdown".into())
@@ -3064,6 +3134,10 @@ impl PersistentLockdownSession {
                     }
 
                     let (mut ld_client, pf) = active_ld.unwrap();
+                    let native_dims = query_lockdown_native_screen(&mut ld_client, &product_type).await;
+                    if let Some((sw, lh)) = native_dims {
+                        info!("Resolusi layar native terdeteksi untuk {product_type}: {sw}x{lh}");
+                    }
 
                     // 3. Best-effort Marco/Polo Heartbeat client so iOS never expires the session
                     let prov = LibusbMuxProvider {
@@ -3075,7 +3149,7 @@ impl PersistentLockdownSession {
                         .await
                         .ok();
 
-                    let _ = ready_tx.send(Ok((real_name, major_ios, product_type, pf)));
+                    let _ = ready_tx.send(Ok((real_name, major_ios, product_type, native_dims, pf)));
 
                     while !stop_bg.load(Ordering::Relaxed) {
                         if let Some(ref mut hb_client) = hb {
@@ -3117,7 +3191,9 @@ impl PersistentLockdownSession {
                 bail!("Sesi dibatalkan");
             }
             match ready_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(Ok((name, m_ios, pt, pf))) => return Ok((sess, name, m_ios, pt, pf)),
+                Ok(Ok((name, m_ios, pt, native_dims, pf))) => {
+                    return Ok((sess, name, m_ios, pt, native_dims, pf));
+                }
                 Ok(Err(e)) => return Err(e),
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -3214,6 +3290,7 @@ impl Drop for UsbDockHandleGuard {
 ///    invalidating `dev->filename = "xxx\0"` (`0x07D2A7`) so `libusb0.dll` reloads all 5 config descriptors.
 /// 3. Opens **one shared `usb_dev_handle*`**, sets `CFG=5` only if not already `5`, claims USBMux,
 ///    keeps `"iOSScreenCaptureAssistant"` Lockdown SSL open, and arms `0x2A` via `usb_resetep` + `0x40/0x40/0x6400/0x6400`.
+#[allow(clippy::type_complexity)]
 fn activate_douwan_valeria_session(
     api: &'static LibUsb0,
     target_udid: &str,
@@ -3225,6 +3302,7 @@ fn activate_douwan_valeria_session(
     Option<String>,
     u32,
     String,
+    Option<(u32, u32)>,
     PairingFile,
 )> {
     let mut base_dev = find_target_device(api, target_udid).ok_or_else(|| {
@@ -3489,7 +3567,7 @@ fn activate_douwan_valeria_session(
     };
     let mux_daemon =
         EmbeddedUsbMuxDaemon::start_with_shared_handle(api, Arc::clone(&shared_handle), mux_spec, stop)?;
-    let (lockdown_session, ld_name, ld_ios, ld_pt, trusted_pf) =
+    let (lockdown_session, ld_name, ld_ios, ld_pt, native_dims, trusted_pf) =
         PersistentLockdownSession::start(&mux_daemon, effective_udid, event_tx, stop)?;
     if ld_name.is_some() {
         resolved_name = ld_name;
@@ -3533,7 +3611,7 @@ fn activate_douwan_valeria_session(
         device_audio_clock_ref: 0,
     };
 
-    Ok((guard, qt, resolved_name, major_ios, product_type, trusted_pf))
+    Ok((guard, qt, resolved_name, major_ios, product_type, native_dims, trusted_pf))
 }
 
 /// Fallback USB discovery via `libusb0.dll` in case an iPhone is already in QuickTime/Dock config
@@ -3558,103 +3636,15 @@ pub fn discover_dock_usb_devices_fallback() -> Vec<DiscoveredDevice> {
             DiscoveredDevice {
                 id: formatted_udid,
                 name: d.product_name.clone(),
-                model: format!("{} (libusb0 Direct)", d.product_name),
-                ios_version: "Ready".to_string(),
+                model: format!("{} • USB Dock Connector", d.product_name),
+                ios_version: "Siap".to_string(),
                 transport: ConnectionTransport::Usb,
                 paired: true,
-                supports_control: false,
+                needs_driver_install: false,
+                usb_pid: Some(d.pid),
             }
         })
         .collect()
-}
-
-/// Runs a high-speed CoreDevice USB session directly over `libusb0.dll` (`EmbeddedUsbMuxDaemon`),
-/// allowing both `Dock Connector` (on iOS 27+) and `CoreDevice` modes to work seamlessly even when
-/// `libusb0.sys` replaces Windows's `usbaapl64.sys` (`Apple Mobile Device Service`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_coredevice_over_libusb(
-    udid: String,
-    device_name: String,
-    bitrate_mbps: u32,
-    enable_remote_control: bool,
-    dock_identity: bool,
-    frames: Arc<FrameStore>,
-    audio: Arc<AudioPlayer>,
-    event_tx: Sender<BackendEvent>,
-    input_rx: Receiver<InputCommand>,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
-    let api = libusb0()?;
-    let dev = find_target_device(api, &udid)
-        .ok_or_else(|| anyhow!("Perangkat iPhone USB tidak ditemukan lewat libusb-win32"))?;
-
-    let (cfg_val, mux_spec) = if let Some(qt) = dev.qt_spec {
-        if let Some(ms) = qt.mux_iface {
-            (qt.config_value, ms)
-        } else {
-            bail!("Interface USBMux tidak ditemukan pada konfigurasi Dock iPhone");
-        }
-    } else if let (Some(c), Some(ms)) = (dev.mux_config_value, dev.mux_spec) {
-        (c, ms)
-    } else {
-        bail!("Interface USBMux tidak ditemukan pada perangkat USB Apple");
-    };
-
-    unsafe {
-        let h = (api.usb_open)(dev.dev_ptr as *mut usb_device);
-        if !h.is_null() {
-            let mut cur_cfg: u8 = 0;
-            let _ = (api.usb_control_msg)(
-                h,
-                0x80,
-                0x08,
-                0,
-                0,
-                &mut cur_cfg as *mut u8,
-                1,
-                500,
-            );
-            if cur_cfg != cfg_val {
-                let _ = (api.usb_set_configuration)(h, cfg_val as c_int);
-            }
-            let _ = (api.usb_close)(h);
-        }
-    }
-
-    let eff_udid = if !dev.serial_norm.is_empty() {
-        dev.serial_norm.clone()
-    } else {
-        udid.clone()
-    };
-    let mux_daemon = EmbeddedUsbMuxDaemon::start(api, dev.dev_ptr, mux_spec, &stop)?;
-    let (real_name, _major_ios, pf) =
-        ensure_lockdown_trusted_session(&mux_daemon, &eff_udid, &event_tx, &stop)?;
-    let final_name = real_name.unwrap_or(device_name);
-
-    let provider = LibusbMuxProvider {
-        cmd_tx: mux_daemon.cmd_tx.clone(),
-        pairing_file: pf,
-        label: "ScreenX".to_string(),
-    };
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    let res = rt.block_on(crate::usb::run_coredevice_with_provider(
-        &provider,
-        &eff_udid,
-        &final_name,
-        bitrate_mbps,
-        enable_remote_control,
-        dock_identity,
-        frames,
-        audio,
-        input_rx,
-        event_tx,
-        stop,
-    ));
-    drop(mux_daemon);
-    res
 }
 
 /// Mirrors Apple's `APSIsAPValeriaScreenSender()` (`MediaToolbox` / `AirPlaySender`):
@@ -3815,18 +3805,14 @@ fn run_dock_via_system_usbmuxd(
     })
 }
 
-/// Runs a Modern + Legacy USB **Dock Connector** (`APValeria` / `Valeria` USB AV) mirroring session.
-/// - Legacy 2013–2016 devices (`iOS <= 15` / `0x2A`-capable hardware): Native `0xFF/0x2A` USB Bulk
-///   with `"Valeria": false` (`"Dock Connector"`, 60fps H.264/HEVC + 48 kHz LPCM `EAT!` audio).
-/// - Modern devices (`iOS 16–27+` / `APValeria`): USB Configuration #6 CDC-NCM DirectLink (`en2`,
-///   `192.168.252.1:7000`) + native Retina `ProductType` 60fps HEVC/H.264 + audio AirPlay v2 Receiver,
-///   with zero `CoreDevice` (`com.apple.coredevice.displayservice`) and zero purple developer icon.
+/// Runs a Pure USB **Dock Connector** (`0xFF/0x2A`, `"Valeria": false`) mirroring session:
+/// - Real clock & real battery (no `9:41` override),
+/// - Device-native Retina resolution negotiation (auto-queried per plugged-in iPhone/iPad),
+/// - Lossless 48 kHz stereo LPCM audio (`EAT!`) + zero-cap 60/120fps low-latency decoder pipeline.
 #[allow(clippy::too_many_arguments)]
 pub fn run_usb_dock_session(
     udid: String,
     device_name: String,
-    _bitrate_mbps: u32,
-    status_bar_mode: DockStatusBarMode,
     auto_trim_bars: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
@@ -3835,7 +3821,7 @@ pub fn run_usb_dock_session(
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-        "Mengaktifkan mode Dock Connector untuk {device_name}..."
+        "Menyambungkan Dock Connector ke {device_name}..."
     )));
     DOCK_SESSION_ACTIVE.store(true, Ordering::Relaxed);
     struct ActiveFlagReset;
@@ -3850,7 +3836,7 @@ pub fn run_usb_dock_session(
         Ok(a) if find_target_device(a, &udid).is_some() => a,
         _ => {
             info!(
-                "Perangkat tidak terikat ke libusb0.sys; menjalankan Dock Connector via Apple usbmuxd + AirPlay v2..."
+                "Perangkat tidak terikat ke libusb0.sys; menjalankan fallback Apple usbmuxd + AirPlay v2..."
             );
             let res = run_dock_via_system_usbmuxd(
                 &udid,
@@ -3867,11 +3853,8 @@ pub fn run_usb_dock_session(
         }
     };
 
-    // Step 1: Primary DouWan-identical USB Configuration #5 `0xFF/0x2A` Valeria path (`"Valeria": true`,
-    // `9:41` status bar + full battery + `"Dock Connector"` 48 kHz LPCM audio + native Retina 60fps video)
-    // across ALL iPhones and iPads!
     let base_dev = find_target_device(api, &udid)
-        .ok_or_else(|| anyhow!("Perangkat iPhone USB tidak ditemukan lewat libusb-win32"))?;
+        .ok_or_else(|| anyhow!("Perangkat Apple USB tidak ditemukan lewat libusb-win32"))?;
     let mut eff_udid = if !base_dev.serial_norm.is_empty() {
         base_dev.serial_norm.clone()
     } else {
@@ -3879,7 +3862,7 @@ pub fn run_usb_dock_session(
     };
     let mut resolved_name = device_name.clone();
 
-    let (mut guard, qt, real_name, major_ios, mut product_type, pf_active) =
+    let (mut guard, qt, real_name, major_ios, mut product_type, native_dims, pf_active) =
         activate_douwan_valeria_session(api, &eff_udid, &event_tx, &stop)?;
     if let Some(n) = real_name
         && !n.trim().is_empty()
@@ -3888,13 +3871,13 @@ pub fn run_usb_dock_session(
     }
     let trusted_pf: Option<PairingFile> = Some(pf_active);
 
-    frames.set_control_status(false, "Dock Connector (View + Lossless Audio)");
-    let mode_desc = match status_bar_mode {
-        DockStatusBarMode::PureNative => "Murni • Jam & Baterai Asli",
-        DockStatusBarMode::Presentation941 => "Demo 9:41",
-    };
+    frames.set_control_status(false, "Dock Connector Murni (Native + Lossless Audio)");
+    let res_hint = native_dims
+        .or_else(|| native_resolution_for_product_type(&product_type))
+        .map(|(s, l)| format!("{s}×{l}"))
+        .unwrap_or_else(|| "Native".to_string());
     let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-        "Menghubungkan USB Dock Connector ({mode_desc}) ke {resolved_name}..."
+        "Menghubungkan Dock Connector ({res_hint}) ke {resolved_name}..."
     )));
 
     let valeria_res = run_dock_protocol_loop(
@@ -3903,7 +3886,7 @@ pub fn run_usb_dock_session(
         qt,
         &resolved_name,
         &product_type,
-        status_bar_mode,
+        native_dims,
         auto_trim_bars,
         &event_tx,
         &frames,
@@ -4073,8 +4056,9 @@ pub fn run_usb_dock_session(
 }
 
 struct DockProtocolState {
-    status_bar_mode: DockStatusBarMode,
-    auto_trim_bars: bool,
+    hpd1_tiers: Vec<(f64, f64)>,
+    hpd1_tier_idx: usize,
+    tier_retry_at: Option<Instant>,
     matte_cfg: Arc<DockMatteConfig>,
     handshake_seen: bool,
     connected_emitted: bool,
@@ -4103,19 +4087,20 @@ struct DockProtocolState {
 impl DockProtocolState {
     #[cfg(test)]
     fn new() -> Self {
-        Self::new_with_options(DockStatusBarMode::PureNative, true, "")
+        Self::new_with_options(true, None, "")
     }
 
     fn new_with_options(
-        status_bar_mode: DockStatusBarMode,
         auto_trim_bars: bool,
+        native_dims: Option<(u32, u32)>,
         product_type: &str,
     ) -> Self {
-        let trim_enabled = status_bar_mode == DockStatusBarMode::PureNative && auto_trim_bars;
+        let hpd1_tiers = native_hpd1_tiers(native_dims, product_type);
         Self {
-            status_bar_mode,
-            auto_trim_bars,
-            matte_cfg: DockMatteConfig::new(trim_enabled, product_type),
+            hpd1_tiers,
+            hpd1_tier_idx: 0,
+            tier_retry_at: None,
+            matte_cfg: DockMatteConfig::with_native_dims(auto_trim_bars, native_dims, product_type),
             handshake_seen: false,
             connected_emitted: false,
             ping_sent: false,
@@ -4141,43 +4126,18 @@ impl DockProtocolState {
         }
     }
 
-    /// Replicates DouWan `IRecorder::setResolution` (`0x095255..0x095293`):
-    /// Updates matte trimming immediately and hot-swaps `ASYN HPD0` -> `+25ms` -> `ASYN HPD1`
-    /// live over the open USB `0xFF/0x2A` pipe whenever `status_bar_mode` changes!
-    fn apply_dock_options(
-        &mut self,
-        new_mode: DockStatusBarMode,
-        new_auto_trim: bool,
-        now: Instant,
-        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        self.auto_trim_bars = new_auto_trim;
-        let trim_enabled = new_mode == DockStatusBarMode::PureNative && new_auto_trim;
-        self.matte_cfg.set_enabled(trim_enabled);
+    fn current_hpd1_size(&self) -> (f64, f64) {
+        self.hpd1_tiers
+            .get(self.hpd1_tier_idx)
+            .copied()
+            .unwrap_or((1920.0, 1200.0))
+    }
 
-        if new_mode != self.status_bar_mode {
-            self.status_bar_mode = new_mode;
-            self.matte_cfg.bump_reset();
-            if self.hpd1_sent {
-                let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
-                write_pkt(&hpd0)?;
-                self.hpd1_sent = false;
-                self.cvrp_active = false;
-                self.active_video_ref = 0;
-                self.need_msg = None;
-                self.current_video_dims = (0, 0, 0);
-                self.pending_hpd1_at = Some(now + Duration::from_millis(25));
-                info!(
-                    "Live Dock Connector hot-swap (HPD0 -> +25ms HPD1) ke mode {:?}",
-                    new_mode
-                );
-            }
-        }
-        Ok(())
+    fn set_auto_trim_bars(&mut self, enabled: bool) {
+        self.matte_cfg.set_enabled(enabled);
     }
 
     fn arm_startup_timers(&mut self, now: Instant) {
-        // Matches DouWan IRecorder::start (0x0953D9 & 0x09541E):
         // - +100ms proactive PING if iOS has not sent PING first,
         // - +1800ms fallback HPD1 if iOS waits for HPD1 before sending CWPA/AFMT.
         self.proactive_ping_at = Some(now + Duration::from_millis(100));
@@ -4197,7 +4157,7 @@ impl DockProtocolState {
             self.ping_sent = true;
             let ping = build_ping_packet();
             write_pkt(&ping)?;
-            info!("Proactive DouWan PING (16B, +100ms) terkirim ke iPhone");
+            info!("Proactive PING (16B, +100ms) terkirim ke perangkat Apple");
         }
 
         if let Some((deadline, clk_ref)) = self.pending_hpa1
@@ -4206,7 +4166,29 @@ impl DockProtocolState {
             self.pending_hpa1 = None;
             let hpa1 = build_hpa1_packet(clk_ref);
             write_pkt(&hpa1)?;
-            info!("DouWan ASYN HPA1 (337B, deviceName='Valeria' -> Dock Connector 48kHz LPCM) terkirim!");
+            info!("ASYN HPA1 (337B -> Dock Connector 48kHz LPCM) terkirim!");
+        }
+
+        // Automatic DisplaySize fallback if iOS did not accept a high native DisplaySize tier
+        if self.hpd1_sent
+            && !self.cvrp_active
+            && let Some(retry_at) = self.tier_retry_at
+            && now >= retry_at
+        {
+            self.tier_retry_at = None;
+            if self.hpd1_tier_idx + 1 < self.hpd1_tiers.len() {
+                let prev = self.current_hpd1_size();
+                self.hpd1_tier_idx += 1;
+                let next = self.current_hpd1_size();
+                warn!(
+                    "iOS belum merespons DisplaySize {:.0}x{:.0}; mencoba tier fallback {:.0}x{:.0}...",
+                    prev.0, prev.1, next.0, next.1
+                );
+                let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+                write_pkt(&hpd0)?;
+                self.hpd1_sent = false;
+                self.pending_hpd1_at = Some(now + Duration::from_millis(25));
+            }
         }
 
         if !self.hpd1_sent {
@@ -4216,16 +4198,16 @@ impl DockProtocolState {
                 self.pending_hpd1_at = None;
                 self.fallback_hpd1_at = None;
                 self.hpd1_sent = true;
-                let hpd1 = build_hpd1_packet_for_mode(self.status_bar_mode);
+                let (w, h) = self.current_hpd1_size();
+                let hpd1 = build_pure_dock_hpd1_packet(w, h);
                 write_pkt(&hpd1)?;
-                match self.status_bar_mode {
-                    DockStatusBarMode::PureNative => info!(
-                        "Pure Dock Connector ASYN HPD1 (172B, Valeria=false, 1920x1200 -> Jam & Baterai Asli!) terkirim!"
-                    ),
-                    DockStatusBarMode::Presentation941 => info!(
-                        "DouWan ASYN HPD1 (172B, Valeria=true -> Demo 9:41 + full battery) terkirim!"
-                    ),
+                if self.hpd1_tier_idx + 1 < self.hpd1_tiers.len() {
+                    self.tier_retry_at = Some(now + Duration::from_millis(1800));
                 }
+                info!(
+                    "Pure Dock Connector ASYN HPD1 (172B, Valeria=false, DisplaySize={w:.0}x{h:.0}, tier={}) terkirim!",
+                    self.hpd1_tier_idx
+                );
             }
         }
         Ok(())
@@ -4237,7 +4219,6 @@ impl DockProtocolState {
             let _ = event_tx.send(BackendEvent::Connected {
                 device_name: device_name.to_string(),
                 transport: ConnectionTransport::Usb,
-                control_capable: false,
             });
         }
     }
@@ -4375,6 +4356,7 @@ fn handle_dock_frame(
                     // Accept primary video resource; reject secondary DisallowMultiplePlayResources with -12910 (0xFFFFCD92).
                     if !st.cvrp_active || st.active_video_ref == dev_video_ref {
                         st.cvrp_active = true;
+                        st.tier_retry_at = None;
                         st.active_video_ref = dev_video_ref;
 
                         // Send 28B RPLY FIRST so iOS completes SYNC cvrp before receiving ASYN NEED!
@@ -4470,7 +4452,7 @@ fn handle_dock_frame(
                                 let is_h264 = vf.codec != CODEC_HVC1 && vf.codec != CODEC_HEV1;
                                 st.video_sink = Some(DockVideoSink::new(
                                     frames,
-                                    "USB Dock Connector 60fps",
+                                    "USB Dock Connector",
                                     is_h264,
                                     Arc::clone(&st.matte_cfg),
                                 )?);
@@ -4482,7 +4464,7 @@ fn handle_dock_frame(
                         if st.video_sink.is_none() {
                             st.video_sink = Some(DockVideoSink::new(
                                 frames,
-                                "USB Dock Connector 60fps",
+                                "USB Dock Connector",
                                 true,
                                 Arc::clone(&st.matte_cfg),
                             )?);
@@ -4520,7 +4502,7 @@ fn handle_dock_frame(
                                     std::mem::take(&mut annex_b),
                                     &st.cached_param_sets,
                                     frames,
-                                    "USB Dock Connector 60fps",
+                                    "USB Dock Connector",
                                 )?;
                             }
                         }
@@ -4649,7 +4631,7 @@ fn run_dock_protocol_loop(
     qt: QtInterfaceSpec,
     device_name: &str,
     product_type: &str,
-    initial_status_bar_mode: DockStatusBarMode,
+    native_dims: Option<(u32, u32)>,
     initial_auto_trim_bars: bool,
     event_tx: &Sender<BackendEvent>,
     frames: &Arc<FrameStore>,
@@ -4657,7 +4639,8 @@ fn run_dock_protocol_loop(
     input_rx: &Receiver<InputCommand>,
     stop: &AtomicBool,
 ) -> Result<()> {
-    const URB_COUNT: usize = 4;
+    // 8-slot async URB ring (512 KB in-flight) keeps native Retina & 120fps ProMotion bursts stall-free
+    const URB_COUNT: usize = 8;
     const URB_BUF_SIZE: usize = 64 * 1024;
 
     let shared = guard
@@ -4668,8 +4651,8 @@ fn run_dock_protocol_loop(
     let h_raw = shared.raw();
 
     let mut st = DockProtocolState::new_with_options(
-        initial_status_bar_mode,
         initial_auto_trim_bars,
+        native_dims,
         product_type,
     );
     let loop_start = Instant::now();
@@ -4678,32 +4661,19 @@ fn run_dock_protocol_loop(
     let mut rx_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_pos: usize = 0;
 
-    let poll_dock_inputs = |st: &mut DockProtocolState| -> Result<()> {
+    let poll_dock_inputs = |st: &mut DockProtocolState| {
         while let Ok(cmd) = input_rx.try_recv() {
-            if let InputCommand::SetDockOptions {
-                status_bar_mode,
-                auto_trim_bars,
-            } = cmd
-            {
-                let mut write_fn =
-                    |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
-                st.apply_dock_options(
-                    status_bar_mode,
-                    auto_trim_bars,
-                    Instant::now(),
-                    &mut write_fn,
-                )?;
-            }
+            let InputCommand::SetAutoTrimBars(enabled) = cmd;
+            st.set_auto_trim_bars(enabled);
         }
-        Ok(())
     };
 
-    // Phase 1: Synchronous initial handshake read (matching DouWan UsbRecorder::readLoop)
+    // Phase 1: Synchronous initial handshake read
     // Short 40ms timeout ensures +5ms HPA1 and +100ms PING / HPD1 timers fire with millisecond precision!
     let mut hs_buf = vec![0u8; URB_BUF_SIZE];
     let mut wake_retry_sent = false;
     while !stop.load(Ordering::Relaxed) && !st.connected_emitted {
-        poll_dock_inputs(&mut st)?;
+        poll_dock_inputs(&mut st);
         {
             let mut write_fn =
                 |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
@@ -4802,16 +4772,13 @@ fn run_dock_protocol_loop(
         }
 
         if async_ok {
-            info!("Menggunakan 4-slot Async USB Bulk Ring untuk Dock Connector");
+            info!("Menggunakan {URB_COUNT}-slot Async USB Bulk Ring untuk Dock Connector");
             let mut slot = 0usize;
             let mut consecutive_errs = 0u32;
             let mut loop_res = Ok(());
 
             while !stop.load(Ordering::Relaxed) {
-                if let Err(err) = poll_dock_inputs(&mut st) {
-                    loop_res = Err(err);
-                    break;
-                }
+                poll_dock_inputs(&mut st);
                 {
                     let mut write_fn = |pkt: &[u8]| {
                         bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)
@@ -4910,7 +4877,7 @@ fn run_dock_protocol_loop(
     let mut read_buf = vec![0u8; URB_BUF_SIZE];
     let mut consecutive_errs = 0u32;
     while !stop.load(Ordering::Relaxed) {
-        poll_dock_inputs(&mut st)?;
+        poll_dock_inputs(&mut st);
         {
             let mut write_fn =
                 |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
@@ -4980,23 +4947,30 @@ mod tests {
             }
         }
 
-        // 2. Verify exact Pure Dock Connector (`"Valeria": false`, 1920x1200 -> Real Clock & Battery)
-        //    AND DouWan 9:41 Presentation (`"Valeria": true`, 1024x720) wire packets + 48 kHz SKEW
+        // 2. Verify exact Pure Dock Connector (`"Valeria": false` -> Real Clock & Battery)
+        //    with device-native resolution tiers + 48 kHz SKEW
         assert_eq!(DockProtocolState::new().compute_skew(), 48_000.0);
         let ping = build_ping_packet();
         assert_eq!(
             ping,
             [16, 0, 0, 0, b'g', b'n', b'i', b'p', 1, 0, 0, 0, 1, 0, 0, 0]
         );
-        let pure_hpd1 = build_pure_dock_hpd1_packet();
+        let pure_hpd1 = build_pure_dock_hpd1_packet(1920.0, 1200.0);
         assert_eq!(pure_hpd1.len(), 172); // 0xAC exact Pure Dock Connector HPD1!
         assert_eq!(&pure_hpd1[4..8], &MAGIC_ASYN.to_le_bytes());
         assert_eq!(&pure_hpd1[16..20], &ASYN_HPD1.to_le_bytes());
         assert_eq!(pure_hpd1[59], 0); // byte 8 + 0x33 = 59: "Valeria" bulv == 0 (false -> REAL clock & battery!)
 
-        let demo_hpd1 = build_valeria_941_hpd1_packet();
-        assert_eq!(demo_hpd1.len(), 172); // 0xAC exact DouWan Valeria=true HPD1!
-        assert_eq!(demo_hpd1[59], 1); // "Valeria" bulv == 1 (true -> 9:41 + full battery)
+        let native_tiers_15pro = native_hpd1_tiers(None, "iPhone15,2");
+        assert_eq!(
+            native_tiers_15pro,
+            vec![(2556.0, 2556.0), (2556.0, 1180.0), (1920.0, 1200.0)]
+        );
+        let native_tiers_ipad = native_hpd1_tiers(None, "iPad13,4");
+        assert_eq!(
+            native_tiers_ipad,
+            vec![(2388.0, 2388.0), (2388.0, 1668.0), (1920.0, 1200.0)]
+        );
 
         assert!(is_apvaleria_screen_sender("iPhone15,2", 27));
         assert!(is_apvaleria_screen_sender("iPhone12,1", 17));
@@ -5039,25 +5013,18 @@ mod tests {
 
     #[test]
     fn test_pure_dock_connector_full_wire_protocol_hot_swap_and_media_decode() {
-        // 1A. Verify byte-for-byte match between build_pure_dock_hpd1_packet()[40..172] and
-        //     libairplay.dll's runtime mode[2] (0x437B60 + 0x437A40[2]/0x437AD0[2]: Valeria=0, 1920.0x1200.0 -> REAL clock & battery)!
+        // 1A. Verify byte-for-byte match between build_pure_dock_hpd1_packet(1920.0, 1200.0)[40..172] and
+        //     Pure Dock Connector (Valeria=0 -> REAL clock & battery)!
         const PURE_DOCK_HPD1_TAIL_132: [u8; 132] = decode_const_hex(
             b"6b72747356616c6572696109000000766c756200700000007679656b130000006b727473446973706c617953697a655500000074636964260000007679656b0d0000006b72747357696474681100000076626d6e060000000000009e40270000007679656b0e0000006b7274734865696768741100000076626d6e060000000000c09240",
         );
-        let pure_hpd1 = build_pure_dock_hpd1_packet();
+        let pure_hpd1 = build_pure_dock_hpd1_packet(1920.0, 1200.0);
         assert_eq!(pure_hpd1.len(), 172);
         assert_eq!(u32::from_le_bytes(pure_hpd1[0..4].try_into().unwrap()), 172);
         assert_eq!(u32::from_le_bytes(pure_hpd1[4..8].try_into().unwrap()), MAGIC_ASYN);
         assert_eq!(u64::from_le_bytes(pure_hpd1[8..16].try_into().unwrap()), EMPTY_CFTYPE);
         assert_eq!(u32::from_le_bytes(pure_hpd1[16..20].try_into().unwrap()), ASYN_HPD1);
         assert_eq!(&pure_hpd1[40..172], &PURE_DOCK_HPD1_TAIL_132);
-
-        // 1B. Verify byte-for-byte match for optional Presentation 9:41 mode[1] (Valeria=1, 1024.0x720.0)
-        const DOUWAN_941_HPD1_TAIL_132: [u8; 132] = decode_const_hex(
-            b"6b72747356616c6572696109000000766c756201700000007679656b130000006b727473446973706c617953697a655500000074636964260000007679656b0d0000006b72747357696474681100000076626d6e060000000000009040270000007679656b0e0000006b7274734865696768741100000076626d6e060000000000808640",
-        );
-        let demo_hpd1 = build_valeria_941_hpd1_packet();
-        assert_eq!(&demo_hpd1[40..172], &DOUWAN_941_HPD1_TAIL_132);
 
         // Verify HPD0 & HPA0 teardown packets (20 bytes each)
         let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
@@ -5192,7 +5159,7 @@ mod tests {
         }
         assert_eq!(sent_pkts.len(), 2);
         assert_eq!(sent_pkts[0], build_hpa1_packet(dev_audio_ref)); // 337B HPA1 ("Dock Connector" audio)
-        assert_eq!(sent_pkts[1], build_pure_dock_hpd1_packet()); // 172B HPD1 ("Valeria": false -> REAL clock & battery!)
+        assert_eq!(sent_pkts[1], build_pure_dock_hpd1_packet(1920.0, 1200.0)); // 172B HPD1 ("Valeria": false -> REAL clock & battery!)
         sent_pkts.clear();
 
         // Step C: Primary SYNC cvrp accepted (28B RPLY BEFORE 20B ASYN NEED!) + Secondary SYNC cvrp rejected with 0xFFFFCD92!
@@ -5244,7 +5211,6 @@ mod tests {
             BackendEvent::Connected {
                 ref device_name,
                 transport: ConnectionTransport::Usb,
-                control_capable: false
             } if device_name == "iPhone 15 Pro"
         ));
 
@@ -5373,50 +5339,59 @@ mod tests {
         assert_eq!(sent_pkts, vec![build_hpa1_packet(dev_audio_ref)]);
         sent_pkts.clear();
 
-        // Step E: Verify live HPD0 -> +25ms -> HPD1 hot-swap between PureNative (Valeria=false) and Presentation941 (Valeria=true)!
-        let t_swap = Instant::now();
-        st.apply_dock_options(
-            DockStatusBarMode::Presentation941,
-            false,
-            t_swap,
-            &mut |p: &[u8]| {
-                sent_pkts.push(p.to_vec());
+        // Step E: Verify automatic 3-tier native DisplaySize negotiation & fallback on iPhone15,2!
+        let mut st_native = DockProtocolState::new_with_options(true, None, "iPhone15,2");
+        let tn0 = Instant::now();
+        st_native.arm_startup_timers(tn0);
+        // Fire +1800ms fallback HPD1 -> Tier 0 (2556x2556 native square)
+        let mut tier_pkts: Vec<Vec<u8>> = Vec::new();
+        st_native
+            .flush_due_timers(tn0 + Duration::from_millis(1850), &mut |p| {
+                tier_pkts.push(p.to_vec());
                 Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(sent_pkts.len(), 1);
-        assert_eq!(sent_pkts[0], build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE));
-        st.flush_due_timers(t_swap + Duration::from_millis(30), &mut |p: &[u8]| {
-            sent_pkts.push(p.to_vec());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(sent_pkts.len(), 2);
-        assert_eq!(sent_pkts[1], build_valeria_941_hpd1_packet());
+            })
+            .unwrap();
+        assert_eq!(tier_pkts.len(), 2); // PING + Tier 0 HPD1
+        assert_eq!(tier_pkts[1], build_pure_dock_hpd1_packet(2556.0, 2556.0));
+        tier_pkts.clear();
 
-        // Swap back to PureNative (real clock & real battery)
-        let t_swap2 = t_swap + Duration::from_millis(50);
-        st.apply_dock_options(
-            DockStatusBarMode::PureNative,
-            true,
-            t_swap2,
-            &mut |p: &[u8]| {
-                sent_pkts.push(p.to_vec());
+        // Simulate no SYNC cvrp after 1.85s -> auto HPD0 + +25ms Tier 1 (2556x1180)
+        st_native
+            .flush_due_timers(tn0 + Duration::from_millis(3700), &mut |p| {
+                tier_pkts.push(p.to_vec());
                 Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(sent_pkts.len(), 3);
-        assert_eq!(sent_pkts[2], build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE));
-        st.flush_due_timers(t_swap2 + Duration::from_millis(30), &mut |p: &[u8]| {
-            sent_pkts.push(p.to_vec());
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(sent_pkts.len(), 4);
-        assert_eq!(sent_pkts[3], build_pure_dock_hpd1_packet());
-        assert!(st.matte_cfg.is_enabled());
+            })
+            .unwrap();
+        assert_eq!(tier_pkts, vec![build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE).to_vec()]);
+        tier_pkts.clear();
+        st_native
+            .flush_due_timers(tn0 + Duration::from_millis(3740), &mut |p| {
+                tier_pkts.push(p.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(tier_pkts, vec![build_pure_dock_hpd1_packet(2556.0, 1180.0)]);
+        tier_pkts.clear();
+
+        // Simulate still no SYNC cvrp after 1.85s -> auto HPD0 + +25ms Tier 2 (1920x1200 safe fallback)
+        st_native
+            .flush_due_timers(tn0 + Duration::from_millis(5600), &mut |p| {
+                tier_pkts.push(p.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(tier_pkts, vec![build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE).to_vec()]);
+        tier_pkts.clear();
+        st_native
+            .flush_due_timers(tn0 + Duration::from_millis(5640), &mut |p| {
+                tier_pkts.push(p.to_vec());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(tier_pkts, vec![build_pure_dock_hpd1_packet(1920.0, 1200.0)]);
+        assert!(st_native.matte_cfg.is_enabled());
+        st_native.set_auto_trim_bars(false);
+        assert!(!st_native.matte_cfg.is_enabled());
     }
 
     #[test]
@@ -5462,8 +5437,6 @@ mod tests {
             run_usb_dock_session(
                 udid.clone(),
                 "iPhone".into(),
-                40,
-                DockStatusBarMode::PureNative,
                 true,
                 frames_bg,
                 audio,
@@ -5847,7 +5820,7 @@ mod tests {
         );
         assert!(st.frames_received > 0, "Expected decoded Dock Connector video frames!");
         assert!(st.audio_active, "Expected active Dock Connector audio!");
-        assert_eq!(st.transport, "USB Dock Connector 60fps");
+        assert_eq!(st.transport, "USB Dock Connector");
     }
 
     #[test]

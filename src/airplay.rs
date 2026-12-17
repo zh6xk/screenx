@@ -1434,7 +1434,6 @@ fn process_setup_request(
         } else {
             ConnectionTransport::AirPlay
         },
-        control_capable: false,
     });
 
     let mut out = Vec::new();
@@ -2082,7 +2081,6 @@ async fn handle_mirror_stream<S>(
         } else {
             ConnectionTransport::AirPlay
         },
-        control_capable: false,
     });
 
     let mut codec = MirrorVideoCodec::H264;

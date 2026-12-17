@@ -129,11 +129,3 @@ pub fn copy_to_clipboard(text: &str) -> Result<()> {
         .context("Failed to write text to clipboard")?;
     Ok(())
 }
-
-/// Read text from the Windows clipboard.
-pub fn read_from_clipboard() -> Result<String> {
-    let mut clipboard = Clipboard::new().context("Failed to open Windows clipboard")?;
-    clipboard
-        .get_text()
-        .context("Clipboard does not contain text")
-}

@@ -1,34 +1,28 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::airplay::run_airplay_receiver;
 use crate::audio::AudioPlayer;
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
-    DockStatusBarMode, FrameStore, InputCommand, UsbMirrorMode,
+    FrameStore, InputCommand,
 };
-use crate::usb::{discover_usb_devices_cached, run_usb_session};
 use crate::usb_dock::{discover_dock_usb_devices_fallback, run_usb_dock_session};
-use crate::video::spawn_demo_stream;
+use crate::usb_driver::{auto_install_composite_parent_driver, scan_apple_composite_parents};
 
-/// Spawns the async background orchestrator that manages USB discovery, USB mirroring,
-/// the Wi-Fi AirPlay receiver, and the 60fps interactive preview.
-#[allow(clippy::too_many_arguments)]
+/// Spawns the async background orchestrator for Pure USB Dock Connector mirroring,
+/// automatic zero-reboot Apple Composite Parent driver setup, and Wi-Fi AirPlay fallback.
 pub fn start_backend(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     initial_airplay_name: String,
     airplay_enabled: bool,
-    initial_usb_mode: UsbMirrorMode,
-    initial_dock_status_bar_mode: DockStatusBarMode,
     initial_dock_auto_trim_bars: bool,
-    initial_bitrate_mbps: u32,
-    initial_remote_control: bool,
 ) -> BackendChannels {
     let (cmd_tx, cmd_rx) = unbounded::<BackendCommand>();
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
@@ -50,11 +44,7 @@ pub fn start_backend(
                 audio,
                 initial_airplay_name,
                 airplay_enabled,
-                initial_usb_mode,
-                initial_dock_status_bar_mode,
                 initial_dock_auto_trim_bars,
-                initial_bitrate_mbps,
-                initial_remote_control,
                 cmd_rx,
                 event_tx,
             ));
@@ -65,122 +55,221 @@ pub fn start_backend(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_usb_worker(
+fn spawn_usb_dock_worker(
     udid: String,
     device_name: String,
-    mode: UsbMirrorMode,
-    dock_status_bar_mode: DockStatusBarMode,
     dock_auto_trim_bars: bool,
-    bitrate_mbps: u32,
-    remote_control_enabled: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     input_rx: Receiver<InputCommand>,
     event_tx: Sender<BackendEvent>,
     stop: Arc<AtomicBool>,
     busy_flag: Arc<AtomicBool>,
-    rt_handle: tokio::runtime::Handle,
 ) {
     busy_flag.store(true, Ordering::Relaxed);
     std::thread::Builder::new()
-        .name("usb-session".into())
+        .name("usb-dock-session".into())
         .spawn(move || {
-            if mode == UsbMirrorMode::DockConnector {
-                match run_usb_dock_session(
-                    udid,
-                    device_name,
-                    bitrate_mbps,
-                    dock_status_bar_mode,
-                    dock_auto_trim_bars,
-                    Arc::clone(&frames),
-                    Arc::clone(&audio),
-                    event_tx.clone(),
-                    input_rx,
-                    Arc::clone(&stop),
-                ) {
-                    Ok(()) => {
-                        let _ = event_tx.send(BackendEvent::Disconnected);
-                    }
-                    Err(e) => {
-                        if !stop.load(Ordering::Relaxed) {
-                            let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                                "USB Dock Connector: {e}"
-                            )));
-                        }
-                        let _ = event_tx.send(BackendEvent::Disconnected);
-                    }
+            match run_usb_dock_session(
+                udid,
+                device_name,
+                dock_auto_trim_bars,
+                Arc::clone(&frames),
+                Arc::clone(&audio),
+                event_tx.clone(),
+                input_rx,
+                Arc::clone(&stop),
+            ) {
+                Ok(()) => {
+                    let _ = event_tx.send(BackendEvent::Disconnected);
                 }
-            } else {
-                rt_handle.block_on(run_usb_session(
-                    udid,
-                    frames,
-                    audio,
-                    bitrate_mbps,
-                    remote_control_enabled,
-                    input_rx,
-                    event_tx,
-                    stop,
-                ));
+                Err(e) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
+                            "USB Dock Connector: {e}"
+                        )));
+                    }
+                    let _ = event_tx.send(BackendEvent::Disconnected);
+                }
             }
             busy_flag.store(false, Ordering::Relaxed);
         })
         .ok();
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Runs automatic zero-reboot Composite Parent driver installation for `pid` in a blocking task.
+async fn run_driver_install_flow(
+    pid: u16,
+    device_name: String,
+    driver_busy: Arc<AtomicBool>,
+    event_tx: Sender<BackendEvent>,
+    frames: Arc<FrameStore>,
+) {
+    if driver_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let _ = event_tx.send(BackendEvent::DriverInstalling {
+        device_name: device_name.clone(),
+    });
+    let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+        "Menginstal driver USB otomatis ({device_name}) tanpa restart..."
+    )));
+    frames.request_repaint();
+
+    let dev_name_clone = device_name.clone();
+    let install_res = tokio::task::spawn_blocking(move || {
+        auto_install_composite_parent_driver(pid, &dev_name_clone)
+    })
+    .await;
+
+    driver_busy.store(false, Ordering::SeqCst);
+
+    match install_res {
+        Ok(Ok(())) => {
+            info!("Auto-install driver USB berhasil untuk {device_name} (PID=0x{pid:04X})");
+            let _ = event_tx.send(BackendEvent::DriverInstallFinished {
+                ok: true,
+                message: format!("Driver {device_name} terpasang otomatis! Menyambungkan..."),
+            });
+        }
+        Ok(Err(e)) => {
+            warn!("Auto-install driver USB gagal untuk {device_name}: {e:#}");
+            let _ = event_tx.send(BackendEvent::DriverInstallFinished {
+                ok: false,
+                message: format!("{e}"),
+            });
+        }
+        Err(e) => {
+            let _ = event_tx.send(BackendEvent::DriverInstallFinished {
+                ok: false,
+                message: format!("Proses instalasi driver terhenti: {e}"),
+            });
+        }
+    }
+    frames.request_repaint();
+}
+
 async fn backend_loop(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     initial_airplay_name: String,
     airplay_enabled: bool,
-    initial_usb_mode: UsbMirrorMode,
-    initial_dock_status_bar_mode: DockStatusBarMode,
     initial_dock_auto_trim_bars: bool,
-    initial_bitrate_mbps: u32,
-    initial_remote_control: bool,
     cmd_rx: Receiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
-    // Pause USB background polling completely while an active USB stream is running
-    // so iPhone ProMotion 120Hz gaming never gets interrupted by lockdownd queries!
     let usb_session_busy = Arc::new(AtomicBool::new(false));
+    let driver_install_busy = Arc::new(AtomicBool::new(false));
     let known_names: Arc<parking_lot::Mutex<HashMap<String, String>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
-    // 1. Cached USB device poller (only runs when NOT actively mirroring over USB)
+    // 1. Background USB Dock & Automatic Zero-Reboot Driver Scanner
+    //    Paused completely during active USB mirroring so streams stay 100% glitch-free!
     let poll_events = event_tx.clone();
     let poll_frames = Arc::clone(&frames);
     let poll_busy = Arc::clone(&usb_session_busy);
+    let poll_drv_busy = Arc::clone(&driver_install_busy);
     let poll_names = Arc::clone(&known_names);
     tokio::spawn(async move {
-        let mut cache: HashMap<String, DiscoveredDevice> = HashMap::new();
-        let mut last_ids: Vec<String> = Vec::new();
+        let mut attempted_driver_pids: HashSet<u16> = HashSet::new();
+        let mut last_sig: Vec<(String, bool)> = Vec::new();
         let mut first_scan = true;
+
         loop {
-            if !poll_busy.load(Ordering::Relaxed) {
-                let mut devices = discover_usb_devices_cached(&mut cache).await;
-                if devices.is_empty() {
-                    devices = discover_dock_usb_devices_fallback();
+            if !poll_busy.load(Ordering::Relaxed) && !poll_drv_busy.load(Ordering::Relaxed) {
+                let parents = tokio::task::spawn_blocking(scan_apple_composite_parents)
+                    .await
+                    .unwrap_or_default();
+
+                // Reset retry guard for any device that was unplugged
+                let present_pids: HashSet<u16> = parents.iter().map(|p| p.pid).collect();
+                attempted_driver_pids.retain(|pid| present_pids.contains(pid));
+
+                // Automatically install exact libusb-win32 Composite Parent driver for ANY new
+                // Apple device (e.g. iPad or new iPhone) without reboot!
+                if let Some(pending) = parents
+                    .iter()
+                    .find(|p| p.needs_driver_install() && !attempted_driver_pids.contains(&p.pid))
+                {
+                    attempted_driver_pids.insert(pending.pid);
+                    info!(
+                        "Perangkat Apple baru terdeteksi pada driver '{}' ({}, instance={}, PID=0x{:04X}) -> memulai auto-install driver Composite Parent...",
+                        pending.current_service,
+                        pending.composite_name,
+                        pending.instance_id,
+                        pending.pid
+                    );
+                    run_driver_install_flow(
+                        pending.pid,
+                        pending.composite_name.clone(),
+                        Arc::clone(&poll_drv_busy),
+                        poll_events.clone(),
+                        Arc::clone(&poll_frames),
+                    )
+                    .await;
+                    // Force immediate UI refresh on next iteration
+                    last_sig.clear();
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    continue;
                 }
+
+                // Discover ready libusb0 Dock Connector devices
+                let mut devices = tokio::task::spawn_blocking(discover_dock_usb_devices_fallback)
+                    .await
+                    .unwrap_or_default();
+
+                // Append any Apple devices still waiting for driver install (e.g. if user canceled UAC)
+                for p in &parents {
+                    if p.needs_driver_install() {
+                        let clean_name = p
+                            .composite_name
+                            .strip_suffix(" (Composite Parent)")
+                            .unwrap_or(&p.composite_name)
+                            .to_string();
+                        let dev_id = if !p.serial.is_empty() {
+                            p.serial.clone()
+                        } else {
+                            format!("USB-05AC-{:04X}", p.pid)
+                        };
+                        if !devices.iter().any(|d| d.id == dev_id) {
+                            devices.push(DiscoveredDevice {
+                                id: dev_id,
+                                name: clean_name,
+                                model: format!("{} • Perlu Driver USB Dock", p.composite_name),
+                                ios_version: "Driver Belum Aktif".to_string(),
+                                transport: ConnectionTransport::Usb,
+                                paired: false,
+                                needs_driver_install: true,
+                                usb_pid: Some(p.pid),
+                            });
+                        }
+                    }
+                }
+
                 {
                     let mut nm = poll_names.lock();
                     for d in &devices {
                         nm.insert(d.id.clone(), d.name.clone());
                     }
                 }
-                let current_ids: Vec<String> = devices.iter().map(|d| d.id.clone()).collect();
-                if first_scan || current_ids != last_ids {
+
+                let sig: Vec<(String, bool)> = devices
+                    .iter()
+                    .map(|d| (d.id.clone(), d.needs_driver_install))
+                    .collect();
+                if first_scan || sig != last_sig {
                     first_scan = false;
-                    last_ids = current_ids;
+                    last_sig = sig;
                     let _ = poll_events.send(BackendEvent::DevicesUpdated(devices));
                     poll_frames.request_repaint();
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
         }
     });
 
-    // 2. AirPlay receiver task (always ready for older & newer iOS devices over Wi-Fi)
+    // 2. Background Wi-Fi AirPlay receiver (optional fallback when no USB cable is plugged)
     let mut airplay_stop = Arc::new(AtomicBool::new(false));
     if airplay_enabled {
         spawn_airplay(
@@ -192,22 +281,15 @@ async fn backend_loop(
         );
     }
 
-    // Active USB / Demo session handles
     let mut active_stop: Option<Arc<AtomicBool>> = None;
     let mut active_input_tx: Option<Sender<InputCommand>> = None;
-    let mut active_usb_udid: Option<String> = None;
-    let mut usb_mirror_mode: UsbMirrorMode = initial_usb_mode;
-    let mut dock_status_bar_mode: DockStatusBarMode = initial_dock_status_bar_mode;
     let mut dock_auto_trim_bars: bool = initial_dock_auto_trim_bars;
-    let mut target_bitrate_mbps: u32 = initial_bitrate_mbps.clamp(6, 60);
-    let mut remote_control_enabled: bool = initial_remote_control;
 
     loop {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 BackendCommand::ConnectUsb(udid) => {
                     stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                    active_usb_udid = Some(udid.clone());
                     let dev_name = known_names
                         .lock()
                         .get(&udid)
@@ -218,167 +300,37 @@ async fn backend_loop(
                     active_stop = Some(Arc::clone(&stop));
                     active_input_tx = Some(in_tx);
 
-                    spawn_usb_worker(
+                    spawn_usb_dock_worker(
                         udid,
                         dev_name,
-                        usb_mirror_mode,
-                        dock_status_bar_mode,
                         dock_auto_trim_bars,
-                        target_bitrate_mbps,
-                        remote_control_enabled,
                         Arc::clone(&frames),
                         Arc::clone(&audio),
                         in_rx,
                         event_tx.clone(),
                         stop,
                         Arc::clone(&usb_session_busy),
-                        tokio::runtime::Handle::current(),
                     );
                 }
-                BackendCommand::SetUsbMirrorMode(new_mode) => {
-                    if usb_mirror_mode != new_mode {
-                        usb_mirror_mode = new_mode;
-                        if let Some(udid) = active_usb_udid.clone() {
-                            if active_stop.is_some() {
-                                stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                                tokio::time::sleep(Duration::from_millis(550)).await;
-                                let dev_name = known_names
-                                    .lock()
-                                    .get(&udid)
-                                    .cloned()
-                                    .unwrap_or_else(|| "iPhone".to_string());
-                                let stop = Arc::new(AtomicBool::new(false));
-                                let (in_tx, in_rx) = unbounded::<InputCommand>();
-                                active_stop = Some(Arc::clone(&stop));
-                                active_input_tx = Some(in_tx);
-
-                                spawn_usb_worker(
-                                    udid,
-                                    dev_name,
-                                    usb_mirror_mode,
-                                    dock_status_bar_mode,
-                                    dock_auto_trim_bars,
-                                    target_bitrate_mbps,
-                                    remote_control_enabled,
-                                    Arc::clone(&frames),
-                                    Arc::clone(&audio),
-                                    in_rx,
-                                    event_tx.clone(),
-                                    stop,
-                                    Arc::clone(&usb_session_busy),
-                                    tokio::runtime::Handle::current(),
-                                );
-                            }
-                        }
-                    }
+                BackendCommand::InstallUsbDriver { pid, device_name } => {
+                    let drv_busy = Arc::clone(&driver_install_busy);
+                    let ev_tx = event_tx.clone();
+                    let fr = Arc::clone(&frames);
+                    tokio::spawn(async move {
+                        run_driver_install_flow(pid, device_name, drv_busy, ev_tx, fr).await;
+                    });
                 }
-                BackendCommand::SetDockOptions {
-                    status_bar_mode,
-                    auto_trim_bars,
-                } => {
-                    dock_status_bar_mode = status_bar_mode;
-                    dock_auto_trim_bars = auto_trim_bars;
-                    if usb_mirror_mode == UsbMirrorMode::DockConnector
-                        && let Some(tx) = &active_input_tx
-                    {
-                        let _ = tx.send(InputCommand::SetDockOptions {
-                            status_bar_mode,
-                            auto_trim_bars,
-                        });
-                    }
-                }
-                BackendCommand::SetBitrateMbps(mbps) => {
-                    target_bitrate_mbps = mbps.clamp(6, 60);
-                    if let Some(udid) = active_usb_udid.clone() {
-                        if active_stop.is_some() {
-                            stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                            tokio::time::sleep(Duration::from_millis(350)).await;
-                            let dev_name = known_names
-                                .lock()
-                                .get(&udid)
-                                .cloned()
-                                .unwrap_or_else(|| "iPhone".to_string());
-                            let stop = Arc::new(AtomicBool::new(false));
-                            let (in_tx, in_rx) = unbounded::<InputCommand>();
-                            active_stop = Some(Arc::clone(&stop));
-                            active_input_tx = Some(in_tx);
-
-                            spawn_usb_worker(
-                                udid,
-                                dev_name,
-                                usb_mirror_mode,
-                                dock_status_bar_mode,
-                                dock_auto_trim_bars,
-                                target_bitrate_mbps,
-                                remote_control_enabled,
-                                Arc::clone(&frames),
-                                Arc::clone(&audio),
-                                in_rx,
-                                event_tx.clone(),
-                                stop,
-                                Arc::clone(&usb_session_busy),
-                                tokio::runtime::Handle::current(),
-                            );
-                        }
-                    }
-                }
-                BackendCommand::SetRemoteControl(enabled) => {
-                    remote_control_enabled = enabled;
-                    if usb_mirror_mode == UsbMirrorMode::CoreDevice {
-                        if let Some(udid) = active_usb_udid.clone() {
-                            if active_stop.is_some() {
-                                stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                                let dev_name = known_names
-                                    .lock()
-                                    .get(&udid)
-                                    .cloned()
-                                    .unwrap_or_else(|| "iPhone".to_string());
-                                let stop = Arc::new(AtomicBool::new(false));
-                                let (in_tx, in_rx) = unbounded::<InputCommand>();
-                                active_stop = Some(Arc::clone(&stop));
-                                active_input_tx = Some(in_tx);
-
-                                spawn_usb_worker(
-                                    udid,
-                                    dev_name,
-                                    usb_mirror_mode,
-                                    dock_status_bar_mode,
-                                    dock_auto_trim_bars,
-                                    target_bitrate_mbps,
-                                    remote_control_enabled,
-                                    Arc::clone(&frames),
-                                    Arc::clone(&audio),
-                                    in_rx,
-                                    event_tx.clone(),
-                                    stop,
-                                    Arc::clone(&usb_session_busy),
-                                    tokio::runtime::Handle::current(),
-                                );
-                            }
-                        }
+                BackendCommand::SetAutoTrimBars(enabled) => {
+                    dock_auto_trim_bars = enabled;
+                    if let Some(tx) = &active_input_tx {
+                        let _ = tx.send(InputCommand::SetAutoTrimBars(enabled));
                     }
                 }
                 BackendCommand::Disconnect => {
-                    active_usb_udid = None;
                     usb_session_busy.store(false, Ordering::Relaxed);
                     stop_active(&mut active_stop, &mut active_input_tx, &frames);
                     audio.flush();
                     let _ = event_tx.send(BackendEvent::Disconnected);
-                    frames.request_repaint();
-                }
-                BackendCommand::StartDemo => {
-                    active_usb_udid = None;
-                    usb_session_busy.store(false, Ordering::Relaxed);
-                    stop_active(&mut active_stop, &mut active_input_tx, &frames);
-                    let stop = Arc::new(AtomicBool::new(false));
-                    active_stop = Some(Arc::clone(&stop));
-                    spawn_demo_stream(Arc::clone(&frames), stop);
-                    let _ = event_tx.send(BackendEvent::Connected {
-                        device_name: "iPhone 16 Pro (Preview)".to_string(),
-                        transport: ConnectionTransport::Demo,
-                        control_capable: true,
-                    });
                     frames.request_repaint();
                 }
                 BackendCommand::RestartAirPlay(new_name) => {
@@ -393,13 +345,6 @@ async fn backend_loop(
                             event_tx.clone(),
                             Arc::clone(&airplay_stop),
                         );
-                    }
-                }
-                BackendCommand::Input(input_cmd) => {
-                    if let Some(tx) = &active_input_tx {
-                        let _ = tx.send(input_cmd);
-                    } else {
-                        info!("Input ignored (no interactive USB control session active)");
                     }
                 }
             }

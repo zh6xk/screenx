@@ -11,8 +11,8 @@ mod playfair_tables;
 mod recorder;
 mod state;
 mod ui;
-mod usb;
 mod usb_dock;
+mod usb_driver;
 mod vcam;
 mod video;
 mod window_fx;
@@ -27,6 +27,11 @@ use crate::state::{DisplaySettings, FrameStore};
 use crate::ui::ScreenXApp;
 
 fn main() -> eframe::Result<()> {
+    // Handle elevated zero-reboot USB Composite Parent driver installer CLI mode before starting GUI
+    if let Some(exit_code) = usb_driver::maybe_run_elevated_driver_cli() {
+        std::process::exit(exit_code);
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("screenx=info")),
@@ -45,16 +50,12 @@ fn main() -> eframe::Result<()> {
         Arc::clone(&audio),
         settings.airplay_name.clone(),
         settings.airplay_enabled,
-        settings.usb_mirror_mode,
-        settings.dock_status_bar_mode,
         settings.dock_auto_trim_bars,
-        settings.video_bitrate_mbps,
-        settings.remote_control_enabled,
     );
 
     let default_setup = match eframe::egui_wgpu::WgpuSetup::without_display_handle() {
         eframe::egui_wgpu::WgpuSetup::CreateNew(mut create_new) => {
-            // Lock to native Windows DirectX 12 only so Vulkan/OpenGL ICDs (~200+ MB driver commit) are never loaded.
+            // Lock to native Windows DirectX 12 only so Vulkan/OpenGL ICDs are never loaded.
             create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
             create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
             let base_desc_fn = create_new.device_descriptor;
@@ -72,6 +73,7 @@ fn main() -> eframe::Result<()> {
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: default_setup,
             surface: eframe::egui_wgpu::SurfaceConfig {
+                // AutoNoVsync unlocks 120Hz/144Hz/240Hz presentation with zero frame-queue latency
                 present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
                 desired_maximum_frame_latency: Some(1),
             },
@@ -79,7 +81,7 @@ fn main() -> eframe::Result<()> {
         },
         viewport: ViewportBuilder::default()
             .with_title("ScreenX")
-            .with_inner_size([880.0, 620.0])
+            .with_inner_size([860.0, 580.0])
             .with_min_inner_size([360.0, 460.0])
             .with_decorations(false)
             .with_transparent(true),

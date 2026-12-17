@@ -52,7 +52,7 @@ impl ScreenRecorder {
             Rotation::Deg0 | Rotation::Deg180 => (first_frame.width, first_frame.height),
             Rotation::Deg90 | Rotation::Deg270 => (first_frame.height, first_frame.width),
         };
-        let (out_w, out_h) = compute_even_record_dims(raw_w, raw_h, 1920);
+        let (out_w, out_h) = compute_even_record_dims(raw_w, raw_h, 2560);
 
         let rec_dir = default_recordings_dir();
         std::fs::create_dir_all(&rec_dir).context("Gagal membuat folder rekaman ScreenX")?;

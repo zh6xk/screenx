@@ -2,65 +2,108 @@ use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::state::{FrameStore, Rotation, VideoFrame};
 
-/// Maps an Apple `ProductType` (e.g. `"iPhone15,2"`, `"iPhone12,8"`, `"iPad13,4"`) to its exact
-/// physical `short_edge / long_edge` screen aspect ratio (`0.0` if unknown so dynamic detection runs).
-pub fn native_short_over_long_for_product_type(product_type: &str) -> f32 {
+/// Maps an Apple `ProductType` (e.g. `"iPhone15,2"`, `"iPad13,4"`, `"iPad16,5"`) to its exact
+/// physical native screen pixel resolution `(short_edge, long_edge)` (even-aligned).
+pub fn native_resolution_for_product_type(product_type: &str) -> Option<(u32, u32)> {
     let pt = product_type.trim();
     if pt.is_empty() {
-        return 0.0;
+        return None;
     }
-    match pt {
-        // iPhone 16 Pro Max / 17 Pro Max (1320 x 2868)
-        "iPhone17,2" | "iPhone18,2" => 1320.0 / 2868.0,
-        // iPhone 16 Pro / 17 Pro (1206 x 2622)
-        "iPhone17,1" | "iPhone18,1" => 1206.0 / 2622.0,
-        // iPhone 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus (1290 x 2796)
-        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => 1290.0 / 2796.0,
-        // iPhone 14 Pro / 15 / 15 Pro / 16 (1179 x 2556)
-        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => 1179.0 / 2556.0,
-        // iPhone 12 Pro Max / 13 Pro Max / 14 Plus (1284 x 2778)
-        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => 1284.0 / 2778.0,
-        // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e (1170 x 2532)
+    let raw = match pt {
+        // iPhone 16 Pro Max / 17 Pro Max
+        "iPhone17,2" | "iPhone18,2" => Some((1320, 2868)),
+        // iPhone 16 Pro / 17 Pro
+        "iPhone17,1" | "iPhone18,1" => Some((1206, 2622)),
+        // iPhone 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus
+        "iPhone15,3" | "iPhone15,5" | "iPhone16,2" | "iPhone17,4" => Some((1290, 2796)),
+        // iPhone 14 Pro / 15 / 15 Pro / 16
+        "iPhone15,2" | "iPhone15,4" | "iPhone16,1" | "iPhone17,3" => Some((1179, 2556)),
+        // iPhone 12 Pro Max / 13 Pro Max / 14 Plus
+        "iPhone13,4" | "iPhone14,3" | "iPhone14,8" => Some((1284, 2778)),
+        // iPhone 12 / 12 Pro / 13 / 13 Pro / 14 / 16e
         "iPhone13,2" | "iPhone13,3" | "iPhone14,2" | "iPhone14,5" | "iPhone14,7" | "iPhone17,5" => {
-            1170.0 / 2532.0
+            Some((1170, 2532))
         }
-        // iPhone XR / 11 (828 x 1792) & XS Max / 11 Pro Max (1242 x 2688)
-        "iPhone11,8" | "iPhone12,1" | "iPhone11,4" | "iPhone11,6" | "iPhone12,5" => {
-            1242.0 / 2688.0
-        }
-        // iPhone X / XS / 11 Pro / 12 mini / 13 mini (1125 x 2436)
+        // iPhone XS Max / 11 Pro Max
+        "iPhone11,4" | "iPhone11,6" | "iPhone12,5" => Some((1242, 2688)),
+        // iPhone XR / 11
+        "iPhone11,8" | "iPhone12,1" => Some((828, 1792)),
+        // iPhone X / XS / 11 Pro / 12 mini / 13 mini
         "iPhone10,3" | "iPhone10,6" | "iPhone11,2" | "iPhone12,3" | "iPhone13,1" | "iPhone14,4" => {
-            1125.0 / 2436.0
+            Some((1125, 2436))
         }
-        // iPhone SE (2nd & 3rd gen) — classic 16:9
-        "iPhone12,8" | "iPhone14,6" => 9.0 / 16.0,
-        // Legacy iPhone 5s / 6 / 6s / 7 / 8 / Plus (iPhone6,*..iPhone10,5 except X)
+        // iPhone 6 Plus / 6s Plus / 7 Plus / 8 Plus
+        "iPhone7,1" | "iPhone8,2" | "iPhone9,2" | "iPhone9,4" | "iPhone10,2" | "iPhone10,5" => {
+            Some((1080, 1920))
+        }
+        // iPhone 6 / 6s / 7 / 8 / SE (2nd & 3rd gen)
+        "iPhone7,2" | "iPhone8,1" | "iPhone9,1" | "iPhone9,3" | "iPhone10,1" | "iPhone10,4"
+        | "iPhone12,8" | "iPhone14,6" => Some((750, 1334)),
+        // iPad Pro 13" M4
+        "iPad16,5" | "iPad16,6" => Some((2064, 2752)),
+        // iPad Pro 11" M4
+        "iPad16,3" | "iPad16,4" => Some((1668, 2420)),
+        // iPad Pro 12.9" (3rd-6th gen) & iPad Air 13" (M2/M3)
+        "iPad8,5" | "iPad8,6" | "iPad8,7" | "iPad8,8" | "iPad8,11" | "iPad8,12"
+        | "iPad13,8" | "iPad13,9" | "iPad13,10" | "iPad13,11"
+        | "iPad14,5" | "iPad14,6" | "iPad14,10" | "iPad14,11"
+        | "iPad15,5" | "iPad15,6" => Some((2048, 2732)),
+        // iPad Pro 11" (1st-4th gen)
+        "iPad8,1" | "iPad8,2" | "iPad8,3" | "iPad8,4" | "iPad8,9" | "iPad8,10"
+        | "iPad13,4" | "iPad13,5" | "iPad13,6" | "iPad13,7"
+        | "iPad14,3" | "iPad14,4" => Some((1668, 2388)),
+        // iPad Air 4/5/11" (M2/M3) & iPad 10th/11th gen
+        "iPad13,1" | "iPad13,2" | "iPad13,16" | "iPad13,17" | "iPad13,18" | "iPad13,19"
+        | "iPad14,8" | "iPad14,9" | "iPad15,3" | "iPad15,4" | "iPad15,7" | "iPad15,8" => {
+            Some((1640, 2360))
+        }
+        // iPad mini 6 / 7
+        "iPad14,1" | "iPad14,2" | "iPad16,1" | "iPad16,2" => Some((1488, 2266)),
+        // iPad Pro 10.5" & iPad Air 3
+        "iPad7,3" | "iPad7,4" | "iPad11,3" | "iPad11,4" => Some((1668, 2224)),
+        // iPad 7th / 8th / 9th gen
+        "iPad7,11" | "iPad7,12" | "iPad11,6" | "iPad11,7" | "iPad12,1" | "iPad12,2" => {
+            Some((1620, 2160))
+        }
+        // Classic Retina iPads (4:3 1536x2048)
+        "iPad4,1" | "iPad4,2" | "iPad4,3" | "iPad4,4" | "iPad4,5" | "iPad4,6"
+        | "iPad5,1" | "iPad5,2" | "iPad5,3" | "iPad5,4"
+        | "iPad6,3" | "iPad6,4" | "iPad6,11" | "iPad6,12"
+        | "iPad7,5" | "iPad7,6" | "iPad11,1" | "iPad11,2" => Some((1536, 2048)),
+        // Classic iPad Pro 12.9" 1st/2nd gen
+        "iPad6,7" | "iPad6,8" | "iPad7,1" | "iPad7,2" => Some((2048, 2732)),
+        // Future unknown iPhones default to modern 19.5:9 Retina
         s if s.starts_with("iPhone") => {
             if let Some((maj_s, _)) = s["iPhone".len()..].split_once(',')
                 && let Ok(maj) = maj_s.parse::<u32>()
                 && maj <= 10
             {
-                9.0 / 16.0
+                Some((1080, 1920))
             } else {
-                1179.0 / 2556.0
+                Some((1179, 2556))
             }
         }
-        // iPad Pro 12.9" / 13" (3:4 = 2048 x 2732)
-        s if s.starts_with("iPad") && (s.ends_with(",5") || s.ends_with(",6")) => 2048.0 / 2732.0,
-        // Modern iPad Air / Pro 11" / mini 6 (~0.695..0.699); return 0.0 so outer-matte probe
-        // distinguishes exact 1668:2388 / 1640:2360 / 3:4 without ever clipping!
-        s if s.starts_with("iPad") => 0.0,
-        _ => 0.0,
-    }
+        // Future unknown iPads default to modern 11" Pro class
+        s if s.starts_with("iPad") => Some((1668, 2388)),
+        _ => None,
+    };
+    raw
+}
+
+/// Maps an Apple `ProductType` to its exact physical `short_edge / long_edge` screen aspect ratio
+/// (`0.0` if unknown so dynamic outer-matte detection runs).
+pub fn native_short_over_long_for_product_type(product_type: &str) -> f32 {
+    native_resolution_for_product_type(product_type)
+        .map(|(s, l)| (s as f32) / (l as f32))
+        .unwrap_or(0.0)
 }
 
 /// Lock-free runtime configuration for Pure USB Dock Connector (`"Valeria": false`) HDMI matte trimming.
@@ -71,8 +114,21 @@ pub struct DockMatteConfig {
 }
 
 impl DockMatteConfig {
+    #[cfg(test)]
     pub fn new(enabled: bool, product_type: &str) -> Arc<Self> {
         let ratio = native_short_over_long_for_product_type(product_type);
+        Self::with_ratio(enabled, ratio)
+    }
+
+    pub fn with_native_dims(enabled: bool, native_dims: Option<(u32, u32)>, product_type: &str) -> Arc<Self> {
+        let ratio = native_dims
+            .filter(|&(s, l)| s >= 320 && l >= 320)
+            .map(|(s, l)| (s.min(l) as f32) / (s.max(l) as f32))
+            .unwrap_or_else(|| native_short_over_long_for_product_type(product_type));
+        Self::with_ratio(enabled, ratio)
+    }
+
+    fn with_ratio(enabled: bool, ratio: f32) -> Arc<Self> {
         Arc::new(Self {
             enabled: AtomicBool::new(enabled),
             short_over_long_bits: AtomicU32::new(ratio.to_bits()),
@@ -484,7 +540,6 @@ impl H264Decoder {
                 let (final_pixels, fw, fh) = if let Some(ref mut trimmer) = self.matte_trimmer {
                     trimmer.process(pixels, w, h)
                 } else {
-                    clean_idle_dynamic_island(&mut pixels, w, h);
                     (pixels, w, h)
                 };
                 self.seq += 1;
@@ -677,7 +732,8 @@ impl HevcPipeDecoder {
         let fmt_arg = if is_h264 { "h264" } else { "hevc" };
         let codec_label = if is_h264 { "H.264" } else { "HEVC" };
         let aud_nal: &'static [u8] = if is_h264 { H264_AUD_NAL } else { HEVC_AUD_NAL };
-        let queue_cap = if is_h264 { 24 } else { 8 };
+        // Deep 32-frame ring keeps native Retina & 120fps ProMotion bursts completely stall-free
+        let queue_cap = 32;
 
         let args: Vec<&str> = if !force_cpu && has_nvidia_cuda() {
             info!("Using NVIDIA CUDA hardware {codec_label} decoder (low-latency mode)");
@@ -806,8 +862,9 @@ impl HevcPipeDecoder {
 
         #[cfg(windows)]
         let (mut stdin_writer, stdin_stdio, stdout_reader, stdout_stdio) = {
-            let (in_w, in_child) = create_large_pipe(1024 * 1024, true)?;
-            let (out_r, out_child) = create_large_pipe(16 * 1024 * 1024, false)?;
+            let (in_w, in_child) = create_large_pipe(2 * 1024 * 1024, true)?;
+            // 32 MB kernel pipe buffer transfers full native Retina (up to 2880x2880 RGBA) in one I/O op
+            let (out_r, out_child) = create_large_pipe(32 * 1024 * 1024, false)?;
             (in_w, in_child, out_r, out_child)
         };
 
@@ -893,7 +950,6 @@ impl HevcPipeDecoder {
                     let (final_pixels, fw, fh) = if let Some(ref mut trimmer) = matte_trimmer {
                         trimmer.process(pixels, w, h)
                     } else {
-                        clean_idle_dynamic_island(&mut pixels, w, h);
                         (pixels, w, h)
                     };
 
@@ -923,18 +979,6 @@ impl HevcPipeDecoder {
 
     pub fn is_alive(&self) -> bool {
         self.running.load(Ordering::Relaxed)
-    }
-
-    pub fn push_nal(&mut self, annex_b: Vec<u8>) -> Result<()> {
-        if let Some(tx) = self.nal_tx.as_ref() {
-            match tx.try_send(annex_b) {
-                Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => {}
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                    anyhow::bail!("Video writer channel closed");
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Reliable push for lossless USB Bulk streams (Dock Connector) so inter-coded P-frames are never dropped.
@@ -993,392 +1037,6 @@ impl Drop for HevcPipeDecoder {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// Interactive 60fps synthetic iOS preview renderer so the user can immediately test
-/// the macOS frosted window, dark/light themes, WinRT OCR copy-paste, and PIN unlock
-/// even before connecting a physical iPhone/iPad.
-pub fn spawn_demo_stream(frames: Arc<FrameStore>, stop_flag: Arc<AtomicBool>) {
-    std::thread::Builder::new()
-        .name("demo-60fps".into())
-        .spawn(move || {
-            let w: usize = 390;
-            let h: usize = 844;
-            let start = Instant::now();
-            let mut seq = 0u64;
-            let frame_interval = Duration::from_micros(16_667); // 60 fps
-
-            frames.set_control_status(true, "Interactive Preview");
-            while !stop_flag.load(Ordering::Relaxed) {
-                let tick_start = Instant::now();
-                let t = start.elapsed().as_secs_f32();
-                let mut pixels = alloc_zeroed_pixels(w * h);
-                const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
-                let rgba = unsafe {
-                    std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4)
-                };
-
-                // Rich iOS-style animated gradient wallpaper
-                for y in 0..h {
-                    let fy = y as f32 / h as f32;
-                    for x in 0..w {
-                        let fx = x as f32 / w as f32;
-                        let wave = ((fx * 3.2 + t * 0.65).sin() * 0.5 + 0.5)
-                            * ((fy * 2.5 - t * 0.45).cos() * 0.5 + 0.5);
-                        let r = (18.0 + 48.0 * wave + 32.0 * (1.0 - fy)).clamp(0.0, 255.0) as u8;
-                        let g = (28.0 + 75.0 * fy + 45.0 * wave).clamp(0.0, 255.0) as u8;
-                        let b = (68.0 + 135.0 * (1.0 - fy * 0.4) + 30.0 * wave).clamp(0.0, 255.0) as u8;
-                        let idx = (y * w + x) * 4;
-                        rgba[idx] = r;
-                        rgba[idx + 1] = g;
-                        rgba[idx + 2] = b;
-                        rgba[idx + 3] = 255;
-                    }
-                }
-
-                // Dynamic Island pill
-                fill_rounded_rect(rgba, w, h, 132, 14, 126, 34, 17, [10, 10, 14, 245]);
-
-                // Frosted notification card with crisp bitmap text for real Windows OCR testing!
-                fill_rounded_rect(rgba, w, h, 24, 210, 342, 152, 22, [245, 248, 255, 232]);
-                draw_bitmap_text(rgba, w, h, 44, 234, 2, "SCREENX LIVE PREVIEW", [20, 24, 34, 255]);
-                draw_bitmap_text(rgba, w, h, 44, 268, 2, "SMOOTH 60FPS MIRROR", [45, 58, 82, 255]);
-                draw_bitmap_text(rgba, w, h, 44, 300, 2, "CODE: 482910", [16, 110, 220, 255]);
-                draw_bitmap_text(rgba, w, h, 44, 332, 2, "TRY OCR COPY NOW", [70, 82, 104, 255]);
-
-                // Clock text at top
-                draw_bitmap_text(rgba, w, h, 122, 92, 5, "09:41", [255, 255, 255, 245]);
-
-                // Second glass card (status widget)
-                fill_rounded_rect(rgba, w, h, 24, 386, 342, 110, 22, [22, 28, 44, 195]);
-                draw_bitmap_text(rgba, w, h, 44, 410, 2, "USB + AIRPLAY READY", [235, 242, 255, 255]);
-                draw_bitmap_text(rgba, w, h, 44, 446, 2, "WIN10/11 FROSTED UI", [140, 200, 255, 255]);
-
-                // Bottom iOS dock
-                fill_rounded_rect(rgba, w, h, 20, 728, 350, 86, 28, [255, 255, 255, 52]);
-                let icon_colors = [
-                    [52, 199, 89, 255],
-                    [10, 132, 255, 255],
-                    [255, 159, 10, 255],
-                    [255, 55, 95, 255],
-                ];
-                for (i, col) in icon_colors.iter().enumerate() {
-                    let ix = 42 + i * 82;
-                    let bob = ((t * 2.2 + i as f32 * 0.9).sin() * 2.0) as i32;
-                    fill_rounded_rect(
-                        rgba,
-                        w,
-                        h,
-                        ix,
-                        (742 + bob) as usize,
-                        58,
-                        58,
-                        14,
-                        *col,
-                    );
-                }
-
-                // Home indicator
-                fill_rounded_rect(rgba, w, h, 126, 828, 138, 5, 2, [255, 255, 255, 220]);
-
-                seq += 1;
-                frames.push_frame(
-                    VideoFrame::from_color_image(egui::ColorImage::new([w, h], pixels), seq),
-                    "RGBA",
-                    "Preview",
-                );
-
-                let elapsed = tick_start.elapsed();
-                if elapsed < frame_interval {
-                    std::thread::sleep(frame_interval - elapsed);
-                }
-            }
-            warn!("Demo preview stream stopped");
-        })
-        .ok();
-}
-
-fn fill_rounded_rect(
-    rgba: &mut [u8],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    rw: usize,
-    rh: usize,
-    r: usize,
-    color: [u8; 4],
-) {
-    let alpha = color[3] as f32 / 255.0;
-    let inv = 1.0 - alpha;
-    let x1 = (x0 + rw).min(w);
-    let y1 = (y0 + rh).min(h);
-    let rf = r as f32;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let dx = if x < x0 + r {
-                (x0 + r - x) as f32
-            } else if x >= x1.saturating_sub(r) {
-                (x + 1 - x1.saturating_sub(r)) as f32
-            } else {
-                0.0
-            };
-            let dy = if y < y0 + r {
-                (y0 + r - y) as f32
-            } else if y >= y1.saturating_sub(r) {
-                (y + 1 - y1.saturating_sub(r)) as f32
-            } else {
-                0.0
-            };
-            if dx * dx + dy * dy > rf * rf {
-                continue;
-            }
-            let idx = (y * w + x) * 4;
-            rgba[idx] = (color[0] as f32 * alpha + rgba[idx] as f32 * inv) as u8;
-            rgba[idx + 1] = (color[1] as f32 * alpha + rgba[idx + 1] as f32 * inv) as u8;
-            rgba[idx + 2] = (color[2] as f32 * alpha + rgba[idx + 2] as f32 * inv) as u8;
-            rgba[idx + 3] = 255;
-        }
-    }
-}
-
-/// Tiny crisp 5x7 uppercase/digit bitmap font for legible demo OCR text.
-fn draw_bitmap_text(
-    rgba: &mut [u8],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    scale: usize,
-    text: &str,
-    color: [u8; 4],
-) {
-    let mut cx = x0;
-    for ch in text.chars() {
-        let glyph = glyph_5x7(ch);
-        for (row, bits) in glyph.iter().enumerate() {
-            for col in 0..5 {
-                if (bits >> (4 - col)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = cx + col * scale + sx;
-                            let py = y0 + row * scale + sy;
-                            if px < w && py < h {
-                                let idx = (py * w + px) * 4;
-                                rgba[idx] = color[0];
-                                rgba[idx + 1] = color[1];
-                                rgba[idx + 2] = color[2];
-                                rgba[idx + 3] = 255;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 6 * scale;
-    }
-}
-
-fn glyph_5x7(c: char) -> [u8; 7] {
-    match c.to_ascii_uppercase() {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        _ => [0x00; 7],
-    }
-}
-
-/// Seamlessly removes the idle black Dynamic Island cutout pill baked by iOS CoreDevice
-/// when NO microphone/camera privacy dot or Live Activity content is active inside it.
-pub fn clean_idle_dynamic_island(pixels: &mut [egui::Color32], w: usize, h: usize) {
-    if w < 240 || h < 240 || pixels.len() != w * h {
-        return;
-    }
-
-    // CoreDevice always delivers native portrait dimensions (h > w), even during Landscape games.
-    if h > w {
-        clean_idle_island_portrait(pixels, w, h);
-    }
-}
-
-fn clean_idle_island_portrait(pixels: &mut [egui::Color32], w: usize, h: usize) {
-    // Dynamic Island sits centered horizontally (~0.31..0.69 * w) near the top (~0.008..0.066 * h).
-    let x_scan_min = ((w as f32 * 0.30) as usize).min(w - 1);
-    let x_scan_max = ((w as f32 * 0.70) as usize).min(w - 1);
-    let y_scan_min = ((h as f32 * 0.007) as usize).max(3).min(h - 4);
-    let y_scan_max = ((h as f32 * 0.068) as usize).min(h - 4);
-    if x_scan_min >= x_scan_max || y_scan_min + 12 >= y_scan_max {
-        return;
-    }
-
-    #[inline]
-    fn is_pill_black(c: egui::Color32) -> bool {
-        c.r() <= 20 && c.g() <= 20 && c.b() <= 20
-    }
-
-    #[inline]
-    fn is_active_indicator_pixel(c: egui::Color32) -> bool {
-        let max_ch = c.r().max(c.g()).max(c.b());
-        max_ch > 40
-    }
-
-    // Quick reject: center of Dynamic Island (x = 0.50*w, y = 0.033*h) must be pure pill black,
-    // and must NOT be an expanded Live Activity wider than standard idle pill (check x = 0.25*w & 0.75*w).
-    let mid_y = ((h as f32 * 0.033) as usize).clamp(y_scan_min, y_scan_max);
-    if !is_pill_black(pixels[mid_y * w + w / 2]) {
-        return;
-    }
-    let left_probe_x = (w as f32 * 0.24) as usize;
-    let right_probe_x = (w as f32 * 0.76) as usize;
-    if is_pill_black(pixels[mid_y * w + left_probe_x])
-        && is_pill_black(pixels[mid_y * w + right_probe_x])
-    {
-        // Either full-screen black background or wide expanded Live Activity -> no-op needed.
-        return;
-    }
-
-    let min_core_h = ((h as f32 * 0.022) as usize).max(6);
-    let max_core_h = ((h as f32 * 0.054) as usize).max(min_core_h + 4);
-
-    let span_len = x_scan_max - x_scan_min + 1;
-    let mut col_bounds: Vec<Option<(usize, usize)>> = vec![None; span_len];
-    let mut sandwiched_active_cols = 0usize;
-    let mut valid_pill_cols = 0usize;
-
-    for (idx, x) in (x_scan_min..=x_scan_max).enumerate() {
-        let mut first_dark: Option<usize> = None;
-        let mut last_dark: usize = 0;
-        for y in y_scan_min..=y_scan_max {
-            if is_pill_black(pixels[y * w + x]) {
-                if first_dark.is_none() {
-                    first_dark = Some(y);
-                }
-                last_dark = y;
-            }
-        }
-
-        let Some(y0) = first_dark else {
-            continue;
-        };
-        let y1 = last_dark;
-
-        // Must detach cleanly from scan ceiling/floor (otherwise background itself is black there)
-        if y0 <= y_scan_min + 1 || y1 >= y_scan_max - 1 {
-            continue;
-        }
-        let run_h = y1 - y0 + 1;
-        if run_h > max_core_h {
-            // Expanded Dynamic Island vertically -> abort without touching
-            return;
-        }
-
-        // Check if ANY bright pixel (orange mic dot, green cam dot, text/icon) sits inside [y0..=y1]
-        let mut has_inner_activity = false;
-        for y in y0..=y1 {
-            if is_active_indicator_pixel(pixels[y * w + x]) {
-                has_inner_activity = true;
-                break;
-            }
-        }
-        if has_inner_activity {
-            sandwiched_active_cols += 1;
-            if sandwiched_active_cols >= 3 {
-                // Active microphone/camera indicator or Live Activity detected -> preserve Dynamic Island!
-                return;
-            }
-        }
-
-        if run_h >= 4 {
-            col_bounds[idx] = Some((y0, y1));
-            if run_h >= min_core_h {
-                valid_pill_cols += 1;
-            }
-        }
-    }
-
-    // Require a genuine Dynamic Island capsule width (~0.18..0.38 of portrait width)
-    let min_expected_cols = (w as f32 * 0.16) as usize;
-    let max_expected_cols = (w as f32 * 0.39) as usize;
-    if valid_pill_cols < min_expected_cols || valid_pill_cols > max_expected_cols {
-        return;
-    }
-
-    // Seamless vertical (portrait-Y) + anti-aliased 3px rim inpainting across each detected capsule column.
-    // Because Landscape UI dividers lie along constant portrait-X, interpolating along portrait-Y
-    // preserves horizontal banners, lines, and gradients across the former pill region!
-    for (idx, bounds) in col_bounds.iter().copied().enumerate() {
-        let Some((y0, y1)) = bounds else {
-            continue;
-        };
-        let x = x_scan_min + idx;
-        let top_anchor = y0.saturating_sub(3).max(1);
-        let bot_anchor = (y1 + 3).min(h - 2);
-        if bot_anchor <= top_anchor {
-            continue;
-        }
-
-        // Light 3-tap horizontal average on anchors to avoid single-pixel noise streaks
-        let xl = x.saturating_sub(1);
-        let xr = (x + 1).min(w - 1);
-        let top_c = avg3_color(
-            pixels[top_anchor * w + xl],
-            pixels[top_anchor * w + x],
-            pixels[top_anchor * w + xr],
-        );
-        let bot_c = avg3_color(
-            pixels[bot_anchor * w + xl],
-            pixels[bot_anchor * w + x],
-            pixels[bot_anchor * w + xr],
-        );
-
-        let span = (bot_anchor - top_anchor) as f32;
-        for y in (top_anchor + 1)..bot_anchor {
-            let t = (y - top_anchor) as f32 / span;
-            let r = (top_c[0] * (1.0 - t) + bot_c[0] * t).round() as u8;
-            let g = (top_c[1] * (1.0 - t) + bot_c[1] * t).round() as u8;
-            let b = (top_c[2] * (1.0 - t) + bot_c[2] * t).round() as u8;
-            pixels[y * w + x] = egui::Color32::from_rgba_unmultiplied(r, g, b, 255);
-        }
-    }
-}
-
-#[inline]
-fn avg3_color(a: egui::Color32, b: egui::Color32, c: egui::Color32) -> [f32; 3] {
-    [
-        (a.r() as f32 + b.r() as f32 * 2.0 + c.r() as f32) * 0.25,
-        (a.g() as f32 + b.g() as f32 * 2.0 + c.g() as f32) * 0.25,
-        (a.b() as f32 + b.b() as f32 * 2.0 + c.b() as f32) * 0.25,
-    ]
 }
 
 /// Fallback visual orientation detector when SpringBoardServices is not active (e.g. Wi-Fi AirPlay).

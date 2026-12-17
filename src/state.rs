@@ -15,6 +15,7 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
+    #[allow(dead_code)]
     pub fn from_rgba(width: usize, height: usize, rgba: &[u8], seq: u64) -> Self {
         let image = Arc::new(egui::ColorImage::from_rgba_unmultiplied([width, height], rgba));
         Self {
@@ -75,7 +76,6 @@ pub struct StreamStats {
     pub frames_received: u64,
     pub last_frame_time: Option<Instant>,
     pub audio_active: bool,
-    pub control_capable: bool,
     pub control_backend: String,
 }
 
@@ -162,10 +162,12 @@ impl FrameStore {
         stats.bitrate_mbps = 0.0;
         stats.bytes_window = 0;
         stats.bitrate_window_start = None;
+        stats.width = 0;
+        stats.height = 0;
         stats.last_frame_time = None;
     }
 
-    /// Report hardware RTP CVO orientation (highest priority, immediate commit).
+    /// Report hardware orientation (highest priority, immediate commit).
     pub fn report_cvo_rotation(&self, rot: Rotation) {
         let mut ar = self.auto_rot.lock();
         ar.cvo_seen = true;
@@ -177,7 +179,7 @@ impl FrameStore {
         }
     }
 
-    /// Report visually detected orientation from iOS Home Indicator / aspect ratio (2-hit hysteresis).
+    /// Report visually detected orientation (2-hit hysteresis).
     pub fn report_visual_rotation(&self, rot: Rotation) {
         let mut ar = self.auto_rot.lock();
         if ar.cvo_seen {
@@ -228,10 +230,8 @@ impl FrameStore {
         self.stats.lock().clone()
     }
 
-    pub fn set_control_status(&self, capable: bool, backend: impl Into<String>) {
-        let mut stats = self.stats.lock();
-        stats.control_capable = capable;
-        stats.control_backend = backend.into();
+    pub fn set_control_status(&self, _capable: bool, backend: impl Into<String>) {
+        self.stats.lock().control_backend = backend.into();
     }
 
     pub fn set_audio_active(&self, active: bool) {
@@ -247,14 +247,16 @@ pub struct DiscoveredDevice {
     pub ios_version: String,
     pub transport: ConnectionTransport,
     pub paired: bool,
-    pub supports_control: bool,
+    #[serde(default)]
+    pub needs_driver_install: bool,
+    #[serde(default)]
+    pub usb_pid: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionTransport {
     Usb,
     AirPlay,
-    Demo,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,13 +264,6 @@ pub enum GlassStyle {
     FrostedAcrylic,
     FrostedMica,
     Solid,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScaleMode {
-    Fit,
-    Fill,
-    ActualSize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,47 +294,6 @@ impl Rotation {
     }
 }
 
-/// USB mirroring engine selection: DouWan-style `Dock Connector` vs Apple `CoreDevice`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum UsbMirrorMode {
-    /// DouWan-style QuickTime/Valeria USB Bulk AV mode: iPhone displays **"Dock Connector"**,
-    /// streams lossless 48 kHz LPCM audio + hardware video with zero DDI/Developer Mode required.
-    #[default]
-    DockConnector,
-    /// iOS 17+ CoreDevice DisplayService tunnel: iPhone displays *Paired Computer*, supports USB HID control.
-    CoreDevice,
-}
-
-impl UsbMirrorMode {
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::DockConnector => "Dock Connector ★",
-            Self::CoreDevice => "Computer (HID)",
-        }
-    }
-}
-
-/// Status bar & display profile for USB `Dock Connector` (`0xFF/0x2A`):
-/// - `PureNative`: `"Valeria": false`, `DisplaySize: 1920.0 x 1200.0` — Pure hardware Dock Connector
-///   (`SCREEN_MODE_DEVICE_BASE`) keeping the iPhone's **real clock & real battery** (`jam & baterai asli`).
-/// - `Presentation941`: `"Valeria": true`, `DisplaySize: 1024.0 x 720.0` — Apple/DouWan `9:41`
-///   presentation status bar override & full battery indicator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum DockStatusBarMode {
-    #[default]
-    PureNative,
-    Presentation941,
-}
-
-impl DockStatusBarMode {
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::PureNative => "Asli (Murni) ★",
-            Self::Presentation941 => "Demo 9:41",
-        }
-    }
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -347,12 +301,12 @@ const fn default_true() -> bool {
 /// Audio source mode for MP4 screen recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RecordMicMode {
-    /// Pure iPhone game/system audio only.
+    /// Pure iPhone/iPad game & system audio only.
     #[default]
     PhoneOnly,
-    /// iPhone audio mixed with Laptop Microphone.
+    /// Device audio mixed with Laptop Microphone.
     LaptopMic,
-    /// iPhone audio mixed with Phone/Headset external mic (or pure iPhone audio if none attached).
+    /// Device audio mixed with Phone/Headset external mic.
     PhoneMic,
 }
 
@@ -367,9 +321,9 @@ impl RecordMicMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::PhoneOnly => "Audio HP Saja",
+            Self::PhoneOnly => "Audio Perangkat Saja",
             Self::LaptopMic => "+ Mic Laptop",
-            Self::PhoneMic => "+ Mic HP",
+            Self::PhoneMic => "+ Mic Eksternal",
         }
     }
 
@@ -387,24 +341,12 @@ pub struct DisplaySettings {
     pub dark_mode: bool,
     pub glass_style: GlassStyle,
     pub glass_opacity: f32,
-    #[serde(default)]
-    pub sidebar_collapsed: bool,
-    pub show_bezel: bool,
     pub always_on_top: bool,
-    pub show_stats_hud: bool,
-    pub scale_mode: ScaleMode,
     pub rotation: Rotation,
-    /// Sweet-spot 20 Mbps default keeps iOS ProMotion 120Hz cool during PUBG Mobile while staying sharp.
-    pub video_bitrate_mbps: u32,
-    pub remote_control_enabled: bool,
     pub audio_muted: bool,
     pub audio_volume: f32,
     pub airplay_name: String,
     pub airplay_enabled: bool,
-    #[serde(default)]
-    pub usb_mirror_mode: UsbMirrorMode,
-    #[serde(default)]
-    pub dock_status_bar_mode: DockStatusBarMode,
     #[serde(default = "default_true")]
     pub dock_auto_trim_bars: bool,
     #[serde(default)]
@@ -417,20 +359,12 @@ impl Default for DisplaySettings {
             dark_mode: true,
             glass_style: GlassStyle::FrostedMica,
             glass_opacity: 0.94,
-            sidebar_collapsed: false,
-            show_bezel: false,
             always_on_top: false,
-            show_stats_hud: false,
-            scale_mode: ScaleMode::Fit,
             rotation: Rotation::Deg0,
-            video_bitrate_mbps: 20,
-            remote_control_enabled: false,
             audio_muted: false,
             audio_volume: 0.90,
             airplay_name: "ScreenX".to_string(),
             airplay_enabled: true,
-            usb_mirror_mode: UsbMirrorMode::DockConnector,
-            dock_status_bar_mode: DockStatusBarMode::PureNative,
             dock_auto_trim_bars: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
         }
@@ -462,33 +396,7 @@ pub struct OcrResult {
 
 #[derive(Debug, Clone)]
 pub enum InputCommand {
-    PointerDown { x: f32, y: f32 },
-    PointerMove { x: f32, y: f32 },
-    PointerUp,
-    Scroll { dx: f32, dy: f32 },
-    TypeText(String),
-    KeyPress(SystemKey),
-    UnlockPin(String),
-    SetDeviceClipboard(String),
-    PullDeviceClipboard,
-    SetDockOptions {
-        status_bar_mode: DockStatusBarMode,
-        auto_trim_bars: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemKey {
-    Home,
-    Lock,
-    Backspace,
-    Enter,
-    Escape,
-    Tab,
-    ArrowUp,
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
+    SetAutoTrimBars(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -496,10 +404,16 @@ pub enum BackendEvent {
     DevicesUpdated(Vec<DiscoveredDevice>),
     StatusMessage(String),
     ErrorMessage(String),
+    DriverInstalling {
+        device_name: String,
+    },
+    DriverInstallFinished {
+        ok: bool,
+        message: String,
+    },
     Connected {
         device_name: String,
         transport: ConnectionTransport,
-        control_capable: bool,
     },
     Disconnected,
     AirPlayReady {
@@ -507,23 +421,15 @@ pub enum BackendEvent {
         local_ip: String,
         port: u16,
     },
-    DeviceClipboardReceived(String),
 }
 
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ConnectUsb(String),
-    SetUsbMirrorMode(UsbMirrorMode),
-    SetDockOptions {
-        status_bar_mode: DockStatusBarMode,
-        auto_trim_bars: bool,
-    },
-    SetBitrateMbps(u32),
-    SetRemoteControl(bool),
+    InstallUsbDriver { pid: u16, device_name: String },
+    SetAutoTrimBars(bool),
     Disconnect,
-    StartDemo,
     RestartAirPlay(String),
-    Input(InputCommand),
 }
 
 pub struct BackendChannels {

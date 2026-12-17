@@ -134,48 +134,67 @@ impl NativeVSyncPacer {
 
         if is_discontinuity {
             // Cold start or resume from static screen -> zero artificial delay on the very first frame!
-            self.next_target_qpc = arrival_qpc + cushion.round() as i64;
-            let k = ((now_qpc - vblank.qpc_vblank) as f64 / refresh as f64).ceil() as i64;
-            let first_vb = vblank.qpc_vblank + k * refresh;
+            self.next_target_qpc = arrival_qpc.saturating_add(cushion.round() as i64);
+            let k_f = (now_qpc.saturating_sub(vblank.qpc_vblank) as f64) / (refresh as f64);
+            let first_vb = if k_f.is_finite() && k_f.abs() < 1e9 {
+                vblank
+                    .qpc_vblank
+                    .saturating_add((k_f.ceil() as i64).saturating_mul(refresh))
+            } else {
+                now_qpc.saturating_add(refresh)
+            };
             self.last_scheduled_vblank = first_vb;
             return (now_qpc, first_vb);
         }
 
         // Advance ideal continuous presentation clock by one exact source frame interval.
-        self.next_target_qpc += interval.round() as i64;
+        self.next_target_qpc = self.next_target_qpc.saturating_add(interval.round() as i64);
 
         // PLL drift & queue-depth servo: eliminates iPhone-vs-PC crystal drift while preventing
         // USB arrival jitter from leaking into the VBlank cadence.
-        let ideal_from_arrival = arrival_qpc + cushion.round() as i64;
-        let err = ideal_from_arrival - self.next_target_qpc;
+        let ideal_from_arrival = arrival_qpc.saturating_add(cushion.round() as i64);
+        let err = ideal_from_arrival.saturating_sub(self.next_target_qpc);
         if remaining_in_queue >= 2 {
             let catchup = (err as f64 * 0.35).round() as i64;
-            self.next_target_qpc = (self.next_target_qpc + catchup).min(now_qpc);
+            self.next_target_qpc = self.next_target_qpc.saturating_add(catchup).min(now_qpc);
         } else {
             let max_nudge = 0.35 * ticks_per_ms;
             let nudge = (err as f64 * 0.05).clamp(-max_nudge, max_nudge);
-            self.next_target_qpc += nudge.round() as i64;
+            self.next_target_qpc = self.next_target_qpc.saturating_add(nudge.round() as i64);
         }
 
         // Hard latency ceiling: never schedule more than 1.25 frames ahead of current time.
-        let max_future = now_qpc + (1.25 * interval) as i64;
+        let max_future = now_qpc.saturating_add((1.25 * interval) as i64);
         if self.next_target_qpc > max_future {
             self.next_target_qpc = max_future;
         }
 
-        // Quantize continuous presentation target onto the exact hardware VBlank grid.
-        let k = ((self.next_target_qpc - vblank.qpc_vblank) as f64 / refresh as f64).round() as i64;
-        let mut target_vblank = vblank.qpc_vblank + k * refresh;
+        // Quantize continuous presentation target onto the exact hardware VBlank grid in O(1)
+        // (immune to DWM QPC jumps after monitor sleep/resume).
+        let k_f = (self.next_target_qpc.saturating_sub(vblank.qpc_vblank) as f64) / (refresh as f64);
+        let mut target_vblank = if k_f.is_finite() && k_f.abs() < 1e9 {
+            vblank
+                .qpc_vblank
+                .saturating_add((k_f.round() as i64).saturating_mul(refresh))
+        } else {
+            self.next_target_qpc
+        };
         // Physical causality: never target a VBlank already in the past or <= previous frame's VBlank!
-        while target_vblank < now_qpc || target_vblank <= self.last_scheduled_vblank {
-            target_vblank += refresh;
+        let min_vb = now_qpc.max(self.last_scheduled_vblank.saturating_add(1));
+        if target_vblank < min_vb {
+            let deficit = min_vb.saturating_sub(target_vblank);
+            let steps = deficit.saturating_add(refresh - 1) / refresh;
+            target_vblank = target_vblank.saturating_add(steps.saturating_mul(refresh));
         }
         self.last_scheduled_vblank = target_vblank;
 
         // Wake 1.8 ms before target hardware VBlank so GPU upload + HLSL 5.0 draw completes
         // right before scanout and Present(1) flips cleanly on `target_vblank`.
         let lead = (1.8 * ticks_per_ms) as i64;
-        let wake_qpc = (target_vblank - lead).max(now_qpc).min(target_vblank);
+        let wake_qpc = target_vblank
+            .saturating_sub(lead)
+            .max(now_qpc)
+            .min(target_vblank);
         (wake_qpc, target_vblank)
     }
 }
@@ -254,6 +273,8 @@ fn rotated_uvs(rot: Rotation) -> [[f32; 2]; 4] {
 struct StageShared {
     config: Mutex<StageConfig>,
     stop: AtomicBool,
+    #[cfg(windows)]
+    stop_event: AtomicIsize,
     fullscreen_toggle_req: AtomicBool,
     parent_max_or_fs: AtomicBool,
     pointer_epoch_ms: AtomicU64,
@@ -266,7 +287,17 @@ struct StageShared {
     frames: Arc<FrameStore>,
 }
 
-/// Controller held by `ScreenXApp` to drive the dedicated native `Direct3D 9` / `OpenGL` child-HWND thread.
+#[cfg(windows)]
+impl Drop for StageShared {
+    fn drop(&mut self) {
+        let h = self.stop_event.swap(0, Ordering::AcqRel);
+        if h != 0 {
+            win32_stage::close_kernel_handle(h);
+        }
+    }
+}
+
+/// Controller held by `ScreenXApp` to drive the dedicated native `Direct3D 11` / `Direct3D 9` / `OpenGL` child-HWND thread.
 pub struct VideoStageController {
     shared: Arc<StageShared>,
     last_sent: StageConfig,
@@ -279,9 +310,11 @@ impl VideoStageController {
     pub fn new(parent_hwnd: isize, frames: Arc<FrameStore>) -> Self {
         win32_stage::ensure_parent_clip_children(parent_hwnd);
 
+        let stop_event = win32_stage::create_manual_reset_event();
         let shared = Arc::new(StageShared {
             config: Mutex::new(StageConfig::default()),
             stop: AtomicBool::new(false),
+            stop_event: AtomicIsize::new(stop_event),
             fullscreen_toggle_req: AtomicBool::new(false),
             parent_max_or_fs: AtomicBool::new(false),
             pointer_epoch_ms: AtomicU64::new(0),
@@ -311,8 +344,11 @@ impl VideoStageController {
     }
 
     pub fn sync(&mut self, mut cfg: StageConfig) {
-        cfg.w = cfg.w.max(1);
-        cfg.h = cfg.h.max(1);
+        if self.shared.stop.load(Ordering::Acquire) {
+            return;
+        }
+        cfg.w = cfg.w.clamp(1, 16384);
+        cfg.h = cfg.h.clamp(1, 16384);
         self.shared
             .parent_max_or_fs
             .store(cfg.parent_maximized_or_fullscreen, Ordering::Relaxed);
@@ -329,10 +365,33 @@ impl VideoStageController {
             self.shared.frames.notify_render_engine();
             #[cfg(windows)]
             {
-                let chwnd = self.shared.child_hwnd.load(Ordering::Relaxed);
+                let chwnd = self.shared.child_hwnd.load(Ordering::Acquire);
                 if chwnd != 0 {
                     win32_stage::wake_hwnd_queue(chwnd);
                 }
+            }
+        }
+    }
+
+    /// Signals the dedicated video stage thread to tear down immediately without blocking the UI thread.
+    /// Safe to call multiple times (e.g. from `on_exit` before `Drop`).
+    #[allow(dead_code)]
+    pub fn shutdown_nonblocking(&self) {
+        self.shared.frames.set_native_stage_active(false);
+        self.shared.stop.store(true, Ordering::Release);
+        #[cfg(windows)]
+        {
+            let ev = self.shared.stop_event.load(Ordering::Acquire);
+            if ev != 0 {
+                win32_stage::signal_event(ev);
+            }
+        }
+        self.shared.frames.notify_render_engine();
+        #[cfg(windows)]
+        {
+            let chwnd = self.shared.child_hwnd.load(Ordering::Acquire);
+            if chwnd != 0 {
+                win32_stage::wake_hwnd_queue(chwnd);
             }
         }
     }
@@ -362,17 +421,26 @@ impl VideoStageController {
 
 impl Drop for VideoStageController {
     fn drop(&mut self) {
-        self.shared.frames.set_native_stage_active(false);
-        self.shared.stop.store(true, Ordering::Release);
-        self.shared.frames.notify_render_engine();
-        #[cfg(windows)]
-        {
-            let chwnd = self.shared.child_hwnd.load(Ordering::Relaxed);
-            if chwnd != 0 {
-                win32_stage::wake_hwnd_queue(chwnd);
-            }
-        }
+        self.shutdown_nonblocking();
         if let Some(jh) = self.thread.take() {
+            #[cfg(windows)]
+            {
+                // CRITICAL WIN32 DEADLOCK FIX:
+                // `VideoStageController::drop()` runs on the UI main thread (owner of `parent_hwnd`).
+                // Meanwhile `screenx-video-stage` destroys `child_hwnd` (WS_CHILD of `parent_hwnd`) and
+                // drops its D3D11/D3D9/OpenGL swapchain, which synchronously sends inter-thread Win32
+                // SendMessages (`WM_PARENTNOTIFY`, `WM_WINDOWPOSCHANGING`, `WM_SHOWWINDOW`) to `parent_hwnd`.
+                // Calling raw `jh.join()` here deadlocks forever ("Not Responding" on every close)!
+                // Instead, wait with `MsgWaitForMultipleObjectsEx(QS_SENDMESSAGE)` + `PeekMessageW(PM_NOREMOVE | PM_QS_SENDMESSAGE)`
+                // under a strict 350 ms bound so inter-thread SendMessages are serviced instantly without
+                // re-entrantly dispatching queued posted input/paint events.
+                if !win32_stage::wait_thread_pumping_sendmessages(&jh, Duration::from_millis(350)) {
+                    warn!(
+                        "Video stage thread exceeded 350ms shutdown budget; detaching cleanly to prevent UI hang"
+                    );
+                    return;
+                }
+            }
             let _ = jh.join();
         }
     }
@@ -383,6 +451,7 @@ mod win32_stage {
     use super::*;
     use std::sync::Once;
 
+    const WS_EX_NOPARENTNOTIFY: u32 = 0x0000_0004;
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
@@ -407,15 +476,24 @@ mod win32_stage {
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
 
+    const PM_NOREMOVE: u32 = 0x0000;
     const PM_REMOVE: u32 = 0x0001;
+    const QS_SENDMESSAGE: u32 = 0x0040;
+    const PM_QS_SENDMESSAGE: u32 = QS_SENDMESSAGE << 16;
+    const MWMO_ALERTABLE: u32 = 0x0002;
+    const MWMO_INPUTAVAILABLE: u32 = 0x0004;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     const WM_NULL: u32 = 0x0000;
     const WM_SETFOCUS: u32 = 0x0007;
     const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCHITTEST: u32 = 0x0084;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_SYSKEYUP: u32 = 0x0105;
     const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
 
@@ -471,6 +549,19 @@ mod win32_stage {
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
         fn GetCurrentThread() -> isize;
         fn SetThreadPriority(h_thread: isize, n_priority: c_int) -> i32;
+        fn CreateEventW(
+            lp_event_attributes: *const c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn SetEvent(h_event: isize) -> i32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const isize,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
     }
 
     #[link(name = "user32")]
@@ -513,6 +604,13 @@ mod win32_stage {
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn MsgWaitForMultipleObjectsEx(
+            n_count: u32,
+            p_handles: *const isize,
+            dw_milliseconds: u32,
+            dw_wake_mask: u32,
+            dw_flags: u32,
+        ) -> u32;
         fn GetWindowLongPtrW(h_wnd: isize, n_index: c_int) -> isize;
         fn SetWindowLongPtrW(h_wnd: isize, n_index: c_int, dw_new_long: isize) -> isize;
         fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
@@ -520,8 +618,88 @@ mod win32_stage {
         fn ScreenToClient(h_wnd: isize, lp_point: *mut Point) -> i32;
         fn SetFocus(h_wnd: isize) -> isize;
         fn IsWindow(h_wnd: isize) -> i32;
+        fn IsIconic(h_wnd: isize) -> i32;
         pub(super) fn GetDC(h_wnd: isize) -> isize;
         pub(super) fn ReleaseDC(h_wnd: isize, h_dc: isize) -> c_int;
+    }
+
+    pub fn create_manual_reset_event() -> isize {
+        unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) }
+    }
+
+    pub fn signal_event(h: isize) {
+        if h != 0 {
+            unsafe {
+                let _ = SetEvent(h);
+            }
+        }
+    }
+
+    pub fn close_kernel_handle(h: isize) {
+        if h != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(h as *mut c_void),
+                );
+            }
+        }
+    }
+
+    /// Waits for `jh`'s OS thread handle to terminate up to `timeout` while servicing any
+    /// synchronous cross-thread `SendMessage`s (such as `WM_PARENTNOTIFY`/`WM_WINDOWPOSCHANGING`
+    /// sent by `DestroyWindow(child_hwnd)` or DXGI swapchain teardown) without re-entrantly
+    /// dispatching posted UI input/paint messages.
+    pub fn wait_thread_pumping_sendmessages(
+        jh: &std::thread::JoinHandle<()>,
+        timeout: Duration,
+    ) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        let thread_handle = jh.as_raw_handle() as isize;
+        if thread_handle == 0 || thread_handle == -1 {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            unsafe {
+                let mut msg = Msg::default();
+                let _ = PeekMessageW(&mut msg, 0, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                // One final non-blocking check in case thread finished right at deadline
+                let rc = unsafe {
+                    MsgWaitForMultipleObjectsEx(
+                        1,
+                        &thread_handle,
+                        0,
+                        QS_SENDMESSAGE,
+                        MWMO_ALERTABLE | MWMO_INPUTAVAILABLE,
+                    )
+                };
+                return rc == WAIT_OBJECT_0;
+            }
+            let rem_ms = (deadline - now).as_millis().clamp(1, u32::MAX as u128) as u32;
+            let rc = unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    1,
+                    &thread_handle,
+                    rem_ms,
+                    QS_SENDMESSAGE,
+                    MWMO_ALERTABLE | MWMO_INPUTAVAILABLE,
+                )
+            };
+            if rc == WAIT_OBJECT_0 {
+                return true;
+            } else if rc == WAIT_OBJECT_0 + 1 {
+                // Inter-thread SendMessage arrived; loop immediately to deliver via PeekMessageW!
+                continue;
+            } else if rc == WAIT_TIMEOUT {
+                return false;
+            } else {
+                // Unexpected wait error -> fall back to quick finished check
+                return jh.is_finished();
+            }
+        }
     }
 
     fn wide_nul(s: &str) -> Vec<u16> {
@@ -599,9 +777,19 @@ mod win32_stage {
         };
 
         match msg {
+            WM_NCDESTROY => {
+                if let Some(shared) = shared_opt {
+                    shared.child_hwnd.store(0, Ordering::Release);
+                }
+                unsafe {
+                    let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    DefWindowProcW(hwnd, msg, w_param, l_param)
+                }
+            }
             WM_ERASEBKGND => 1,
             WM_NCHITTEST => {
                 if let Some(shared) = shared_opt
+                    && !shared.stop.load(Ordering::Acquire)
                     && !shared.parent_max_or_fs.load(Ordering::Relaxed)
                     && shared.parent_hwnd != 0
                 {
@@ -626,9 +814,12 @@ mod win32_stage {
                 HTCLIENT
             }
             WM_SETFOCUS => {
-                // Keep keyboard focus on the parent eframe window so F11 / Esc / Ctrl+R always fire.
+                // Keep keyboard focus on the parent eframe window so F11 / Esc / Ctrl+R always fire,
+                // EXCEPT during shutdown so cross-thread SetFocus can never stall teardown.
                 if let Some(shared) = shared_opt
+                    && !shared.stop.load(Ordering::Acquire)
                     && shared.parent_hwnd != 0
+                    && unsafe { IsWindow(shared.parent_hwnd) != 0 }
                 {
                     unsafe {
                         let _ = SetFocus(shared.parent_hwnd);
@@ -636,8 +827,9 @@ mod win32_stage {
                 }
                 0
             }
-            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN => {
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                 if let Some(shared) = shared_opt
+                    && !shared.stop.load(Ordering::Acquire)
                     && shared.parent_hwnd != 0
                 {
                     unsafe {
@@ -648,7 +840,9 @@ mod win32_stage {
                 unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
             }
             WM_MOUSEMOVE => {
-                if let Some(shared) = shared_opt {
+                if let Some(shared) = shared_opt
+                    && !shared.stop.load(Ordering::Acquire)
+                {
                     let mut screen_pt = Point::default();
                     if unsafe { GetCursorPos(&mut screen_pt) != 0 } {
                         // Compute top-edge reveal zone relative to `parent_hwnd` (100% invariant to
@@ -695,7 +889,9 @@ mod win32_stage {
                 0
             }
             WM_LBUTTONDBLCLK => {
-                if let Some(shared) = shared_opt {
+                if let Some(shared) = shared_opt
+                    && !shared.stop.load(Ordering::Acquire)
+                {
                     shared.fullscreen_toggle_req.store(true, Ordering::Release);
                     shared.frames.request_repaint();
                 }
@@ -726,14 +922,14 @@ mod win32_stage {
         let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
         let hwnd = unsafe {
             CreateWindowExW(
-                0,
+                WS_EX_NOPARENTNOTIFY,
                 class_w.as_ptr(),
                 title_w.as_ptr(),
                 style,
                 cfg.x,
                 cfg.y,
-                cfg.w.max(1),
-                cfg.h.max(1),
+                cfg.w.clamp(1, 16384),
+                cfg.h.clamp(1, 16384),
                 shared.parent_hwnd,
                 0,
                 h_inst,
@@ -935,13 +1131,13 @@ mod win32_stage {
             }
         }
 
-        fn sleep_until_qpc(&self, target_qpc: i64, stop: &AtomicBool) {
+        fn sleep_until_qpc(&self, target_qpc: i64, stop: &AtomicBool, stop_event: isize) {
             use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 return;
             }
             let now = qpc_now_ticks();
-            let rem_ticks = target_qpc - now;
+            let rem_ticks = target_qpc.saturating_sub(now);
             if rem_ticks <= 0 {
                 return;
             }
@@ -952,7 +1148,12 @@ mod win32_stage {
                 let due: i64 = -wait_100ns;
                 unsafe {
                     if SetWaitableTimer(h, &due, 0, None, None, false).is_ok() {
-                        let _ = WaitForSingleObject(h, 30);
+                        if stop_event != 0 {
+                            let handles = [h.0 as isize, stop_event];
+                            let _ = WaitForMultipleObjects(2, handles.as_ptr(), 0, 30);
+                        } else {
+                            let _ = WaitForSingleObject(h, 30);
+                        }
                         return;
                     }
                 }
@@ -998,12 +1199,40 @@ mod win32_stage {
         }
     }
 
+    fn cleanup_child_hwnd(shared: &StageShared, child_hwnd: &mut isize) {
+        if *child_hwnd != 0 {
+            let h = *child_hwnd;
+            *child_hwnd = 0;
+            shared.child_hwnd.store(0, Ordering::Release);
+            unsafe {
+                if IsWindow(h) != 0 {
+                    let _ = SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+                    let _ = ShowWindow(h, SW_HIDE);
+                    let _ = DestroyWindow(h);
+                }
+            }
+            pump_messages();
+        }
+    }
+
     pub fn run_stage_thread(shared: Arc<StageShared>) {
         // THREAD_PRIORITY_ABOVE_NORMAL (1) + Windows MMCSS ("Games") + 1 ms system timer resolution
         // for rock-steady hardware VBlank pacing.
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), 1);
         }
+        let mut child_hwnd: isize = 0;
+        let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_stage_thread_inner(&shared, &mut child_hwnd);
+        }));
+        if run_res.is_err() {
+            warn!("ScreenX video stage thread caught unexpected panic; tearing down cleanly");
+            shared.frames.set_native_stage_active(false);
+        }
+        cleanup_child_hwnd(&shared, &mut child_hwnd);
+    }
+
+    fn run_stage_thread_inner(shared: &Arc<StageShared>, child_hwnd: &mut isize) {
         let mut mmcss_guard: Option<MmcssAndTimerGuard> = None;
         let qpc_freq = qpc_frequency();
         let hi_res_sleeper = HiResSleeper::new(qpc_freq);
@@ -1011,8 +1240,8 @@ mod win32_stage {
 
         let wake = shared.frames.render_wake_handle();
         let mut seen_wake: u64 = 0;
+        let stop_event = shared.stop_event.load(Ordering::Acquire);
 
-        let mut child_hwnd: isize = 0;
         let mut backend: Option<ActiveBackend> = None;
         let mut applied_rect: (i32, i32, i32, i32) = (0, 0, 0, 0);
         let mut applied_vis = false;
@@ -1026,21 +1255,31 @@ mod win32_stage {
             }
             pump_messages();
 
-            let mut cfg = *shared.config.lock();
-            // Only hold Windows MMCSS ("Games") & 1 ms timer resolution while actively mirroring!
-            if cfg.visible {
-                if mmcss_guard.is_none() {
-                    mmcss_guard = Some(MmcssAndTimerGuard::enter());
+            if *child_hwnd != 0 && unsafe { IsWindow(*child_hwnd) == 0 } {
+                // Child HWND was externally destroyed (e.g. parent teardown); drop GPU backend cleanly.
+                backend = None;
+                *child_hwnd = 0;
+                shared.child_hwnd.store(0, Ordering::Release);
+                applied_vis = false;
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
                 }
-            } else if mmcss_guard.is_some() {
-                mmcss_guard = None;
             }
+
+            let mut cfg = *shared.config.lock();
+            cfg.w = cfg.w.clamp(1, 16384);
+            cfg.h = cfg.h.clamp(1, 16384);
+
+            // Detect minimized / 0x0 client rect parent window so we never ResizeBuffers(0x0),
+            // spin-present on an occluded window, or crash during Win+D / monitor sleep!
+            let mut parent_minimized = false;
             if shared.parent_hwnd != 0 {
                 let mut pr = Rect::default();
-                if unsafe { GetClientRect(shared.parent_hwnd, &mut pr) != 0 }
-                    && pr.right > 0
-                    && pr.bottom > 0
-                {
+                let iconic = unsafe { IsIconic(shared.parent_hwnd) != 0 };
+                let got_rect = unsafe { GetClientRect(shared.parent_hwnd, &mut pr) != 0 };
+                if iconic || !got_rect || pr.right <= 0 || pr.bottom <= 0 {
+                    parent_minimized = true;
+                } else {
                     cfg.x = cfg.x.clamp(0, (pr.right - 1).max(0));
                     cfg.y = cfg.y.clamp(0, (pr.bottom - 1).max(0));
                     cfg.w = cfg.w.clamp(1, (pr.right - cfg.x).max(1));
@@ -1048,30 +1287,44 @@ mod win32_stage {
                 }
             }
 
-            // If Render Engine changed (Direct3D 9 <-> OpenGL), recreate a clean child HWND
+            let effective_visible = cfg.visible && !parent_minimized;
+
+            // Only hold Windows MMCSS ("Games") & 1 ms timer resolution while actively mirroring!
+            if effective_visible {
+                if mmcss_guard.is_none() {
+                    mmcss_guard = Some(MmcssAndTimerGuard::enter());
+                }
+            } else if mmcss_guard.is_some() {
+                mmcss_guard = None;
+            }
+
+            // If Render Engine changed (Direct3D 11 <-> Direct3D 9 <-> OpenGL), recreate a clean child HWND
             // because Win32 SetPixelFormat can only be set once per HWND lifecycle.
             let need_recreate = backend
                 .as_ref()
                 .is_some_and(|b| b.engine() != cfg.engine)
-                || (cfg.visible && (child_hwnd == 0 || backend.is_none()));
+                || (effective_visible && (*child_hwnd == 0 || backend.is_none()));
 
             if need_recreate {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 backend = None;
-                if child_hwnd != 0 {
-                    shared.child_hwnd.store(0, Ordering::Release);
-                    unsafe {
-                        let _ = DestroyWindow(child_hwnd);
-                    }
-                    child_hwnd = 0;
+                if *child_hwnd != 0 {
+                    cleanup_child_hwnd(shared, child_hwnd);
                     applied_vis = false;
                 }
 
-                if cfg.visible {
-                    match create_child_stage_hwnd(&shared, &cfg) {
+                if effective_visible && !shared.stop.load(Ordering::Acquire) {
+                    match create_child_stage_hwnd(shared, &cfg) {
                         Ok(hwnd) => {
-                            child_hwnd = hwnd;
+                            *child_hwnd = hwnd;
                             applied_rect = (cfg.x, cfg.y, cfg.w, cfg.h);
                             applied_vis = cfg.visible;
+
+                            if shared.stop.load(Ordering::Acquire) {
+                                break;
+                            }
 
                             let created = match cfg.engine {
                                 VideoRenderEngine::Direct3D11 => {
@@ -1177,12 +1430,16 @@ mod win32_stage {
                 }
             }
 
-            if child_hwnd != 0 {
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+
+            if *child_hwnd != 0 && !parent_minimized {
                 let target_rect = (cfg.x, cfg.y, cfg.w, cfg.h);
                 if target_rect != applied_rect {
                     unsafe {
                         let _ = SetWindowPos(
-                            child_hwnd,
+                            *child_hwnd,
                             0,
                             cfg.x,
                             cfg.y,
@@ -1197,7 +1454,7 @@ mod win32_stage {
                 if cfg.visible != applied_vis {
                     unsafe {
                         let _ = ShowWindow(
-                            child_hwnd,
+                            *child_hwnd,
                             if cfg.visible {
                                 SW_SHOWNOACTIVATE
                             } else {
@@ -1211,7 +1468,8 @@ mod win32_stage {
 
             let mut presented = false;
             let mut reset_backend = false;
-            if cfg.visible
+            if effective_visible
+                && !shared.stop.load(Ordering::Acquire)
                 && let Some(ref mut b) = backend
             {
                 let cfg_changed = last_rendered_cfg != Some(cfg);
@@ -1221,7 +1479,7 @@ mod win32_stage {
                     vsync_pacer.reset();
                 }
 
-                // In Native VSync (Smooth) mode, pull frames from the 3-slot micro-jitter FIFO
+                // In Native VSync (Smooth) mode, pull frames from the micro-jitter FIFO
                 // and lock presentation onto the monitor's exact hardware VBlank grid.
                 let next_yuv = if cfg.vsync_mode == VSyncMode::NativeSmooth {
                     if let Some((yf, arrival_qpc, remaining)) = shared.frames.pop_paced_yuv() {
@@ -1248,9 +1506,13 @@ mod win32_stage {
                                 vblank,
                             );
                             if wake_qpc > now_qpc {
-                                hi_res_sleeper.sleep_until_qpc(wake_qpc, &shared.stop);
+                                hi_res_sleeper.sleep_until_qpc(wake_qpc, &shared.stop, stop_event);
                                 pump_messages();
                             }
+                        }
+
+                        if shared.stop.load(Ordering::Acquire) {
+                            break;
                         }
 
                         match b.render_yuv_arc(yf, &cfg) {
@@ -1295,18 +1557,24 @@ mod win32_stage {
                 backend = None;
                 consecutive_render_errs = 0;
                 vsync_pacer.reset();
+                // Brief interruptible backoff so a sleeping display or GPU TDR does not tight-loop recreate devices
+                let (lock, cv) = &*wake;
+                let mut g = lock.lock();
+                if !shared.stop.load(Ordering::Acquire) {
+                    let _ = cv.wait_for(&mut g, Duration::from_millis(50));
+                }
             }
 
             pump_messages();
 
-            let has_more_paced = cfg.visible
+            let has_more_paced = effective_visible
                 && cfg.vsync_mode == VSyncMode::NativeSmooth
                 && shared.frames.paced_yuv_len() > 0;
             if !presented && !has_more_paced {
                 let (lock, cv) = &*wake;
                 let mut g = lock.lock();
                 if *g == seen_wake && !shared.stop.load(Ordering::Acquire) {
-                    let wait_ms = if cfg.visible { 15 } else { 250 };
+                    let wait_ms = if effective_visible { 15 } else { 250 };
                     let _ = cv.wait_for(&mut g, Duration::from_millis(wait_ms));
                 }
                 seen_wake = *g;
@@ -1316,12 +1584,7 @@ mod win32_stage {
         }
 
         drop(backend);
-        if child_hwnd != 0 {
-            shared.child_hwnd.store(0, Ordering::Release);
-            unsafe {
-                let _ = DestroyWindow(child_hwnd);
-            }
-        }
+        cleanup_child_hwnd(shared, child_hwnd);
     }
 }
 
@@ -1551,17 +1814,24 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 if let Err(e) = res {
                     let msg = err
                         .as_ref()
-                        .map(|b| {
-                            let bytes = std::slice::from_raw_parts(
-                                b.GetBufferPointer().cast::<u8>(),
-                                b.GetBufferSize(),
-                            );
-                            String::from_utf8_lossy(bytes).trim().to_string()
+                        .and_then(|b| {
+                            let ptr = b.GetBufferPointer();
+                            let len = b.GetBufferSize();
+                            if ptr.is_null() || len == 0 {
+                                None
+                            } else {
+                                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), len);
+                                Some(String::from_utf8_lossy(bytes).trim().to_string())
+                            }
                         })
                         .unwrap_or_default();
                     bail!("D3D11 D3DCompile gagal ({e}): {msg}");
                 }
-                blob.ok_or_else(|| anyhow!("D3D11 D3DCompile returned null blob"))
+                let out = blob.ok_or_else(|| anyhow!("D3D11 D3DCompile returned null blob"))?;
+                if out.GetBufferPointer().is_null() || out.GetBufferSize() == 0 {
+                    bail!("D3D11 D3DCompile returned empty bytecode blob");
+                }
+                Ok(out)
             }
         }
 
@@ -1865,8 +2135,16 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             src_ptr: *const u8,
             src_stride: isize,
         ) -> Result<()> {
-            if src_ptr.is_null() {
-                bail!("D3D11 upload_plane_strided null source");
+            if w == 0 || h == 0 || w > 16384 || h > 16384 || row_bytes == 0 {
+                bail!("D3D11 upload_plane_strided invalid dimensions {w}x{h} (row_bytes={row_bytes})");
+            }
+            if src_ptr.is_null() || src_stride.unsigned_abs() < row_bytes {
+                bail!(
+                    "D3D11 upload_plane_strided invalid source (null={}, stride={}, row_bytes={})",
+                    src_ptr.is_null(),
+                    src_stride,
+                    row_bytes
+                );
             }
             if slot.tex.is_none() || slot.w != w || slot.h != h || slot.fmt != fmt {
                 slot.srv = None;
@@ -2113,8 +2391,20 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             frame: Arc<YuvVideoFrame>,
             cfg: &StageConfig,
         ) -> Result<()> {
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > 16384
+                || frame.height > 16384
+                || !frame.has_valid_storage()
+            {
+                bail!(
+                    "D3D11 render_yuv_arc invalid frame {}x{}",
+                    frame.width,
+                    frame.height
+                );
+            }
             self.wait_frame_latency();
-            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
+            self.ensure_backbuffer(cfg.w.clamp(1, 16384) as u32, cfg.h.clamp(1, 16384) as u32)?;
             let fw = frame.width;
             let fh = frame.height;
             let full_range = frame.full_range;
@@ -2189,9 +2479,26 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
         }
 
         pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
-            self.wait_frame_latency();
-            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
             let rgba = frame.rgba_bytes();
+            let expected = frame
+                .width
+                .saturating_mul(frame.height)
+                .saturating_mul(4);
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > 16384
+                || frame.height > 16384
+                || rgba.len() < expected
+            {
+                bail!(
+                    "D3D11 render_rgba invalid frame {}x{} (bytes={})",
+                    frame.width,
+                    frame.height,
+                    rgba.len()
+                );
+            }
+            self.wait_frame_latency();
+            self.ensure_backbuffer(cfg.w.clamp(1, 16384) as u32, cfg.h.clamp(1, 16384) as u32)?;
             Self::upload_plane_strided(
                 &self.device,
                 &self.context,
@@ -2854,8 +3161,16 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             src_ptr: *const u8,
             src_stride: isize,
         ) -> Result<()> {
-            if src_ptr.is_null() {
-                bail!("D3D9 upload_plane_strided null source");
+            if w == 0 || h == 0 || w > 16384 || h > 16384 || row_bytes == 0 {
+                bail!("D3D9 upload_plane_strided invalid dims {w}x{h} (row_bytes={row_bytes})");
+            }
+            if src_ptr.is_null() || src_stride.unsigned_abs() < row_bytes {
+                bail!(
+                    "D3D9 upload_plane_strided invalid source (null={}, stride={}, row_bytes={})",
+                    src_ptr.is_null(),
+                    src_stride,
+                    row_bytes
+                );
             }
             if slot.ptr.is_null() || slot.w != w || slot.h != h || slot.fmt != fmt {
                 slot.release();
@@ -2917,8 +3232,17 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
 
                 let dst_pitch = lr.pitch as usize;
                 let rows = h as usize;
+                if dst_pitch < row_bytes {
+                    let _ = unlock_rect(slot.ptr, 0);
+                    bail!("IDirect3DTexture9::LockRect pitch ({dst_pitch}) < row_bytes ({row_bytes})");
+                }
                 if src_stride > 0 && src_stride as usize == dst_pitch {
-                    ptr::copy_nonoverlapping(src_ptr, lr.p_bits, dst_pitch * rows);
+                    let copy_bytes = if dst_pitch == row_bytes {
+                        dst_pitch * rows
+                    } else {
+                        (rows - 1) * dst_pitch + row_bytes
+                    };
+                    ptr::copy_nonoverlapping(src_ptr, lr.p_bits, copy_bytes);
                 } else {
                     for r in 0..rows {
                         ptr::copy_nonoverlapping(
@@ -3078,9 +3402,21 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             frame: Arc<YuvVideoFrame>,
             cfg: &StageConfig,
         ) -> Result<()> {
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > 16384
+                || frame.height > 16384
+                || !frame.has_valid_storage()
+            {
+                bail!(
+                    "D3D9 render_yuv_arc invalid frame {}x{}",
+                    frame.width,
+                    frame.height
+                );
+            }
             self.ensure_backbuffer(
-                cfg.w.max(1) as u32,
-                cfg.h.max(1) as u32,
+                cfg.w.clamp(1, 16384) as u32,
+                cfg.h.clamp(1, 16384) as u32,
                 cfg.color_space,
                 cfg.vsync_mode != VSyncMode::Off,
             )?;
@@ -3233,13 +3569,30 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
         }
 
         pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
+            let rgba = frame.rgba_bytes();
+            let expected = frame
+                .width
+                .saturating_mul(frame.height)
+                .saturating_mul(4);
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > 16384
+                || frame.height > 16384
+                || rgba.len() < expected
+            {
+                bail!(
+                    "D3D9 render_rgba invalid frame {}x{} (bytes={})",
+                    frame.width,
+                    frame.height,
+                    rgba.len()
+                );
+            }
             self.ensure_backbuffer(
-                cfg.w.max(1) as u32,
-                cfg.h.max(1) as u32,
+                cfg.w.clamp(1, 16384) as u32,
+                cfg.h.clamp(1, 16384) as u32,
                 cfg.color_space,
                 cfg.vsync_mode != VSyncMode::Off,
             )?;
-            let rgba = frame.rgba_bytes();
             Self::upload_plane_strided(
                 self.dev,
                 &mut self.tex_rgba,
@@ -3855,9 +4208,18 @@ void main(void) {
             src_stride: isize,
         ) {
             const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
-            if src_ptr.is_null() {
+            if w == 0 || h == 0 || w > 16384 || h > 16384 || bpp == 0 || src_ptr.is_null() {
                 return;
             }
+            let Some(row_bytes) = w.checked_mul(bpp) else {
+                return;
+            };
+            if src_stride.unsigned_abs() < row_bytes {
+                return;
+            }
+            let Some(packed_total) = row_bytes.checked_mul(h) else {
+                return;
+            };
             unsafe {
                 (self.gl_active_texture)(GL_TEXTURE0 + unit);
                 if slot.id == 0 {
@@ -3870,14 +4232,13 @@ void main(void) {
                 (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
                 (self.gl_pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
 
-                let row_bytes = w * bpp;
                 let mut fallback_packed: Vec<u8> = Vec::new();
                 let (upload_ptr, unpack_row_len) =
                     if src_stride > 0 && (src_stride as usize) % bpp == 0 {
                         let px_stride = (src_stride as usize) / bpp;
                         (src_ptr, if px_stride == w { 0 } else { px_stride as c_int })
                     } else {
-                        fallback_packed.resize(row_bytes * h, 0);
+                        fallback_packed.resize(packed_total, 0);
                         for r in 0..h {
                             ptr::copy_nonoverlapping(
                                 src_ptr.offset((r as isize) * src_stride),
@@ -3987,8 +4348,20 @@ void main(void) {
             frame: Arc<YuvVideoFrame>,
             cfg: &StageConfig,
         ) -> Result<()> {
-            let vp_w = cfg.w.max(1);
-            let vp_h = cfg.h.max(1);
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > 16384
+                || frame.height > 16384
+                || !frame.has_valid_storage()
+            {
+                bail!(
+                    "OpenGL render_yuv_arc invalid frame {}x{}",
+                    frame.width,
+                    frame.height
+                );
+            }
+            let vp_w = cfg.w.clamp(1, 16384);
+            let vp_h = cfg.h.clamp(1, 16384);
             let filter = if cfg.anti_aliasing {
                 GL_LINEAR
             } else {
@@ -4139,8 +4512,26 @@ void main(void) {
         }
 
         pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
-            let vp_w = cfg.w.max(1);
-            let vp_h = cfg.h.max(1);
+            let rgba = frame.rgba_bytes();
+            let expected = frame
+                .width
+                .saturating_mul(frame.height)
+                .saturating_mul(4);
+            if frame.width == 0
+                || frame.height == 0
+                || frame.width > 16384
+                || frame.height > 16384
+                || rgba.len() < expected
+            {
+                bail!(
+                    "OpenGL render_rgba invalid frame {}x{} (bytes={})",
+                    frame.width,
+                    frame.height,
+                    rgba.len()
+                );
+            }
+            let vp_w = cfg.w.clamp(1, 16384);
+            let vp_h = cfg.h.clamp(1, 16384);
             let filter = if cfg.anti_aliasing {
                 GL_LINEAR
             } else {
@@ -4155,7 +4546,6 @@ void main(void) {
                 (self.gl_clear)(GL_COLOR_BUFFER_BIT);
 
                 let mut trgba = std::mem::take(&mut self.tex_rgba);
-                let rgba = frame.rgba_bytes();
                 self.upload_gl_tex_strided(
                     0,
                     &mut trgba,
@@ -4473,5 +4863,165 @@ mod tests {
                 "Static screen resume must present immediately with 0 ms pacer wait!"
             );
         }
+    }
+
+    #[test]
+    fn test_video_stage_controller_drop_with_live_child_hwnd_no_deadlock() {
+        // Reproduces the exact Win32 cross-thread DestroyWindow(child_hwnd) deadlock:
+        // Parent HWND lives on this thread; VideoStageController spawns a worker thread
+        // creating WS_CHILD + D3D11/D3D9/OpenGL SwapChain on `parent_hwnd`; dropping
+        // VideoStageController on the parent thread MUST complete quickly without deadlocking!
+        for engine in [
+            VideoRenderEngine::Direct3D11,
+            VideoRenderEngine::Direct3D9,
+            VideoRenderEngine::OpenGL,
+        ] {
+            for hide_before_drop in [false, true] {
+                let parent_hwnd = win32_stage::create_offscreen_test_hwnd(320, 180).unwrap();
+                let frames = FrameStore::new();
+                let mut ctrl = VideoStageController::new(parent_hwnd, Arc::clone(&frames));
+                let yuv = make_solid_yuv(320, 180, YuvChromaLayout::I420, true, 128, 128, 128);
+                frames.push_yuv_frame(yuv, "H.264", "test");
+
+                let mut cfg = StageConfig {
+                    visible: true,
+                    x: 0,
+                    y: 0,
+                    w: 320,
+                    h: 180,
+                    parent_maximized_or_fullscreen: false,
+                    engine,
+                    color_space: VideoColorSpace::Bt601,
+                    vsync_mode: VSyncMode::Off,
+                    anti_aliasing: true,
+                    rotation: Rotation::Deg0,
+                };
+                ctrl.sync(cfg);
+
+                // Pump parent message queue until the child stage HWND is created & live
+                let wait_create = Instant::now() + Duration::from_secs(3);
+                while ctrl.shared.child_hwnd.load(Ordering::Acquire) == 0
+                    && Instant::now() < wait_create
+                {
+                    let _ = win32_stage::wait_thread_pumping_sendmessages(
+                        ctrl.thread.as_ref().unwrap(),
+                        Duration::from_millis(10),
+                    );
+                }
+                assert_ne!(
+                    ctrl.shared.child_hwnd.load(Ordering::Acquire),
+                    0,
+                    "child_hwnd must be created for {engine:?}"
+                );
+                // Let at least one frame render on the live child HWND
+                let _ = win32_stage::wait_thread_pumping_sendmessages(
+                    ctrl.thread.as_ref().unwrap(),
+                    Duration::from_millis(40),
+                );
+
+                if hide_before_drop {
+                    cfg.visible = false;
+                    ctrl.sync(cfg);
+                    let _ = win32_stage::wait_thread_pumping_sendmessages(
+                        ctrl.thread.as_ref().unwrap(),
+                        Duration::from_millis(25),
+                    );
+                }
+
+                let shared_ref = Arc::clone(&ctrl.shared);
+                let t0 = Instant::now();
+                drop(ctrl);
+                let drop_ms = t0.elapsed().as_millis();
+                println!(
+                    "VideoStageController::drop({engine:?}, hide_before_drop={hide_before_drop}) => {drop_ms} ms"
+                );
+                assert!(
+                    drop_ms < 500,
+                    "VideoStageController::drop({engine:?}) stalled for {drop_ms} ms!"
+                );
+                assert_eq!(
+                    shared_ref.child_hwnd.load(Ordering::Acquire),
+                    0,
+                    "child_hwnd must be cleared after drop"
+                );
+                win32_stage::destroy_test_hwnd(parent_hwnd);
+            }
+        }
+    }
+
+    #[test]
+    fn test_render_engine_invalid_frames_and_extreme_vblank_safety() {
+        // 1. NativeVSyncPacer must survive garbage/post-sleep DWM VBlank values in O(1)
+        let mut pacer = NativeVSyncPacer::new(10_000_000);
+        let now = 500_000_000_000i64;
+        let _ = pacer.schedule_frame(
+            now,
+            now,
+            0,
+            VBlankClock {
+                qpc_vblank: 0,
+                qpc_refresh: 0,
+            },
+        );
+        let (wake, vb) = pacer.schedule_frame(
+            now + 166_667,
+            now + 166_667,
+            0,
+            VBlankClock {
+                qpc_vblank: i64::MIN / 4,
+                qpc_refresh: 166_667,
+            },
+        );
+        assert!(wake <= vb);
+
+        // 2. D3D11 / D3D9 / OpenGL must cleanly reject 0x0 and truncated YUV frames without panicking or UB
+        let empty_yuv = Arc::new(YuvVideoFrame::from_packed(
+            0,
+            0,
+            YuvChromaLayout::I420,
+            true,
+            Vec::new(),
+            1,
+            None,
+        ));
+        let truncated_yuv = Arc::new(YuvVideoFrame::from_packed(
+            1920,
+            1080,
+            YuvChromaLayout::I420,
+            true,
+            vec![0u8; 16],
+            2,
+            None,
+        ));
+        let cfg = StageConfig {
+            visible: true,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            ..StageConfig::default()
+        };
+
+        let hwnd11 = win32_stage::create_offscreen_test_hwnd(64, 64).unwrap();
+        let mut d3d11 = d3d11_backend::D3d11Renderer::new(hwnd11, 64, 64).unwrap();
+        assert!(d3d11.render_yuv_arc(Arc::clone(&empty_yuv), &cfg).is_err());
+        assert!(d3d11.render_yuv_arc(Arc::clone(&truncated_yuv), &cfg).is_err());
+        drop(d3d11);
+        win32_stage::destroy_test_hwnd(hwnd11);
+
+        let hwnd9 = win32_stage::create_offscreen_test_hwnd(64, 64).unwrap();
+        let mut d3d9 =
+            d3d9_backend::D3d9Renderer::new(hwnd9, 64, 64, VideoColorSpace::Bt601).unwrap();
+        assert!(d3d9.render_yuv_arc(Arc::clone(&empty_yuv), &cfg).is_err());
+        assert!(d3d9.render_yuv_arc(Arc::clone(&truncated_yuv), &cfg).is_err());
+        drop(d3d9);
+        win32_stage::destroy_test_hwnd(hwnd9);
+
+        let hwnd_gl = win32_stage::create_offscreen_test_hwnd(64, 64).unwrap();
+        let mut gl = gl_backend::OpenGlRenderer::new(hwnd_gl).unwrap();
+        assert!(gl.render_yuv_arc(empty_yuv, &cfg).is_err());
+        assert!(gl.render_yuv_arc(truncated_yuv, &cfg).is_err());
+        drop(gl);
+        win32_stage::destroy_test_hwnd(hwnd_gl);
     }
 }

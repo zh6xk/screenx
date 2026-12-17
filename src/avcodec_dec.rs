@@ -340,6 +340,12 @@ impl RawDecoderCtx {
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), 1, 0);
 
             let hw_ref = (api.av_buffer_ref)(hw_ctx);
+            if hw_ref.is_null() {
+                let mut ctx_p = ctx;
+                (api.avcodec_free_context)(&mut ctx_p);
+                (api.av_buffer_unref)(&mut hw_ctx);
+                return None;
+            }
             ctx.add(0x230).cast::<*mut c_void>().write_unaligned(hw_ref);
 
             if (api.avcodec_open2)(ctx, codec, ptr::null_mut()) < 0 {
@@ -349,9 +355,24 @@ impl RawDecoderCtx {
                 return None;
             }
 
-            let pkt = (api.av_packet_alloc)();
-            let frm = (api.av_frame_alloc)();
-            let sw_frm = (api.av_frame_alloc)();
+            let mut pkt = (api.av_packet_alloc)();
+            let mut frm = (api.av_frame_alloc)();
+            let mut sw_frm = (api.av_frame_alloc)();
+            if pkt.is_null() || frm.is_null() || sw_frm.is_null() {
+                if !sw_frm.is_null() {
+                    (api.av_frame_free)(&mut sw_frm);
+                }
+                if !frm.is_null() {
+                    (api.av_frame_free)(&mut frm);
+                }
+                if !pkt.is_null() {
+                    (api.av_packet_free)(&mut pkt);
+                }
+                let mut ctx_p = ctx;
+                (api.avcodec_free_context)(&mut ctx_p);
+                (api.av_buffer_unref)(&mut hw_ctx);
+                return None;
+            }
             let name_ptr = (api.av_hwdevice_get_type_name)(dev_type);
             let label = if name_ptr.is_null() {
                 "HW".to_string()
@@ -401,9 +422,23 @@ impl RawDecoderCtx {
                 bail!("avcodec_open2 CPU gagal");
             }
 
-            let pkt = (api.av_packet_alloc)();
-            let frm = (api.av_frame_alloc)();
-            let sw_frm = (api.av_frame_alloc)();
+            let mut pkt = (api.av_packet_alloc)();
+            let mut frm = (api.av_frame_alloc)();
+            let mut sw_frm = (api.av_frame_alloc)();
+            if pkt.is_null() || frm.is_null() || sw_frm.is_null() {
+                if !sw_frm.is_null() {
+                    (api.av_frame_free)(&mut sw_frm);
+                }
+                if !frm.is_null() {
+                    (api.av_frame_free)(&mut frm);
+                }
+                if !pkt.is_null() {
+                    (api.av_packet_free)(&mut pkt);
+                }
+                let mut ctx_p = ctx;
+                (api.avcodec_free_context)(&mut ctx_p);
+                bail!("Gagal mengalokasikan AVPacket/AVFrame");
+            }
             info!(
                 "In-process Multi-Core Frame CPU Decoder aktif (threads={threads}, avcodec-{})",
                 api.avcodec_major
@@ -612,7 +647,9 @@ impl InProcessVideoDecoder {
                             let _ = ack_tx.send(());
                         }
                         DecoderMsg::Packet(au) => {
-                            if au.is_empty() {
+                            // Guard against empty or corrupted oversized packets (> 32 MB) that
+                            // could overflow c_int or OOM-abort av_new_packet.
+                            if au.is_empty() || au.len() > 32 * 1024 * 1024 {
                                 worker_in_flight.fetch_sub(1, Ordering::AcqRel);
                                 continue;
                             }
@@ -710,6 +747,7 @@ impl InProcessVideoDecoder {
                                     if dec.fallback_to_cpu().is_ok() {
                                         last_out_pts = 0;
                                         frames.set_hw_decoder_label(dec.hw_label.clone());
+                                        let mut repopulated = !used_ref_pkt;
                                         if used_ref_pkt
                                             && let (Some(new_pkt), Some(unref_pkt)) =
                                                 (dec.api.av_new_packet, dec.api.av_packet_unref)
@@ -736,11 +774,14 @@ impl InProcessVideoDecoder {
                                                             .add(0x10)
                                                             .cast::<i64>()
                                                             .write_unaligned(pkt_pts);
+                                                        repopulated = true;
                                                     }
                                                 }
                                             }
                                         }
-                                        continue;
+                                        if repopulated {
+                                            continue;
+                                        }
                                     }
                                 } else if send_rc < 0 {
                                     debug!("avcodec_send_packet skip ({send_rc})");
@@ -870,6 +911,9 @@ fn extract_yuv_frame_from_avframe(
     frames: &FrameStore,
     seq: u64,
 ) -> Option<YuvVideoFrame> {
+    if frm.is_null() {
+        return None;
+    }
     unsafe {
         let fmt = frm.add(0x74).cast::<c_int>().read_unaligned();
         let name = pix_fmt_name(api, fmt);
@@ -885,6 +929,9 @@ fn extract_yuv_frame_from_avframe(
                     }
                 }
                 (api.av_frame_free)(&mut sw_out);
+                return None;
+            }
+            if sw_frm.is_null() {
                 return None;
             }
             (api.av_frame_unref)(sw_frm);
@@ -922,6 +969,9 @@ unsafe fn wrap_owned_software_avframe(
     owned_frm: *mut u8,
     seq: u64,
 ) -> Option<YuvVideoFrame> {
+    if owned_frm.is_null() {
+        return None;
+    }
     let w = unsafe { owned_frm.add(0x68).cast::<c_int>().read_unaligned() } as isize;
     let h = unsafe { owned_frm.add(0x6C).cast::<c_int>().read_unaligned() } as isize;
     if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
@@ -963,10 +1013,16 @@ unsafe fn wrap_owned_software_avframe(
     } else {
         cw
     };
-    if ls0.unsigned_abs() < width || ls1.unsigned_abs() < c1_row {
+    if ls0.unsigned_abs() < width
+        || ls0.unsigned_abs() > 65536
+        || ls1.unsigned_abs() < c1_row
+        || ls1.unsigned_abs() > 65536
+    {
         return None;
     }
-    if layout != YuvChromaLayout::Nv12 && ls2.unsigned_abs() < cw {
+    if layout != YuvChromaLayout::Nv12
+        && (ls2.unsigned_abs() < cw || ls2.unsigned_abs() > 65536)
+    {
         return None;
     }
 
@@ -994,6 +1050,9 @@ unsafe fn copy_software_avframe(
     frames: &FrameStore,
     seq: u64,
 ) -> Option<YuvVideoFrame> {
+    if f.is_null() {
+        return None;
+    }
     let w = unsafe { f.add(0x68).cast::<c_int>().read_unaligned() } as isize;
     let h = unsafe { f.add(0x6C).cast::<c_int>().read_unaligned() } as isize;
     if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
@@ -1070,14 +1129,18 @@ unsafe fn copy_strided_plane(
     if rows == 0 || row_bytes == 0 {
         return Some(());
     }
+    if src.is_null() || stride.unsigned_abs() < row_bytes || stride.unsigned_abs() > 65536 {
+        return None;
+    }
+    let total = row_bytes.checked_mul(rows)?;
+    if dst.len() < total {
+        return None;
+    }
     if stride == row_bytes as isize {
         unsafe {
-            ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), row_bytes * rows);
+            ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), total);
         }
         return Some(());
-    }
-    if stride.unsigned_abs() < row_bytes {
-        return None;
     }
     for r in 0..rows {
         let src_row = unsafe { src.offset((r as isize) * stride) };
@@ -1385,5 +1448,44 @@ mod tests {
             out.push(raw[s..e].to_vec());
         }
         out
+    }
+
+    #[test]
+    fn test_inproc_avcodec_malformed_truncated_packets_never_crash() {
+        if !is_inproc_avcodec_available() {
+            return;
+        }
+        let frames = FrameStore::new();
+        let mut dec = InProcessVideoDecoder::spawn(
+            Arc::clone(&frames),
+            "USB Dock Connector".into(),
+            true,
+            true,
+            None,
+        )
+        .expect("spawn CPU H.264 decoder for malformed packet safety test");
+
+        // Feed empty, 1-byte, truncated Annex-B SPS/PPS, truncated IDR slice, and random garbage
+        let bad_packets: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x00],
+            vec![0x00, 0x00, 0x01],
+            vec![0x00, 0x00, 0x00, 0x01, 0x67], // truncated SPS
+            vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00], // half SPS
+            vec![0x00, 0x00, 0x00, 0x01, 0x68, 0xFF, 0xFF], // corrupt PPS
+            vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xDE, 0xAD, 0xBE, 0xEF], // truncated IDR
+            vec![0xFF; 4096],
+            (0..2048u32).map(|i| (i.wrapping_mul(37) & 0xFF) as u8).collect(),
+        ];
+
+        for pkt in bad_packets {
+            dec.push_nal_nonblocking(pkt, true, &[]).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while dec.in_flight() > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        dec.flush(std::time::Duration::from_millis(300));
+        assert!(dec.is_alive(), "Decoder worker must remain alive after malformed packets");
     }
 }

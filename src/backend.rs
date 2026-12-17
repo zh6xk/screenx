@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Once};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -16,6 +18,75 @@ use crate::state::{
 use crate::usb_dock::{discover_dock_usb_devices_fallback, run_usb_dock_session};
 use crate::usb_driver::{auto_install_composite_parent_driver, scan_apple_composite_parents};
 
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// Resolves the crash log path (`%LOCALAPPDATA%\ScreenX\crash.log`, falling back to temp dir).
+pub fn crash_log_path() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|b| b.data_local_dir().join("ScreenX").join("crash.log"))
+        .unwrap_or_else(|| std::env::temp_dir().join("ScreenX_crash.log"))
+}
+
+fn format_panic_report(thread_name: &str, payload: &str, location: Option<(&str, u32, u32)>, bt: &str) -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let loc_str = match location {
+        Some((file, line, col)) => format!("{file}:{line}:{col}"),
+        None => "<unknown>".to_string(),
+    };
+    format!(
+        "=== ScreenX Crash Report (v{}, unix={ts}) ===\nthread: {thread_name}\nlocation: {loc_str}\nmessage: {payload}\nbacktrace:\n{bt}\n\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn append_crash_report_to_path(path: &Path, report: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // Cap crash log at 1 MB so repeated crashes never bloat disk
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > 1024 * 1024
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = f.write_all(report.as_bytes());
+        let _ = f.flush();
+    }
+}
+
+/// Installs an idempotent global panic hook that writes thread, location, message, and backtrace
+/// to `%LOCALAPPDATA%\ScreenX\crash.log` BEFORE process abort (`panic = "abort"` in release still
+/// runs the panic hook cleanly so crashes are never silent!).
+pub fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let thread_name = thread.name().unwrap_or("<unnamed>");
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic payload>".to_string()
+            };
+            let loc = info.location().map(|l| (l.file(), l.line(), l.column()));
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let report = format_panic_report(thread_name, &payload, loc, &bt);
+            append_crash_report_to_path(&crash_log_path(), &report);
+            prev(info);
+        }));
+    });
+}
+
 /// Spawns the async background orchestrator for Pure USB Dock Connector mirroring,
 /// automatic zero-reboot Apple Composite Parent driver setup, and Wi-Fi AirPlay fallback.
 pub fn start_backend(
@@ -25,6 +96,8 @@ pub fn start_backend(
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
 ) -> BackendChannels {
+    install_panic_hook();
+
     let (cmd_tx, cmd_rx) = unbounded_channel::<BackendCommand>();
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
 
@@ -34,12 +107,21 @@ pub fn start_backend(
         .spawn(move || {
             // Single-threaded Tokio runtime + pure event-driven cmd_rx.recv().await:
             // 0 idle polling wakeups and 2 fewer OS threads than multi_thread!
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .max_blocking_threads(2)
                 .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()
-                .expect("Failed to start Tokio runtime");
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("Failed to start Tokio runtime: {e}");
+                    let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
+                        "Gagal memulai layanan backend: {e}"
+                    )));
+                    return;
+                }
+            };
 
             rt.block_on(backend_loop(
                 frames,
@@ -50,6 +132,8 @@ pub fn start_backend(
                 cmd_rx,
                 event_tx,
             ));
+            // Never block exit waiting on a lingering spawn_blocking USB/SetupAPI scan
+            rt.shutdown_timeout(Duration::from_millis(150));
         })
         .expect("Failed to spawn backend thread");
 
@@ -168,6 +252,7 @@ async fn backend_loop(
 ) {
     let usb_session_busy = Arc::new(AtomicBool::new(false));
     let driver_install_busy = Arc::new(AtomicBool::new(false));
+    let backend_exiting = Arc::new(AtomicBool::new(false));
     let known_names: Arc<parking_lot::Mutex<HashMap<String, String>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
@@ -177,13 +262,14 @@ async fn backend_loop(
     let poll_frames = Arc::clone(&frames);
     let poll_busy = Arc::clone(&usb_session_busy);
     let poll_drv_busy = Arc::clone(&driver_install_busy);
+    let poll_exit = Arc::clone(&backend_exiting);
     let poll_names = Arc::clone(&known_names);
-    tokio::spawn(async move {
+    let scanner_task = tokio::spawn(async move {
         let mut attempted_driver_pids: HashSet<u16> = HashSet::new();
         let mut last_sig: Vec<(String, bool)> = Vec::new();
         let mut first_scan = true;
 
-        loop {
+        while !poll_exit.load(Ordering::Acquire) {
             if !poll_busy.load(Ordering::Relaxed) && !poll_drv_busy.load(Ordering::Relaxed) {
                 let parents = tokio::task::spawn_blocking(scan_apple_composite_parents)
                     .await
@@ -369,6 +455,21 @@ async fn backend_loop(
             }
         }
     }
+
+    // Channel closed (app is exiting): signal all background tasks to stop cleanly under a tight bound!
+    backend_exiting.store(true, Ordering::Release);
+    scanner_task.abort();
+    airplay_stop.store(true, Ordering::Release);
+    stop_active_bounded(
+        &mut active_stop,
+        &mut active_input_tx,
+        &mut active_usb_join,
+        &usb_session_busy,
+        &frames,
+        Duration::from_millis(500),
+    )
+    .await;
+    audio.flush();
 }
 
 fn spawn_airplay(
@@ -390,16 +491,103 @@ async fn stop_active(
     usb_session_busy: &Arc<AtomicBool>,
     frames: &Arc<FrameStore>,
 ) {
+    stop_active_bounded(
+        active_stop,
+        active_input_tx,
+        active_usb_join,
+        usb_session_busy,
+        frames,
+        Duration::from_millis(2500),
+    )
+    .await;
+}
+
+async fn stop_active_bounded(
+    active_stop: &mut Option<Arc<AtomicBool>>,
+    active_input_tx: &mut Option<Sender<InputCommand>>,
+    active_usb_join: &mut Option<std::thread::JoinHandle<()>>,
+    usb_session_busy: &Arc<AtomicBool>,
+    frames: &Arc<FrameStore>,
+    join_budget: Duration,
+) {
     if let Some(flag) = active_stop.take() {
         flag.store(true, Ordering::SeqCst);
     }
     *active_input_tx = None;
     if let Some(jh) = active_usb_join.take() {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = jh.join();
-        })
+        let join_res = tokio::time::timeout(
+            join_budget,
+            tokio::task::spawn_blocking(move || {
+                let _ = jh.join();
+            }),
+        )
         .await;
+        if join_res.is_err() {
+            warn!(
+                "USB session teardown exceeded {}ms budget; continuing cleanly without blocking",
+                join_budget.as_millis()
+            );
+        }
     }
     usb_session_busy.store(false, Ordering::SeqCst);
     frames.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_panic_report_formatting_and_crash_log_append() {
+        let report = format_panic_report(
+            "test-worker",
+            "synthetic panic test",
+            Some(("src/backend.rs", 42, 7)),
+            "frame 0: test_fn",
+        );
+        assert!(report.contains("thread: test-worker"));
+        assert!(report.contains("location: src/backend.rs:42:7"));
+        assert!(report.contains("message: synthetic panic test"));
+        assert!(report.contains("frame 0: test_fn"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "screenx_crash_log_test_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        append_crash_report_to_path(&tmp, &report);
+        let written = std::fs::read_to_string(&tmp).expect("read written crash log");
+        assert!(written.contains("synthetic panic test"));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_backend_loop_exits_fast_when_cmd_channel_drops() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let frames = FrameStore::new();
+        let audio = Arc::new(AudioPlayer::new());
+        let (cmd_tx, cmd_rx) = unbounded_channel::<BackendCommand>();
+        let (event_tx, _event_rx) = unbounded::<BackendEvent>();
+
+        drop(cmd_tx);
+        let t0 = std::time::Instant::now();
+        rt.block_on(backend_loop(
+            frames,
+            audio,
+            "ScreenX-Test".into(),
+            false,
+            true,
+            cmd_rx,
+            event_tx,
+        ));
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 400,
+            "backend_loop must exit quickly on channel close, took {elapsed_ms} ms"
+        );
+        rt.shutdown_timeout(Duration::from_millis(100));
+    }
 }

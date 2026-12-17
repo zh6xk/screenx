@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use openh264::decoder::Decoder;
@@ -633,6 +633,8 @@ pub struct HevcPipeDecoder {
     child: Child,
     nal_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
     running: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+    awaiting_keyframe: bool,
 }
 
 /// HEVC Access Unit Delimiter (NAL type 35 = 0x46>>1) to immediately flush the raw HEVC parser.
@@ -757,12 +759,18 @@ impl HevcPipeDecoder {
         let fmt_arg = if is_h264 { "h264" } else { "hevc" };
         let codec_label = if is_h264 { "H.264" } else { "HEVC" };
         let aud_nal: &'static [u8] = if is_h264 { H264_AUD_NAL } else { HEVC_AUD_NAL };
-        // Tight 4-frame ring prevents stale video backlog buildup while keeping USB bursts stall-free
-        let queue_cap = 4;
+        // Non-blocking 8-slot slack ring paired with credit-paced `ASYN_NEED` (`in_flight < 2`)
+        // so the USB read thread NEVER blocks on video decoding!
+        let queue_cap = 8;
 
         // Multi-threaded slice CPU is empirically 3+ ms faster than CUDA/D3D11VA on H.264 (zero PCIe download)
         // AND natively decodes Stevenote H.264 High 4:4:4 Predictive (which NVDEC rejects).
         let use_cuda = !force_cpu && !is_h264 && has_nvidia_cuda();
+        let sws_mode = if is_h264 {
+            "neighbor+bitexact"
+        } else {
+            "fast_bilinear"
+        };
         let args: Vec<&str> = if use_cuda {
             info!("Using NVIDIA CUDA hardware {codec_label} decoder (low-latency mode)");
             vec![
@@ -788,7 +796,7 @@ impl HevcPipeDecoder {
                 "-i",
                 "pipe:0",
                 "-sws_flags",
-                "fast_bilinear",
+                sws_mode,
                 "-pix_fmt",
                 "rgba",
                 "-fps_mode",
@@ -828,7 +836,7 @@ impl HevcPipeDecoder {
                 "-i",
                 "pipe:0",
                 "-sws_flags",
-                "fast_bilinear",
+                sws_mode,
                 "-pix_fmt",
                 "rgba",
                 "-fps_mode",
@@ -890,9 +898,11 @@ impl HevcPipeDecoder {
 
         #[cfg(windows)]
         let (mut stdin_writer, stdin_stdio, stdout_reader, stdout_stdio) = {
-            let (in_w, in_child) = create_large_pipe(2 * 1024 * 1024, true)?;
-            // 32 MB kernel pipe buffer transfers full native Retina (up to 2880x2880 RGBA) in one I/O op
-            let (out_r, out_child) = create_large_pipe(32 * 1024 * 1024, false)?;
+            // Tight 256 KB stdin pipe prevents 30+ compressed frames from silently queueing in kernel RAM!
+            let (in_w, in_child) = create_large_pipe(256 * 1024, true)?;
+            // 16 MB stdout pipe transfers one full Native Retina RGBA frame (~12 MB) in a single WriteFile
+            // without letting multiple uncompressed frames accumulate lag.
+            let (out_r, out_child) = create_large_pipe(16 * 1024 * 1024, false)?;
             (in_w, in_child, out_r, out_child)
         };
 
@@ -920,9 +930,11 @@ impl HevcPipeDecoder {
             .context("Failed to capture ffmpeg stdout")?;
 
         let running = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(AtomicUsize::new(0));
 
         let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(queue_cap);
         let writer_running = Arc::clone(&running);
+        let writer_in_flight = Arc::clone(&in_flight);
         std::thread::Builder::new()
             .name("video-pam-writer".into())
             .spawn(move || {
@@ -943,12 +955,14 @@ impl HevcPipeDecoder {
                         primed = true;
                     }
                     if stdin_writer.write_all(&write_buf).is_err() {
+                        writer_in_flight.store(0, Ordering::Relaxed);
                         break;
                     }
                 }
             })?;
 
         let reader_running = Arc::clone(&running);
+        let reader_in_flight = Arc::clone(&in_flight);
         std::thread::Builder::new()
             .name("video-pam-reader".into())
             .spawn(move || {
@@ -1017,7 +1031,20 @@ impl HevcPipeDecoder {
                         codec_label,
                         &transport_label,
                     );
+                    let mut cur = reader_in_flight.load(Ordering::Relaxed);
+                    while cur > 0 {
+                        match reader_in_flight.compare_exchange_weak(
+                            cur,
+                            cur - 1,
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => cur = actual,
+                        }
+                    }
                 }
+                reader_in_flight.store(0, Ordering::Relaxed);
                 reader_running.store(false, Ordering::Relaxed);
                 info!("{codec_label} PAM pipe reader exited");
             })?;
@@ -1026,6 +1053,8 @@ impl HevcPipeDecoder {
             child,
             nal_tx: Some(nal_tx),
             running,
+            in_flight,
+            awaiting_keyframe: false,
         })
     }
 
@@ -1033,13 +1062,68 @@ impl HevcPipeDecoder {
         self.running.load(Ordering::Relaxed)
     }
 
-    /// Reliable push for lossless USB Bulk streams (Dock Connector) so inter-coded P-frames are never dropped.
-    pub fn push_nal_reliable(&mut self, annex_b: Vec<u8>) -> Result<()> {
-        if let Some(tx) = self.nal_tx.as_ref() {
-            tx.send_timeout(annex_b, std::time::Duration::from_millis(250))
-                .map_err(|e| anyhow::anyhow!("Video writer channel stalled or closed: {e}"))?;
+    /// Number of compressed video frames currently in-flight between USB receipt and decoded presentation.
+    pub fn in_flight_frames(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
+    }
+
+    /// Zero-blocking push for USB Bulk / AirPlay video streams:
+    /// - NEVER blocks the caller thread (so USB `ASYN_EAT` audio and `SYNC` clock replies never stall!).
+    /// - Tracks exact `in_flight` decode count for credit-paced `ASYN_NEED` flow control.
+    /// - If the slack queue ever fills during an extreme OS spike, cleanly drops inter-frames until the
+    ///   next IDR/IRAP keyframe arrives (zero macroblock smearing, zero session crash).
+    pub fn push_nal_nonblocking(
+        &mut self,
+        annex_b: Vec<u8>,
+        is_keyframe: bool,
+        cached_params: &[u8],
+    ) -> Result<()> {
+        let Some(tx) = self.nal_tx.as_ref() else {
+            return Ok(());
+        };
+        if self.awaiting_keyframe {
+            if !is_keyframe {
+                return Ok(());
+            }
+            self.awaiting_keyframe = false;
+            let mut recovery = Vec::with_capacity(cached_params.len() + annex_b.len());
+            if !cached_params.is_empty() {
+                recovery.extend_from_slice(cached_params);
+            }
+            recovery.extend_from_slice(&annex_b);
+            self.in_flight.fetch_add(1, Ordering::Relaxed);
+            match tx.try_send(recovery) {
+                Ok(()) => return Ok(()),
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    self.in_flight.fetch_sub(1, Ordering::Relaxed);
+                    self.awaiting_keyframe = true;
+                    return Ok(());
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    self.in_flight.store(0, Ordering::Relaxed);
+                    anyhow::bail!("Video decoder pipe disconnected");
+                }
+            }
         }
-        Ok(())
+
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        match tx.try_send(annex_b) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.in_flight.fetch_sub(1, Ordering::Relaxed);
+                self.awaiting_keyframe = true;
+                Ok(())
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.in_flight.store(0, Ordering::Relaxed);
+                anyhow::bail!("Video decoder pipe disconnected");
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn push_nal_reliable(&mut self, annex_b: Vec<u8>) -> Result<()> {
+        self.push_nal_nonblocking(annex_b, true, &[])
     }
 }
 

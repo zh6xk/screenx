@@ -1728,12 +1728,12 @@ fn parse_cm_sample_buffer(sbuf: &[u8]) -> Option<ParsedSampleBuffer<'_>> {
     })
 }
 
-fn length_prefixed_to_annex_b(
+fn length_prefixed_to_annex_b_with_idr(
     sample_data: &[u8],
     nal_len_size: usize,
     prepend_params: &[u8],
     is_hevc: bool,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let step = nal_len_size.clamp(1, 4);
     let mut pos = 0usize;
     let mut has_idr = false;
@@ -1793,7 +1793,7 @@ fn length_prefixed_to_annex_b(
         out.extend_from_slice(&sample_data[pos..pos + nlen]);
         pos += nlen;
     }
-    out
+    (out, has_idr)
 }
 
 fn decode_lpcm_to_stereo_i16(raw: &[u8], fmt: ParsedAudioFormat, dst: &mut Vec<i16>) {
@@ -1895,9 +1895,17 @@ impl DockVideoSink {
         }
     }
 
+    fn in_flight_frames(&self) -> usize {
+        match self {
+            Self::Pipe { dec, .. } => dec.in_flight_frames(),
+            Self::OpenH264(_) => 0,
+        }
+    }
+
     fn push(
         &mut self,
         annex_b: Vec<u8>,
+        is_keyframe: bool,
         cached_params: &[u8],
         frames: &Arc<FrameStore>,
         transport: &str,
@@ -1935,7 +1943,7 @@ impl DockVideoSink {
                 replay.extend_from_slice(cached_params);
             }
             replay.extend_from_slice(&annex_b);
-            cpu_dec.push_nal_reliable(replay)?;
+            cpu_dec.push_nal_nonblocking(replay, true, &[])?;
             *self = Self::Pipe {
                 dec: cpu_dec,
                 is_h264,
@@ -1970,7 +1978,7 @@ impl DockVideoSink {
                         replay.extend_from_slice(cached_params);
                     }
                     replay.extend_from_slice(&annex_b);
-                    cpu_dec.push_nal_reliable(replay)?;
+                    cpu_dec.push_nal_nonblocking(replay, true, &[])?;
                     *self = Self::Pipe {
                         dec: cpu_dec,
                         is_h264: h264,
@@ -1980,7 +1988,7 @@ impl DockVideoSink {
                     };
                     return Ok(());
                 }
-                dec.push_nal_reliable(annex_b)?;
+                dec.push_nal_nonblocking(annex_b, is_keyframe, cached_params)?;
                 *pushed_frames += 1;
                 Ok(())
             }
@@ -4266,6 +4274,7 @@ struct DockProtocolState {
     local_audio_clock: CmClock,
     device_audio_clock_ref: u64,
     need_msg: Option<[u8; 20]>,
+    need_deferred_since: Option<Instant>,
     first_audio_pts: Option<(CmTime, CmTime)>,
     last_audio_pts: Option<(CmTime, CmTime)>,
     current_video_dims: (u32, u32, u32),
@@ -4339,6 +4348,7 @@ impl DockProtocolState {
             local_audio_clock: CmClock::new(),
             device_audio_clock_ref: 0,
             need_msg: None,
+            need_deferred_since: None,
             first_audio_pts: None,
             last_audio_pts: None,
             current_video_dims: (0, 0, 0),
@@ -4382,6 +4392,27 @@ impl DockProtocolState {
 
     fn set_auto_trim_bars(&mut self, enabled: bool) {
         self.matte_cfg.set_enabled(enabled);
+    }
+
+    /// Releases a deferred `ASYN_NEED` credit as soon as the decoder's `in_flight` count drops
+    /// below 2 (at most 1 frame decoding + 1 frame on USB wire), capping video queue lag to ~1 frame
+    /// while keeping 60fps fully pipelined. Includes an 85ms watchdog so startup priming never stalls.
+    fn flush_deferred_need(
+        &mut self,
+        now: Instant,
+        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if let (Some(since), Some(need)) = (self.need_deferred_since, self.need_msg) {
+            let in_flight = self
+                .video_sink
+                .as_ref()
+                .map_or(0, DockVideoSink::in_flight_frames);
+            if in_flight < 2 || now.saturating_duration_since(since) >= Duration::from_millis(85) {
+                self.need_deferred_since = None;
+                write_pkt(&need)?;
+            }
+        }
+        Ok(())
     }
 
     fn arm_startup_timers(&mut self, now: Instant) {
@@ -4463,6 +4494,7 @@ impl DockProtocolState {
                 );
             }
         }
+        self.flush_deferred_need(now, write_pkt)?;
         Ok(())
     }
 
@@ -4679,10 +4711,6 @@ fn handle_dock_frame(
             match sub_magic {
                 ASYN_FEED => {
                     st.emit_connected_if_needed(device_name, event_tx);
-                    // Request the next frame immediately so USB pipeline stays full at 60fps
-                    if let Some(need) = st.need_msg {
-                        let _ = write_pkt(&need);
-                    }
                     frames.record_received_bytes(data.len());
 
                     if let Some(sbuf) = parse_cm_sample_buffer(&data[16..]) {
@@ -4738,38 +4766,57 @@ fn handle_dock_frame(
                         if let Some(raw_nalus) = sbuf.sample_data {
                             let is_hevc = st.current_video_dims.0 == CODEC_HVC1
                                 || st.current_video_dims.0 == CODEC_HEV1;
-                            let mut annex_b = if emit_params_now && !st.cached_param_sets.is_empty()
-                            {
-                                let mut v = Vec::with_capacity(
-                                    st.cached_param_sets.len() + raw_nalus.len() + 16,
-                                );
-                                v.extend_from_slice(&st.cached_param_sets);
-                                v.extend_from_slice(&length_prefixed_to_annex_b(
-                                    raw_nalus,
-                                    st.nal_len_size,
-                                    &[],
-                                    is_hevc,
-                                ));
-                                v
-                            } else {
-                                length_prefixed_to_annex_b(
-                                    raw_nalus,
-                                    st.nal_len_size,
-                                    &st.cached_param_sets,
-                                    is_hevc,
-                                )
-                            };
+                            let (mut annex_b, has_idr) =
+                                if emit_params_now && !st.cached_param_sets.is_empty() {
+                                    let (body, idr) = length_prefixed_to_annex_b_with_idr(
+                                        raw_nalus,
+                                        st.nal_len_size,
+                                        &[],
+                                        is_hevc,
+                                    );
+                                    let mut v = Vec::with_capacity(
+                                        st.cached_param_sets.len() + body.len(),
+                                    );
+                                    v.extend_from_slice(&st.cached_param_sets);
+                                    v.extend_from_slice(&body);
+                                    (v, idr)
+                                } else {
+                                    length_prefixed_to_annex_b_with_idr(
+                                        raw_nalus,
+                                        st.nal_len_size,
+                                        &st.cached_param_sets,
+                                        is_hevc,
+                                    )
+                                };
+                            let is_keyframe = emit_params_now || has_idr;
 
                             if !annex_b.is_empty()
                                 && let Some(sink) = st.video_sink.as_mut()
                             {
                                 sink.push(
                                     std::mem::take(&mut annex_b),
+                                    is_keyframe,
                                     &st.cached_param_sets,
                                     frames,
                                     "USB Dock Connector",
                                 )?;
                             }
+                        }
+                    }
+
+                    // Credit-paced `ASYN_NEED`: request next frame immediately if < 2 frames are in-flight
+                    // (keeps 60fps 100% pipelined), or defer by a few ms until FFmpeg finishes the active frame
+                    // so multi-hundred-ms stale frame backlogs can NEVER form!
+                    if let Some(need) = st.need_msg {
+                        let in_flight = st
+                            .video_sink
+                            .as_ref()
+                            .map_or(0, DockVideoSink::in_flight_frames);
+                        if in_flight < 2 {
+                            st.need_deferred_since = None;
+                            let _ = write_pkt(&need);
+                        } else if st.need_deferred_since.is_none() {
+                            st.need_deferred_since = Some(Instant::now());
                         }
                     }
                 }
@@ -4803,6 +4850,7 @@ fn handle_dock_frame(
                         st.cvrp_active = false;
                         st.active_video_ref = 0;
                         st.need_msg = None;
+                        st.need_deferred_since = None;
                     }
                 }
                 ASYN_SPRP | ASYN_SRAT | ASYN_TBAS | ASYN_TJMP | ASYN_TSMU | ASYN_UCLK
@@ -5056,7 +5104,7 @@ fn run_dock_protocol_loop(
                     }
                 }
 
-                let n = unsafe { reap_fn(contexts[slot], 30) };
+                let n = unsafe { reap_fn(contexts[slot], 3) };
                 if n > 0 {
                     consecutive_errs = 0;
                     rx_buf.extend_from_slice(&buffers[slot][..n as usize]);

@@ -1,8 +1,11 @@
 [package]
 name = "screenx"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "Fast, ultra-lightweight native Rust iOS & iPadOS Pure USB Dock Connector screen mirroring for Windows 10 & 11"
+license = "MIT"
+repository = "https://github.com/zh6xk/screenx"
+homepage = "https://github.com/zh6xk/screenx"
 
 [dependencies]
 # Native GUI & GPU rendering (zero bundled fonts/WebView; uses native Windows Segoe UI)

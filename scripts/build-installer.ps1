@@ -1,0 +1,183 @@
+<#
+.SYNOPSIS
+    Builds the ScreenX Windows Setup Installer (ScreenX-Setup-<version>-x64.exe) using Inno Setup 6.
+
+.DESCRIPTION
+    Locates Inno Setup 6 (ISCC.exe), validates target\release\screenx.exe exists,
+    compiles installer\ScreenX.iss into dist\ScreenX-Setup-<version>-x64.exe,
+    and outputs its path, size, and SHA-256 checksum.
+
+.PARAMETER BuildRelease
+    If specified, runs `cargo build --release` (and builds `vcam_dll` if present) before compiling the installer.
+
+.PARAMETER Version
+    Optional version override (defaults to the version declared in Cargo.toml).
+
+.PARAMETER BinDir
+    Optional directory containing screenx.exe (defaults to target\release).
+#>
+[CmdletBinding()]
+param(
+    [switch]$BuildRelease,
+    [string]$Version = "",
+    [string]$BinDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$CargoToml = Join-Path $RepoRoot "Cargo.toml"
+$IssPath = Join-Path $RepoRoot "installer\ScreenX.iss"
+$DistDir = Join-Path $RepoRoot "dist"
+
+function Find-Iscc {
+    # 1. Check PATH
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($null -ne $cmd -and (Test-Path $cmd.Source)) {
+        return $cmd.Source
+    }
+
+    # 2. Check standard per-user and machine-wide Inno Setup 6 install locations
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+        (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+    )
+    foreach ($path in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path $path)) {
+            return $path
+        }
+    }
+
+    # 3. Check Uninstall registry keys for custom install paths
+    $regPaths = @(
+        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1",
+        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Inno Setup 6_is1"
+    )
+    foreach ($reg in $regPaths) {
+        if (Test-Path $reg) {
+            $loc = (Get-ItemProperty -Path $reg -ErrorAction SilentlyContinue).InstallLocation
+            if (-not [string]::IsNullOrWhiteSpace($loc)) {
+                $candidate = Join-Path $loc "ISCC.exe"
+                if (Test-Path $candidate) {
+                    return $candidate
+                }
+            }
+        }
+    }
+
+    return $null
+}
+
+function Get-CargoVersion {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) {
+        throw "Cargo.toml not found at $Path"
+    }
+    $content = Get-Content -Path $Path -Raw
+    if ($content -match '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+        return $Matches[1]
+    }
+    throw "Could not parse package version from $Path"
+}
+
+# Resolve version
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = Get-CargoVersion -Path $CargoToml
+}
+
+# Resolve binary directory
+if ([string]::IsNullOrWhiteSpace($BinDir)) {
+    $BinDir = Join-Path $RepoRoot "target\release"
+} else {
+    $BinDir = (Resolve-Path $BinDir).Path
+}
+
+# Optional release build step
+if ($BuildRelease) {
+    Write-Host "==> Building ScreenX release binary (v$Version)..." -ForegroundColor Cyan
+    Push-Location $RepoRoot
+    try {
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo build --release failed with exit code $LASTEXITCODE"
+        }
+
+        $vcamManifest = Join-Path $RepoRoot "vcam_dll\Cargo.toml"
+        if (Test-Path $vcamManifest) {
+            Write-Host "==> Building optional ScreenX Virtual Camera DLL..." -ForegroundColor Cyan
+            cargo build --release --manifest-path $vcamManifest
+            if ($LASTEXITCODE -ne 0) {
+                throw "vcam_dll release build failed with exit code $LASTEXITCODE"
+            }
+            $builtVcam = Join-Path $RepoRoot "vcam_dll\target\release\screenx_vcam.dll"
+            if (Test-Path $builtVcam) {
+                Copy-Item -Force $builtVcam (Join-Path $BinDir "screenx_vcam.dll")
+            }
+        }
+    } finally {
+        Pop-Location
+    }
+}
+
+# Locate ISCC.exe
+$IsccPath = Find-Iscc
+if ($null -eq $IsccPath) {
+    throw "Inno Setup 6 (ISCC.exe) not found. Install it with: winget install --id JRSoftware.InnoSetup -e"
+}
+Write-Host "==> Using Inno Setup compiler: $IsccPath" -ForegroundColor Cyan
+
+# Validate release binary & script
+if (-not (Test-Path $IssPath)) {
+    throw "Inno Setup script not found at $IssPath"
+}
+
+$ExePath = Join-Path $BinDir "screenx.exe"
+if (-not (Test-Path $ExePath)) {
+    throw "Release binary not found at $ExePath. Run 'cargo build --release' first or pass -BuildRelease."
+}
+
+# Copy prebuilt screenx_vcam.dll into BinDir if present in vcam_dll\target\release
+$VcamInBin = Join-Path $BinDir "screenx_vcam.dll"
+$VcamBuilt = Join-Path $RepoRoot "vcam_dll\target\release\screenx_vcam.dll"
+if (-not (Test-Path $VcamInBin) -and (Test-Path $VcamBuilt)) {
+    Copy-Item -Force $VcamBuilt $VcamInBin
+}
+
+$exeSizeMB = [math]::Round((Get-Item $ExePath).Length / 1MB, 2)
+Write-Host "==> Packaging screenx.exe ($exeSizeMB MB) from $BinDir" -ForegroundColor Cyan
+if (Test-Path $VcamInBin) {
+    Write-Host "    + screenx_vcam.dll detected and will be bundled." -ForegroundColor DarkGray
+} else {
+    Write-Host "    (screenx_vcam.dll not present in $BinDir; skipped cleanly)" -ForegroundColor DarkGray
+}
+
+# Ensure dist/ exists
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+
+# Compile installer with ISCC.exe
+Write-Host "==> Compiling installer\ScreenX.iss (v$Version)..." -ForegroundColor Cyan
+& $IsccPath "/DMyAppVersion=$Version" "/DBinDir=$BinDir" $IssPath
+if ($LASTEXITCODE -ne 0) {
+    throw "ISCC.exe failed with exit code $LASTEXITCODE"
+}
+
+# Verify output & compute SHA-256 checksum
+$InstallerName = "ScreenX-Setup-$Version-x64.exe"
+$InstallerPath = Join-Path $DistDir $InstallerName
+if (-not (Test-Path $InstallerPath)) {
+    throw "Expected installer output not found at $InstallerPath"
+}
+
+$item = Get-Item $InstallerPath
+$hash = (Get-FileHash -Path $InstallerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaFile = "$InstallerPath.sha256"
+"$hash  $InstallerName" | Set-Content -Path $shaFile -Encoding Ascii
+
+Write-Host ""
+Write-Host "==> Installer built successfully!" -ForegroundColor Green
+Write-Host ("    File    : {0}" -f $item.FullName)
+Write-Host ("    Size    : {0:N2} MB ({1:N0} bytes)" -f ($item.Length / 1MB), $item.Length)
+Write-Host ("    SHA-256 : {0}" -f $hash)
+Write-Host ("    Checksum: {0}" -f $shaFile)

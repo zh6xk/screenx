@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, Order, Pos2, Rect,
-    ResizeDirection, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    ResizeDirection, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2,
     ViewportCommand,
 };
 
@@ -18,15 +18,23 @@ use crate::recorder::{ScreenRecorder, default_recordings_dir};
 use crate::render_engine::{StageConfig, VideoStageController};
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
-    DisplaySettings, FrameStore, OcrResult, RecordMicMode, Rotation, VideoFrame,
+    DisplaySettings, FrameStore, OcrResult, Rotation, VideoFrame,
 };
 use crate::ui::panels::{ActiveDrawer, draw_display_drawer, draw_ocr_drawer};
 use crate::ui::theme::{
     MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
-    paint_icon, section_card, segment_button, semibold, semibold_family, tokens,
+    paint_icon, section_card, semibold, semibold_family, tokens,
 };
 use crate::vcam::VirtualCamBridge;
 use crate::window_fx;
+
+const STREAM_TOP_BAR_H: f32 = 34.0;
+const HOME_TOP_BAR_H: f32 = 38.0;
+const HOME_DEFAULT_SIZE: Vec2 = Vec2::new(780.0, 560.0);
+const MIN_WIN_W: f32 = 220.0;
+const MIN_WIN_H: f32 = 260.0;
+const AUTO_FIT_WORK_FRACTION: f32 = 0.86;
+const MANUAL_RESIZE_WORK_FRACTION: f32 = 0.98;
 
 pub struct ScreenXApp {
     frames: Arc<FrameStore>,
@@ -52,14 +60,26 @@ pub struct ScreenXApp {
     rec_saving: bool,
     rec_done_rx: Receiver<(PathBuf, Duration)>,
     rec_done_tx: Sender<(PathBuf, Duration)>,
-    last_recording_path: Option<PathBuf>,
     vcam: Option<VirtualCamBridge>,
 
-    // Video GPU texture & dedicated Direct3D 9 / OpenGL child-HWND stage
+    // Video GPU texture & dedicated Direct3D 11 / Direct3D 9 / OpenGL child-HWND stage
     texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
     video_stage: Option<VideoStageController>,
     pending_stage_cfg: StageConfig,
+
+    // Adaptive zero-black-bars window sizing state
+    parent_hwnd: isize,
+    pre_stream_home_size: Vec2,
+    pending_restore_home_size: bool,
+    last_fitted_video_dims: Option<(usize, usize)>,
+    last_fitted_drawer_open: bool,
+    last_observed_inner_size: Option<Vec2>,
+    resize_origin_size: Option<Vec2>,
+    resize_settle_at: Option<Instant>,
+    last_resize_dir: Option<ResizeDirection>,
+    last_sent_inner_size: Option<(Vec2, Instant)>,
+    was_max_or_fs: bool,
 
     // Window & Hover HUD state
     drawer: ActiveDrawer,
@@ -115,17 +135,27 @@ impl ScreenXApp {
             auto_connect_usb: true,
             driver_installing: None,
             airplay_info: None,
-            status_line: "Siap tersambung via USB Dock Connector Murni".to_string(),
+            status_line: "Siap tersambung via USB".to_string(),
             recorder: None,
             rec_saving: false,
             rec_done_rx,
             rec_done_tx,
-            last_recording_path: None,
             vcam: None,
             texture: None,
             last_uploaded_seq: 0,
             video_stage: None,
             pending_stage_cfg: StageConfig::default(),
+            parent_hwnd: 0,
+            pre_stream_home_size: HOME_DEFAULT_SIZE,
+            pending_restore_home_size: false,
+            last_fitted_video_dims: None,
+            last_fitted_drawer_open: false,
+            last_observed_inner_size: None,
+            resize_origin_size: None,
+            resize_settle_at: None,
+            last_resize_dir: None,
+            last_sent_inner_size: None,
+            was_max_or_fs: false,
             drawer: ActiveDrawer::None,
             effects_applied: false,
             effects_dirty: true,
@@ -170,7 +200,7 @@ impl ScreenXApp {
             self.stop_recording();
         } else if self.rec_saving {
             self.toast = Some((
-                "Sedang menyimpan rekaman sebelumnya, tunggu sebentar...".to_string(),
+                "Sedang menyimpan rekaman sebelumnya...".to_string(),
                 Instant::now(),
             ));
         } else {
@@ -183,10 +213,7 @@ impl ScreenXApp {
                 Ok(rec) => {
                     let mic_info = rec.mic_label().to_string();
                     self.recorder = Some(rec);
-                    self.toast = Some((
-                        format!("Mulai merekam MP4 ({mic_info})"),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((format!("Merekam MP4 ({mic_info})"), Instant::now()));
                 }
                 Err(e) => {
                     self.toast = Some((format!("Gagal merekam: {e}"), Instant::now()));
@@ -199,19 +226,13 @@ impl ScreenXApp {
         if let Some(rec) = self.recorder.take() {
             self.rec_saving = true;
             rec.stop_async(self.rec_done_tx.clone());
-            self.toast = Some((
-                "Menyimpan file rekaman MP4...".to_string(),
-                Instant::now(),
-            ));
+            self.toast = Some(("Menyimpan rekaman MP4...".to_string(), Instant::now()));
         }
     }
 
     fn toggle_vcam(&mut self) {
         if self.vcam.take().is_some() {
-            self.toast = Some((
-                "Virtual Camera & Virtual Audio dimatikan".into(),
-                Instant::now(),
-            ));
+            self.toast = Some(("Virtual Camera dimatikan".into(), Instant::now()));
         } else {
             match VirtualCamBridge::start(
                 Arc::clone(&self.frames),
@@ -221,16 +242,12 @@ impl ScreenXApp {
                 Ok(bridge) => {
                     self.vcam = Some(bridge);
                     self.toast = Some((
-                        "VCam aktif: pilih 'ScreenX Virtual Camera' & 'ScreenX Virtual Audio' di OBS/Discord"
-                            .into(),
+                        "Virtual Camera aktif (OBS / Discord)".into(),
                         Instant::now(),
                     ));
                 }
                 Err(e) => {
-                    self.toast = Some((
-                        format!("Gagal mengaktifkan Virtual Cam: {e}"),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((format!("Gagal mengaktifkan VCam: {e}"), Instant::now()));
                 }
             }
         }
@@ -240,6 +257,8 @@ impl ScreenXApp {
         if self.settings.rotation != rot {
             self.settings.rotation = rot;
             self.last_uploaded_seq = 0;
+            // Force immediate aspect-ratio re-fit on the next frame
+            self.last_fitted_video_dims = None;
             if let Some(ref vc) = self.vcam {
                 vc.set_rotation(rot);
             }
@@ -267,6 +286,215 @@ impl ScreenXApp {
         self.last_pointer_move = Instant::now();
     }
 
+    fn usable_work_area(&self, ctx: &egui::Context) -> Rect {
+        let ppp = ctx.pixels_per_point().max(0.5);
+        #[cfg(windows)]
+        if let Some(r) = monitor_work_area_points(self.parent_hwnd, ppp) {
+            return r;
+        }
+        let mon = ctx
+            .input(|i| i.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1440.0, 900.0));
+        Rect::from_min_size(Pos2::ZERO, Vec2::new(mon.x, (mon.y - 48.0).max(400.0)))
+    }
+
+    fn send_window_inner_size(&mut self, ctx: &egui::Context, target: Vec2, recenter: bool) {
+        let work = self.usable_work_area(ctx);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+        self.last_sent_inner_size = Some((target, Instant::now()));
+
+        if recenter {
+            let cur_center = ctx
+                .input(|i| i.viewport().outer_rect)
+                .map(|r| r.center())
+                .unwrap_or_else(|| work.center());
+            let new_pos = clamp_window_position_to_work_area(cur_center, target, work);
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(new_pos));
+        } else if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+            // Keep right/bottom edge inside the usable work area if expanding (e.g. drawer opened)
+            let clamped = clamp_window_top_left_to_work_area(outer.min, target, work);
+            if (clamped.x - outer.min.x).abs() > 1.0 || (clamped.y - outer.min.y).abs() > 1.0 {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(clamped));
+            }
+        }
+    }
+
+    /// Adaptive Device-Aspect Window Sizing (Req #1):
+    /// Keeps windowed video stage locked to exact `disp_w : disp_h` ratio (0px black bars)
+    /// on first frame, orientation/rotation changes, drawer toggles, and manual edge/corner resizes.
+    fn sync_adaptive_window_size(
+        &mut self,
+        ctx: &egui::Context,
+        in_focus_stage: bool,
+        has_frame: bool,
+        disp_w: usize,
+        disp_h: usize,
+        bar_h: f32,
+        drawer_w: f32,
+    ) {
+        let max_or_fs = self.is_maximized || self.is_fullscreen;
+        let cur_inner = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
+
+        // Restore comfortable Home size after disconnecting from a portrait/landscape stream
+        if self.pending_restore_home_size {
+            self.pending_restore_home_size = false;
+            if !max_or_fs && !in_focus_stage {
+                let work = self.usable_work_area(ctx);
+                let restore = Vec2::new(
+                    self.pre_stream_home_size.x.min(work.width() * 0.92).max(520.0),
+                    self.pre_stream_home_size.y.min(work.height() * 0.92).max(400.0),
+                );
+                self.send_window_inner_size(ctx, restore, true);
+                self.last_observed_inner_size = Some(restore);
+            }
+        }
+
+        if max_or_fs {
+            self.was_max_or_fs = true;
+            self.resize_settle_at = None;
+            self.resize_origin_size = None;
+            self.last_resize_dir = None;
+            return;
+        }
+
+        let exited_max_or_fs = self.was_max_or_fs;
+        self.was_max_or_fs = false;
+
+        // While on Home screen, remember user's preferred Home window size
+        if !in_focus_stage {
+            if let Some(sz) = cur_inner {
+                if sz.x >= 500.0 && sz.y >= 380.0 {
+                    self.pre_stream_home_size = sz;
+                }
+                self.last_observed_inner_size = Some(sz);
+            }
+            return;
+        }
+
+        if !has_frame || disp_w == 0 || disp_h == 0 {
+            if let Some(sz) = cur_inner {
+                self.last_observed_inner_size = Some(sz);
+            }
+            return;
+        }
+
+        let work = self.usable_work_area(ctx);
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let drawer_open = self.drawer != ActiveDrawer::None;
+        let eff_drawer_w = if drawer_open { drawer_w } else { 0.0 };
+
+        // 1. Auto-fit immediately when first frame arrives, device resolution/rotation changes,
+        //    or when returning to windowed mode from maximized/fullscreen.
+        if self.last_fitted_video_dims != Some((disp_w, disp_h)) || exited_max_or_fs {
+            let target = compute_auto_fit_window_size(
+                disp_w,
+                disp_h,
+                work.width(),
+                work.height(),
+                bar_h,
+                eff_drawer_w,
+                ppp,
+            );
+            self.last_fitted_video_dims = Some((disp_w, disp_h));
+            self.last_fitted_drawer_open = drawer_open;
+            self.resize_settle_at = None;
+            self.resize_origin_size = None;
+            self.last_resize_dir = None;
+            self.send_window_inner_size(ctx, target, true);
+            self.last_observed_inner_size = Some(target);
+            return;
+        }
+
+        // 2. Smoothly expand/contract window width when opening/closing Settings or OCR drawer
+        //    so the video stage keeps its exact aspect ratio with zero black bars.
+        if drawer_open != self.last_fitted_drawer_open {
+            self.last_fitted_drawer_open = drawer_open;
+            if let Some(sz) = cur_inner {
+                let prev_drawer_w = if drawer_open { 0.0 } else { drawer_w };
+                let cur_stage_w = (sz.x - prev_drawer_w).max(160.0);
+                let cur_stage_h = (sz.y - bar_h).max(160.0);
+                let target = snap_stage_to_exact_aspect_points(
+                    cur_stage_w,
+                    cur_stage_h,
+                    disp_w,
+                    disp_h,
+                    (work.width() * MANUAL_RESIZE_WORK_FRACTION - eff_drawer_w).max(160.0),
+                    (work.height() * MANUAL_RESIZE_WORK_FRACTION - bar_h).max(160.0),
+                    (MIN_WIN_W - eff_drawer_w).max(120.0),
+                    (MIN_WIN_H - bar_h).max(120.0),
+                    bar_h,
+                    eff_drawer_w,
+                    ppp,
+                );
+                self.resize_settle_at = None;
+                self.resize_origin_size = None;
+                self.last_resize_dir = None;
+                self.send_window_inner_size(ctx, target, false);
+                self.last_observed_inner_size = Some(target);
+                return;
+            }
+        }
+
+        // 3. Manual user resize in windowed mode: debounce slightly while dragging so we never
+        //    fight the OS cursor, then snap cleanly to exact `disp_w : disp_h` (0px black bars!).
+        let Some(sz) = cur_inner else {
+            return;
+        };
+
+        if let Some(prev) = self.last_observed_inner_size {
+            if (sz.x - prev.x).abs() > 0.5 || (sz.y - prev.y).abs() > 0.5 {
+                let is_our_own_resize = self.last_sent_inner_size.is_some_and(|(sent, when)| {
+                    when.elapsed() < Duration::from_millis(350)
+                        && (sz.x - sent.x).abs() <= 2.5
+                        && (sz.y - sent.y).abs() <= 2.5
+                });
+                if !is_our_own_resize {
+                    if self.resize_origin_size.is_none() {
+                        self.resize_origin_size = Some(prev);
+                    }
+                    self.resize_settle_at = Some(Instant::now() + Duration::from_millis(75));
+                    ctx.request_repaint_after(Duration::from_millis(80));
+                }
+                self.last_observed_inner_size = Some(sz);
+            }
+        } else {
+            self.last_observed_inner_size = Some(sz);
+        }
+
+        if let Some(due) = self.resize_settle_at {
+            let pointer_down = ctx.input(|i| i.pointer.primary_down());
+            if pointer_down || Instant::now() < due {
+                ctx.request_repaint_after(Duration::from_millis(45));
+            } else {
+                self.resize_settle_at = None;
+                let origin = self.resize_origin_size.take().unwrap_or(sz);
+                let dir = self.last_resize_dir.take();
+                let target = compute_manual_snap_window_size(
+                    sz,
+                    origin,
+                    dir,
+                    disp_w,
+                    disp_h,
+                    work.width(),
+                    work.height(),
+                    bar_h,
+                    eff_drawer_w,
+                    ppp,
+                );
+                let already_sent_same = self.last_sent_inner_size.is_some_and(|(sent, when)| {
+                    when.elapsed() < Duration::from_millis(500)
+                        && (target.x - sent.x).abs() <= 1.5
+                        && (target.y - sent.y).abs() <= 1.5
+                });
+                if !already_sent_same
+                    && ((target.x - sz.x).abs() > 1.5 || (target.y - sz.y).abs() > 1.5)
+                {
+                    self.send_window_inner_size(ctx, target, false);
+                }
+            }
+        }
+    }
+
     fn poll_backend_events(&mut self) {
         while let Ok(ev) = self.backend.event_rx.try_recv() {
             match ev {
@@ -278,7 +506,6 @@ impl ScreenXApp {
                     }
                     self.devices = devs;
 
-                    // Seamless Auto-Connect into Full Screen Stage when a ready USB device is plugged in!
                     if self.auto_connect_usb
                         && self.connected_name.is_none()
                         && self.connecting_udid.is_none()
@@ -314,7 +541,7 @@ impl ScreenXApp {
                 }
                 BackendEvent::DriverInstalling { device_name } => {
                     self.driver_installing = Some(device_name.clone());
-                    self.status_line = format!("Menginstal driver {device_name} tanpa restart...");
+                    self.status_line = format!("Memasang driver {device_name}...");
                 }
                 BackendEvent::DriverInstallFinished { ok, message } => {
                     self.driver_installing = None;
@@ -334,8 +561,11 @@ impl ScreenXApp {
                     self.connecting_udid = None;
                     self.driver_installing = None;
                     self.drawer = ActiveDrawer::None;
+                    self.last_fitted_video_dims = None;
+                    self.last_fitted_drawer_open = false;
+                    self.pending_restore_home_size = false;
                     self.last_pointer_move = Instant::now();
-                    self.status_line = format!("Menyiapkan layar dari {device_name}...");
+                    self.status_line = format!("Menyiapkan layar {device_name}...");
                 }
                 BackendEvent::Disconnected => {
                     if self.recorder.is_some() {
@@ -349,11 +579,17 @@ impl ScreenXApp {
                     self.last_uploaded_seq = 0;
                     self.ocr_result = None;
                     self.drawer = ActiveDrawer::None;
+                    self.last_fitted_video_dims = None;
+                    self.last_fitted_drawer_open = false;
+                    self.resize_settle_at = None;
+                    self.resize_origin_size = None;
+                    self.last_resize_dir = None;
+                    self.pending_restore_home_size = true;
                     self.apply_rotation(Rotation::Deg0);
                     if self.is_fullscreen {
                         self.is_fullscreen = false;
                     }
-                    self.status_line = "Terputus — colok kabel USB untuk menyambung ulang".to_string();
+                    self.status_line = "Terputus".to_string();
                     window_fx::trim_working_set();
                 }
                 BackendEvent::AirPlayReady {
@@ -373,7 +609,7 @@ impl ScreenXApp {
                     let count = ocr_res.lines.len();
                     self.ocr_result = Some(ocr_res);
                     self.ocr_show_overlay = true;
-                    self.toast = Some((format!("OCR menemukan {count} baris teks"), Instant::now()));
+                    self.toast = Some((format!("OCR: {count} baris ditemukan"), Instant::now()));
                 }
                 Err(e) => {
                     self.toast = Some((format!("OCR gagal: {e}"), Instant::now()));
@@ -383,19 +619,25 @@ impl ScreenXApp {
 
         while let Ok((path, dur)) = self.rec_done_rx.try_recv() {
             self.rec_saving = false;
-            let file_name = path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.display().to_string());
-            self.last_recording_path = Some(path);
-            self.toast = Some((
-                format!(
-                    "Rekaman tersimpan ({:.0} dtk): {} di Videos\\ScreenX",
-                    dur.as_secs_f32(),
-                    file_name
-                ),
-                Instant::now(),
-            ));
+            if !path.as_os_str().is_empty() && path.is_file() {
+                let file_name = path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string());
+                self.toast = Some((
+                    format!(
+                        "Tersimpan ({:.0} dtk): {} di Videos\\ScreenX",
+                        dur.as_secs_f32(),
+                        file_name
+                    ),
+                    Instant::now(),
+                ));
+            } else {
+                self.toast = Some((
+                    "Gagal menyimpan rekaman MP4 — cek FFmpeg/log".to_string(),
+                    Instant::now(),
+                ));
+            }
         }
 
         if let Some(auto_rot) = self.frames.take_pending_auto_rotation() {
@@ -409,7 +651,7 @@ impl ScreenXApp {
         }
         let Some(frame) = self.frames.latest() else {
             self.toast = Some((
-                "Sambungkan layar perangkat terlebih dahulu untuk memindai teks".to_string(),
+                "Sambungkan perangkat terlebih dahulu untuk OCR".to_string(),
                 Instant::now(),
             ));
             return;
@@ -495,14 +737,20 @@ impl ScreenXApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
             self.trigger_ocr();
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
+            self.drawer = if self.drawer == ActiveDrawer::Display {
+                ActiveDrawer::None
+            } else {
+                ActiveDrawer::Display
+            };
+        }
     }
 
-    /// Invisible 6px frameless window resize grips.
-    fn draw_frameless_resize_grips(&self, ui: &mut Ui, ctx: &egui::Context) {
+    /// Invisible 6px frameless window resize grips (records resize direction for aspect snapping).
+    fn draw_frameless_resize_grips(&mut self, ui: &mut Ui, ctx: &egui::Context, r: Rect) {
         if self.is_maximized || self.is_fullscreen {
             return;
         }
-        let r = ui.max_rect();
         let g = 6.0;
         let zones = [
             (
@@ -570,43 +818,74 @@ impl ScreenXApp {
                 .interact(zr, ui.scope_id().with(("win_resize", idx)), Sense::drag())
                 .on_hover_cursor(cur);
             if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.last_resize_dir = Some(dir);
                 ctx.send_viewport_cmd(ViewportCommand::BeginResize(dir));
             }
         }
     }
 
-    /// Minimalist Window Controls (Minimize, Maximize, Close).
+    /// Minimalist Window Controls (Close, Maximize, Minimize — crisp vector glyphs, drawn right-to-left).
     fn draw_window_buttons(&mut self, ui: &mut Ui, ctx: &egui::Context, fg: Color32) {
-        let btns = [
-            ("−", 0, "Kecilkan"),
-            ("□", 1, "Maksimalkan"),
-            ("×", 2, "Tutup"),
-        ];
-        for (glyph, act, tip) in btns {
+        let btns = [(2, "Tutup"), (1, "Maksimalkan"), (0, "Kecilkan")];
+        for (act, tip) in btns {
             let is_close = act == 2;
-            let btn = egui::Button::new(semibold(glyph, 13.5, fg))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(28.0, 26.0));
-            let resp = ui
-                .add(btn)
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+            let resp = resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(tip);
-            if resp.hovered() && is_close {
+
+            let icon_col = if resp.hovered() && is_close {
                 ui.painter().rect_filled(
-                    resp.rect,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 200),
+                    rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(239, 68, 68, 220),
                 );
-                ui.painter().text(
-                    resp.rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    FontId::new(13.5, semibold_family()),
-                    Color32::WHITE,
+                Color32::WHITE
+            } else if resp.hovered() {
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    Color32::from_rgba_unmultiplied(128, 128, 128, 40),
                 );
+                fg
+            } else {
+                fg
+            };
+
+            let c = rect.center();
+            let stroke = Stroke::new(1.25, icon_col);
+            match act {
+                0 => {
+                    // Minimize: crisp horizontal bar
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
+                        stroke,
+                    );
+                }
+                1 => {
+                    // Maximize: crisp 8.5x8.5 rounded square
+                    ui.painter().rect_stroke(
+                        Rect::from_center_size(c, Vec2::splat(8.5)),
+                        CornerRadius::same(2),
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                2 => {
+                    // Close: crisp 8x8 cross
+                    let r = 4.0;
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+                        stroke,
+                    );
+                    ui.painter().line_segment(
+                        [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+                        stroke,
+                    );
+                }
+                _ => {}
             }
+
             if resp.clicked() {
                 match act {
                     0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
@@ -631,20 +910,19 @@ impl ScreenXApp {
         }
     }
 
-    /// Ultra-clean, simple, easy-to-understand Standby Connect Screen.
-    fn draw_simple_connect_screen(
-        &mut self,
-        ui: &mut Ui,
-        ctx: &egui::Context,
-        palette: &MacPalette,
-    ) {
-        // 1. Slim draggable title bar (42px)
-        let top_rect = Rect::from_min_size(
-            ui.max_rect().min,
-            Vec2::new(ui.max_rect().width(), 42.0),
+    /// Slim 38px full-width Home titlebar (always anchored top-right even when Settings opens).
+    fn draw_home_top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, palette: &MacPalette) {
+        let top_rect = ui.max_rect();
+
+        let drag_zone = Rect::from_min_max(
+            top_rect.left_top(),
+            Pos2::new(
+                (top_rect.right() - 190.0).max(top_rect.left() + 80.0),
+                top_rect.bottom(),
+            ),
         );
         let drag_resp = ui.interact(
-            top_rect.shrink2(Vec2::new(150.0, 0.0)),
+            drag_zone,
             ui.scope_id().with("standby-drag"),
             Sense::click_and_drag(),
         );
@@ -659,14 +937,14 @@ impl ScreenXApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(top_rect.shrink2(Vec2::new(16.0, 6.0)))
+                .max_rect(top_rect.shrink2(Vec2::new(14.0, 6.0)))
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
                 paint_gradient_rounded_rect(
                     ui.painter(),
                     badge_r,
-                    8.0,
+                    6.0,
                     palette.accent,
                     palette.accent_indigo,
                     palette.accent_teal,
@@ -676,33 +954,31 @@ impl ScreenXApp {
                     badge_r.center(),
                     egui::Align2::CENTER_CENTER,
                     "SX",
-                    FontId::new(11.0, semibold_family()),
+                    FontId::new(9.5, semibold_family()),
                     Color32::WHITE,
                 );
-                ui.add_space(7.0);
-                ui.label(semibold("ScreenX", 14.5, palette.text_primary));
-                ui.add_space(5.0);
-                Frame::new()
-                    .fill(palette.accent_soft)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(7, 2))
-                    .show(ui, |ui| {
-                        ui.label(semibold(
-                            concat!("v", env!("CARGO_PKG_VERSION")),
-                            tokens::text::MICRO,
-                            palette.accent,
-                        ));
-                    });
                 ui.add_space(6.0);
+                ui.label(semibold("ScreenX", 13.5, palette.text_primary));
+                ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Dock Connector Murni")
-                        .size(tokens::text::CAPTION)
+                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                        .size(tokens::text::MICRO)
                         .color(palette.text_muted),
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().item_spacing.x = 2.0;
                     self.draw_window_buttons(ui, ctx, palette.text_secondary);
+
+                    // Subtle hairline separator between window controls and app actions
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(9.0, 14.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(sep_r.center().x, sep_r.top()),
+                            Pos2::new(sep_r.center().x, sep_r.bottom()),
+                        ],
+                        Stroke::new(1.0, palette.border_strong),
+                    );
 
                     if icon_tile_button(
                         ui,
@@ -710,9 +986,9 @@ impl ScreenXApp {
                         self.drawer == ActiveDrawer::Display,
                         true,
                         palette,
-                        28.0,
+                        26.0,
                     )
-                    .on_hover_text("Pengaturan")
+                    .on_hover_text("Pengaturan (Ctrl+,)")
                     .clicked()
                     {
                         self.drawer = if self.drawer == ActiveDrawer::Display {
@@ -727,182 +1003,141 @@ impl ScreenXApp {
                     } else {
                         UiIcon::Moon
                     };
-                    if icon_tile_button(ui, theme_icon, false, true, palette, 28.0)
-                        .on_hover_text("Ganti Tema Gelap / Terang")
+                    if icon_tile_button(ui, theme_icon, false, true, palette, 26.0)
+                        .on_hover_text(if self.settings.dark_mode {
+                            "Tema Terang"
+                        } else {
+                            "Tema Gelap"
+                        })
                         .clicked()
                     {
                         self.settings.dark_mode = !self.settings.dark_mode;
                         self.effects_dirty = true;
                     }
-
-                    if icon_tile_button(
-                        ui,
-                        UiIcon::PinTop,
-                        self.settings.always_on_top,
-                        true,
-                        palette,
-                        28.0,
-                    )
-                    .on_hover_text("Selalu di Atas")
-                    .clicked()
-                    {
-                        self.settings.always_on_top = !self.settings.always_on_top;
-                    }
                 });
             },
         );
+    }
 
-        // 2. Centered Clean Connect Card (airy, focused, easy to scan at a glance)
-        let body_rect = Rect::from_min_max(
-            Pos2::new(ui.max_rect().left(), top_rect.bottom() + 4.0),
-            ui.max_rect().max,
+    /// Ultra-clean, minimal macOS-style Home Screen body (strictly respects remaining rect beside drawer).
+    fn draw_simple_connect_body(&mut self, ui: &mut Ui, palette: &MacPalette) {
+        let body_rect = ui.available_rect_before_wrap();
+        let card_w = 390.0_f32.min((body_rect.width() - 32.0).max(240.0));
+        let card_h = 246.0_f32.min((body_rect.height() - 40.0).max(200.0));
+        let center_rect = Rect::from_center_size(
+            Pos2::new(body_rect.center().x, body_rect.center().y - 6.0),
+            Vec2::new(card_w, card_h),
         );
-        let card_w = 456.0_f32.min((body_rect.width() - 32.0).max(300.0));
-        let card_h = 372.0_f32.min((body_rect.height() - 24.0).max(300.0));
-        let center_rect = Rect::from_center_size(body_rect.center(), Vec2::new(card_w, card_h));
 
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(center_rect)
-                .layout(Layout::top_down(Align::Min)),
+                .layout(Layout::top_down(Align::Center)),
             |ui| {
                 section_card(ui, palette, None, |ui| {
                     ui.spacing_mut().item_spacing.y = 12.0;
 
-                    // Title & clear 1-line explanation
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.label(semibold(
-                            "Sambungkan iPhone / iPad",
-                            tokens::text::HEADING,
-                            palette.text_primary,
-                        ));
-                        ui.label(
-                            RichText::new(
-                                "Colok kabel USB — layar otomatis tampil penuh sesuai resolusi asli perangkat.",
-                            )
-                            .size(tokens::text::CAPTION)
-                            .color(palette.text_secondary),
-                        );
-                    });
-
-                    // Primary USB Device / Auto-Driver Card
-                    Frame::new()
-                        .fill(palette.subcard_bg)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(tokens::radius::LG))
-                        .inner_margin(Margin::symmetric(14, 14))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            if let Some(drv_name) = self.driver_installing.clone() {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.add_space(8.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.label(semibold(
-                                            "Menyiapkan driver USB otomatis...",
-                                            tokens::text::LABEL,
-                                            palette.text_primary,
-                                        ));
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "Memasang {drv_name} tanpa restart Windows — mohon tunggu sebentar."
-                                            ))
-                                            .size(tokens::text::CAPTION)
-                                            .color(palette.text_secondary),
-                                        );
-                                    });
-                                });
-                            } else if let Some(connecting) = self.connecting_udid.clone() {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.add_space(8.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.label(semibold(
-                                            &self.status_line,
-                                            tokens::text::LABEL,
-                                            palette.text_primary,
-                                        ));
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "ID: {}",
-                                                &connecting[..connecting.len().min(14)]
-                                            ))
-                                            .size(tokens::text::MICRO)
-                                            .color(palette.text_muted),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(semibold(
-                                                    "Batal",
-                                                    tokens::text::CAPTION,
-                                                    palette.danger,
-                                                ))
-                                                .fill(palette.danger_soft)
-                                                .corner_radius(CornerRadius::same(10))
-                                                .min_size(Vec2::new(62.0, 28.0)),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            self.disconnect_session();
-                                        }
-                                    });
-                                });
-                            } else if self.devices.is_empty() {
-                                ui.horizontal(|ui| {
-                                    let (ic_r, _) =
-                                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                                    ui.painter().circle_filled(
-                                        ic_r.center(),
-                                        17.0,
-                                        palette.accent_soft,
-                                    );
-                                    paint_icon(
-                                        ui.painter(),
-                                        ic_r.shrink(8.0),
-                                        UiIcon::Usb,
-                                        palette.accent,
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 2.0;
-                                        ui.label(semibold(
-                                            "Colok kabel USB iPhone atau iPad",
-                                            tokens::text::LABEL,
-                                            palette.text_primary,
-                                        ));
-                                        ui.label(
-                                            RichText::new(
-                                                "Driver otomatis disiapkan untuk perangkat baru tanpa restart.",
-                                            )
-                                            .size(tokens::text::CAPTION)
-                                            .color(palette.text_muted),
-                                        );
-                                    });
-                                });
-                            } else {
-                                let devs = self.devices.clone();
-                                for (idx, dev) in devs.into_iter().enumerate() {
-                                    if idx > 0 {
-                                        ui.add_space(8.0);
-                                    }
+                    if let Some(drv_name) = self.driver_installing.clone() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(12.0);
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            ui.label(semibold(
+                                "Memasang driver USB...",
+                                tokens::text::SECTION,
+                                palette.text_primary,
+                            ));
+                            ui.label(
+                                RichText::new(drv_name)
+                                    .size(tokens::text::CAPTION)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.add_space(10.0);
+                        });
+                    } else if self.connecting_udid.is_some() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(10.0);
+                            ui.spinner();
+                            ui.add_space(10.0);
+                            ui.label(semibold(
+                                &self.status_line,
+                                tokens::text::SECTION,
+                                palette.text_primary,
+                            ));
+                            ui.add_space(10.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(semibold(
+                                        "Batal",
+                                        tokens::text::CAPTION,
+                                        palette.danger,
+                                    ))
+                                    .fill(palette.danger_soft)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                    .min_size(Vec2::new(76.0, 28.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.disconnect_session();
+                            }
+                            ui.add_space(6.0);
+                        });
+                    } else if self.devices.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(10.0);
+                            let (ic_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                ic_r.center(),
+                                22.0,
+                                palette.accent_soft,
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                ic_r.shrink(11.0),
+                                UiIcon::Usb,
+                                palette.accent,
+                            );
+                            ui.add_space(10.0);
+                            ui.label(semibold(
+                                "Hubungkan iPhone atau iPad",
+                                tokens::text::TITLE,
+                                palette.text_primary,
+                            ));
+                            ui.label(
+                                RichText::new("Colok kabel USB untuk mulai mirroring.")
+                                    .size(tokens::text::CAPTION)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.add_space(6.0);
+                        });
+                    } else {
+                        let devs = self.devices.clone();
+                        for (idx, dev) in devs.into_iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(6.0);
+                            }
+                            Frame::new()
+                                .fill(palette.subcard_bg)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(tokens::radius::LG))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         let (ic_r, _) = ui
-                                            .allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                                            .allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                                         let (bg, fg) = if dev.needs_driver_install {
                                             (palette.warning_soft, palette.warning)
                                         } else {
                                             (palette.success_soft, palette.success)
                                         };
-                                        ui.painter().circle_filled(ic_r.center(), 17.0, bg);
+                                        ui.painter().circle_filled(ic_r.center(), 16.0, bg);
                                         paint_icon(
                                             ui.painter(),
-                                            ic_r.shrink(8.0),
+                                            ic_r.shrink(7.0),
                                             UiIcon::PhoneStage,
                                             fg,
                                         );
@@ -911,209 +1146,345 @@ impl ScreenXApp {
                                             ui.spacing_mut().item_spacing.y = 1.0;
                                             ui.label(semibold(
                                                 &dev.name,
-                                                tokens::text::SECTION,
+                                                tokens::text::LABEL,
                                                 palette.text_primary,
                                             ));
                                             ui.label(
                                                 RichText::new(if dev.needs_driver_install {
-                                                    "Perlu driver Composite Parent (tanpa restart)"
+                                                    "Perlu driver USB"
                                                 } else {
-                                                    "USB Dock Connector • Siap tersambung"
+                                                    "USB • Siap"
                                                 })
                                                 .size(tokens::text::MICRO)
-                                                .color(palette.text_secondary),
+                                                .color(palette.text_muted),
                                             );
                                         });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if dev.needs_driver_install {
-                                                if let Some(pid) = dev.usb_pid {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(semibold(
-                                                                "Instal Driver",
-                                                                tokens::text::BODY,
-                                                                Color32::WHITE,
-                                                            ))
-                                                            .fill(palette.warning)
-                                                            .stroke(Stroke::NONE)
-                                                            .corner_radius(CornerRadius::same(12))
-                                                            .min_size(Vec2::new(108.0, 32.0)),
-                                                        )
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        let comp_name =
-                                                            format!("{} (Composite Parent)", dev.name);
-                                                        let _ = self.backend.cmd_tx.send(
-                                                            BackendCommand::InstallUsbDriver {
-                                                                pid,
-                                                                device_name: comp_name,
-                                                            },
-                                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if dev.needs_driver_install {
+                                                    if let Some(pid) = dev.usb_pid {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(semibold(
+                                                                    "Instal Driver",
+                                                                    tokens::text::CAPTION,
+                                                                    Color32::WHITE,
+                                                                ))
+                                                                .fill(palette.warning)
+                                                                .stroke(Stroke::NONE)
+                                                                .corner_radius(CornerRadius::same(
+                                                                    tokens::radius::MD,
+                                                                ))
+                                                                .min_size(Vec2::new(96.0, 28.0)),
+                                                            )
+                                                            .on_hover_cursor(
+                                                                egui::CursorIcon::PointingHand,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            let comp_name = format!(
+                                                                "{} (Composite Parent)",
+                                                                dev.name
+                                                            );
+                                                            let _ = self.backend.cmd_tx.send(
+                                                                BackendCommand::InstallUsbDriver {
+                                                                    pid,
+                                                                    device_name: comp_name,
+                                                                },
+                                                            );
+                                                        }
                                                     }
+                                                } else if ui
+                                                    .add(
+                                                        egui::Button::new(semibold(
+                                                            "Sambungkan",
+                                                            tokens::text::CAPTION,
+                                                            Color32::WHITE,
+                                                        ))
+                                                        .fill(palette.accent)
+                                                        .stroke(Stroke::NONE)
+                                                        .corner_radius(CornerRadius::same(
+                                                            tokens::radius::MD,
+                                                        ))
+                                                        .min_size(Vec2::new(96.0, 28.0)),
+                                                    )
+                                                    .on_hover_cursor(
+                                                        egui::CursorIcon::PointingHand,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.blocked_auto_udid = None;
+                                                    self.connect_usb_device(dev.id, &dev.name);
                                                 }
-                                            } else if ui
-                                                .add(
-                                                    egui::Button::new(semibold(
-                                                        "Sambungkan",
-                                                        tokens::text::BODY,
-                                                        Color32::WHITE,
-                                                    ))
-                                                    .fill(palette.accent)
-                                                    .stroke(Stroke::NONE)
-                                                    .corner_radius(CornerRadius::same(12))
-                                                    .min_size(Vec2::new(108.0, 32.0)),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                self.blocked_auto_udid = None;
-                                                self.connect_usb_device(dev.id, &dev.name);
-                                            }
-                                        });
-                                    });
-                                }
-                            }
-
-                            ui.add_space(8.0);
-                            if ui
-                                .checkbox(
-                                    &mut self.auto_connect_usb,
-                                    RichText::new("Sambungkan otomatis saat kabel USB dicolok")
-                                        .size(tokens::text::CAPTION)
-                                        .color(palette.text_secondary),
-                                )
-                                .changed()
-                                && self.auto_connect_usb
-                            {
-                                self.blocked_auto_udid = None;
-                            }
-                        });
-
-                    // Compact Recording & Virtual Cam Bar
-                    Frame::new()
-                        .fill(palette.subcard_bg)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(tokens::radius::LG))
-                        .inner_margin(Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 8.0;
-
-                            ui.horizontal(|ui| {
-                                ui.label(semibold(
-                                    "Suara Rekam",
-                                    tokens::text::CAPTION,
-                                    palette.text_secondary,
-                                ));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    for mode in [
-                                        RecordMicMode::PhoneMic,
-                                        RecordMicMode::LaptopMic,
-                                        RecordMicMode::PhoneOnly,
-                                    ] {
-                                        if segment_button(
-                                            ui,
-                                            mode.short_label(),
-                                            self.settings.record_mic_mode == mode,
-                                            palette,
-                                            80.0,
-                                        )
-                                        .clicked()
-                                        {
-                                            self.settings.record_mic_mode = mode;
-                                        }
-                                    }
-                                });
-                            });
-
-                            ui.horizontal(|ui| {
-                                let vcam_on = self.vcam.is_some();
-                                let vcam_fill = if vcam_on {
-                                    palette.success
-                                } else {
-                                    palette.control_bg
-                                };
-                                let vcam_fg = if vcam_on {
-                                    Color32::WHITE
-                                } else {
-                                    palette.text_primary
-                                };
-                                let vcam_lbl = if vcam_on {
-                                    "● Virtual Cam OBS/Discord: AKTIF"
-                                } else {
-                                    "Virtual Cam OBS/Discord: OFF"
-                                };
-                                if ui
-                                    .add(
-                                        egui::Button::new(semibold(
-                                            vcam_lbl,
-                                            tokens::text::CAPTION,
-                                            vcam_fg,
-                                        ))
-                                        .fill(vcam_fill)
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            if vcam_on {
-                                                palette.success
-                                            } else {
-                                                palette.border
                                             },
-                                        ))
-                                        .corner_radius(CornerRadius::same(10))
-                                        .min_size(Vec2::new(224.0, 28.0)),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(
-                                        "Salurkan gambar & suara perangkat ke OBS atau Discord",
-                                    )
-                                    .clicked()
-                                {
-                                    self.toggle_vcam();
-                                }
-
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(semibold(
-                                                "Folder Rekaman",
-                                                tokens::text::CAPTION,
-                                                palette.text_secondary,
-                                            ))
-                                            .fill(palette.control_bg)
-                                            .stroke(Stroke::new(1.0, palette.border))
-                                            .corner_radius(CornerRadius::same(10))
-                                            .min_size(Vec2::new(110.0, 28.0)),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text("Buka folder hasil rekaman Videos\\ScreenX")
-                                        .clicked()
-                                    {
-                                        self.open_recordings_folder();
-                                    }
+                                        );
+                                    });
                                 });
-                            });
-                        });
+                        }
+                    }
 
-                    // Quiet single-line footer: Wi-Fi AirPlay info
-                    let air_text = match &self.airplay_info {
-                        Some((name, ip, _)) => format!("Wi-Fi AirPlay siap: {name} ({ip})"),
-                        None => "Menyiapkan penerima Wi-Fi AirPlay...".to_string(),
-                    };
+                    // Clean subtle hairline + auto-connect toggle
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.auto_connect_usb,
+                                RichText::new("Sambungkan otomatis")
+                                    .size(tokens::text::CAPTION)
+                                    .color(palette.text_secondary),
+                            )
+                            .changed()
+                            && self.auto_connect_usb
+                        {
+                            self.blocked_auto_udid = None;
+                        }
+                    });
+                });
+
+                // Quiet single-line AirPlay readiness footer
+                if let Some((name, ip, _)) = &self.airplay_info {
+                    ui.add_space(12.0);
                     ui.label(
-                        RichText::new(air_text)
+                        RichText::new(format!("Wi-Fi AirPlay • {name} ({ip})"))
                             .size(tokens::text::MICRO)
                             .color(palette.text_muted),
                     );
+                }
+            },
+        );
+    }
+
+    /// Slim 34px full-width streaming top bar (controls always anchored top-right).
+    fn draw_streaming_top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let bar_rect = ui.max_rect();
+        ui.painter().rect_filled(
+            bar_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgb(11, 13, 18),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(bar_rect.left(), bar_rect.bottom()),
+                Pos2::new(bar_rect.right(), bar_rect.bottom()),
+            ],
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+        );
+
+        let right_controls_reserve = if self.recorder.is_some() { 286.0 } else { 256.0 };
+        let drag_zone = Rect::from_min_max(
+            bar_rect.left_top(),
+            Pos2::new(
+                (bar_rect.right() - right_controls_reserve).max(bar_rect.left() + 24.0),
+                bar_rect.bottom(),
+            ),
+        );
+        let drag_resp = ui.interact(
+            drag_zone,
+            ui.scope_id().with("focus-top-drag"),
+            Sense::click_and_drag(),
+        );
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) && !self.is_fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if drag_resp.double_clicked() {
+            self.toggle_fullscreen(ctx);
+        }
+
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(bar_rect.shrink2(Vec2::new(8.0, 4.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                // Req #2: Top-left stream info is COMPLETELY HIDDEN by default (`show_stream_info == false`)
+                if self.settings.show_stream_info {
+                    let max_info_w = (bar_rect.width() - right_controls_reserve - 16.0).max(0.0);
+                    if max_info_w > 48.0 {
+                        ui.painter().circle_filled(
+                            Pos2::new(ui.cursor().left() + 4.0, bar_rect.center().y),
+                            3.0,
+                            Color32::from_rgb(34, 197, 94),
+                        );
+                        ui.add_space(11.0);
+
+                        let stats = self.frames.stats();
+                        let dev_title = self.connected_name.as_deref().unwrap_or("iPhone");
+                        let (disp_w, disp_h) = match self.settings.rotation {
+                            Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
+                            Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
+                        };
+                        let eng_lbl = self.settings.render_engine.short_label();
+                        let vs_lbl = self.settings.vsync_mode.short_label();
+                        let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
+                            if max_info_w < 210.0 {
+                                format!("{disp_w}×{disp_h} • {:.0} fps", stats.fps)
+                            } else if stats.bitrate_mbps > 0.1 {
+                                format!(
+                                    "{dev_title} • {disp_w}×{disp_h} • {:.0} fps • {:.1} Mbps • {eng_lbl} {vs_lbl}",
+                                    stats.fps, stats.bitrate_mbps
+                                )
+                            } else {
+                                format!(
+                                    "{dev_title} • {disp_w}×{disp_h} • {:.0} fps • {eng_lbl} {vs_lbl}",
+                                    stats.fps
+                                )
+                            }
+                        } else {
+                            format!("{dev_title} • {eng_lbl} {vs_lbl}")
+                        };
+                        ui.add_sized(
+                            Vec2::new((max_info_w - 14.0).max(20.0), 20.0),
+                            egui::Label::new(semibold(info_str, 11.0, Color32::from_gray(220)))
+                                .truncate(),
+                        );
+                    }
+                }
+
+                // Sleek minimal right-aligned icon toolbar
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    self.draw_window_buttons(ui, ctx, Color32::from_gray(215));
+
+                    // Subtle vertical hairline divider
+                    let (sep_r, _) =
+                        ui.allocate_exact_size(Vec2::new(8.0, 13.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(sep_r.center().x, sep_r.top()),
+                            Pos2::new(sep_r.center().x, sep_r.bottom()),
+                        ],
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                    );
+
+                    ui.spacing_mut().item_spacing.x = 3.0;
+
+                    // Disconnect
+                    if bar_icon_btn(
+                        ui,
+                        UiIcon::Disconnect,
+                        false,
+                        Color32::from_rgb(239, 68, 68),
+                        Some(Color32::from_rgb(248, 113, 113)),
+                    )
+                    .on_hover_text("Putuskan koneksi")
+                    .clicked()
+                    {
+                        self.disconnect_session();
+                    }
+
+                    // Settings (with subtle green dot if VCam is running)
+                    let settings_resp = bar_icon_btn(
+                        ui,
+                        UiIcon::Sliders,
+                        self.drawer == ActiveDrawer::Display,
+                        Color32::from_rgb(59, 130, 246),
+                        None,
+                    )
+                    .on_hover_text("Pengaturan (Ctrl+,)");
+                    if self.vcam.is_some() {
+                        ui.painter().circle_filled(
+                            Pos2::new(
+                                settings_resp.rect.right() - 4.0,
+                                settings_resp.rect.top() + 4.0,
+                            ),
+                            2.8,
+                            Color32::from_rgb(52, 211, 153),
+                        );
+                    }
+                    if settings_resp.clicked() {
+                        self.drawer = if self.drawer == ActiveDrawer::Display {
+                            ActiveDrawer::None
+                        } else {
+                            ActiveDrawer::Display
+                        };
+                    }
+
+                    // Fullscreen
+                    if bar_icon_btn(
+                        ui,
+                        UiIcon::Fullscreen,
+                        self.is_fullscreen,
+                        Color32::from_rgb(59, 130, 246),
+                        None,
+                    )
+                    .on_hover_text("Layar Penuh (F11)")
+                    .clicked()
+                    {
+                        self.toggle_fullscreen(ctx);
+                    }
+
+                    // Rotate
+                    if bar_icon_btn(
+                        ui,
+                        UiIcon::Rotate,
+                        self.settings.rotation != Rotation::Deg0,
+                        Color32::from_rgb(59, 130, 246),
+                        None,
+                    )
+                    .on_hover_text(format!(
+                        "Putar layar 90° ({}°)",
+                        self.settings.rotation.degrees()
+                    ))
+                    .clicked()
+                    {
+                        self.cycle_rotation();
+                    }
+
+                    // Audio Mute
+                    let aud_icon = if self.settings.audio_muted {
+                        UiIcon::AudioMute
+                    } else {
+                        UiIcon::AudioOn
+                    };
+                    if bar_icon_btn(
+                        ui,
+                        aud_icon,
+                        self.settings.audio_muted,
+                        Color32::from_rgb(245, 158, 11),
+                        None,
+                    )
+                    .on_hover_text("Bisukan / Nyalakan audio")
+                    .clicked()
+                    {
+                        self.settings.audio_muted = !self.settings.audio_muted;
+                    }
+
+                    // Record (compact red dot icon when idle; crisp red timer pill when recording)
+                    if let Some(ref r) = self.recorder {
+                        let s = r.elapsed().as_secs();
+                        let rec_label = format!("■ {:02}:{:02}", s / 60, s % 60);
+                        if ui
+                            .add(
+                                egui::Button::new(semibold(rec_label, 10.5, Color32::WHITE))
+                                    .fill(Color32::from_rgb(220, 38, 38))
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(54.0, 22.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Hentikan rekaman (Ctrl+R)")
+                            .clicked()
+                        {
+                            self.toggle_recording();
+                        }
+                    } else if bar_icon_btn(
+                        ui,
+                        UiIcon::Record,
+                        false,
+                        Color32::from_rgb(220, 38, 38),
+                        Some(Color32::from_rgb(248, 113, 113)),
+                    )
+                    .on_hover_text("Rekam MP4 (Ctrl+R)")
+                    .clicked()
+                    {
+                        self.toggle_recording();
+                    }
                 });
             },
         );
     }
 
-    /// DouWan-style Non-Overlapping Docked Top Control Bar + Native Direct3D 9 / OpenGL Child-HWND Video Stage.
+    /// Edge-to-Edge Zero-Black-Bars Native Video Stage body (drawn strictly below top bar & left of drawer).
     fn draw_full_phone_focus_stage(
         &mut self,
         ui: &mut Ui,
@@ -1128,375 +1499,50 @@ impl ScreenXApp {
             && self.ocr_result.is_some();
         let use_native_stage = has_frame && !ocr_overlay_active && self.video_stage.is_some();
 
-        // Only fill the entire parent DX12 surface when the child Direct3D 9 / OpenGL HWND is NOT covering stage_rect
         if !use_native_stage {
             ui.painter()
                 .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(5, 7, 10));
         }
 
-        let pointer_opt = ctx.input(|i| i.pointer.hover_pos());
-        let child_near_top = self
-            .video_stage
-            .as_ref()
-            .is_some_and(|vs| vs.is_child_cursor_near_top());
-        let near_top =
-            child_near_top || pointer_opt.is_some_and(|p| p.y <= full_rect.top() + 48.0);
-
-        // In Windowed/Maximized mode, keep the docked top bar steadily visible like DouWan;
-        // in F11 Fullscreen, keep the video 100% stationary edge-to-edge and only reveal the top bar
-        // when the cursor moves up to the top edge (or a drawer/toast is open) — zero 1.6s bounce!
-        let show_top_bar = !self.is_fullscreen
-            || !has_frame
-            || near_top
-            || self.drawer != ActiveDrawer::None
-            || self.toast.is_some();
-
         if self.recorder.is_some() || self.rec_saving {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        let bar_h = if show_top_bar { 40.0 } else { 0.0 };
-        let toast_h = if self.toast.is_some() { 30.0 } else { 0.0 };
+        let toast_h = if self.toast.is_some() { 26.0 } else { 0.0 };
 
-        if show_top_bar {
-            let bar_rect =
-                Rect::from_min_size(full_rect.left_top(), Vec2::new(full_rect.width(), bar_h));
-            ui.painter().rect_filled(
-                bar_rect,
-                CornerRadius::ZERO,
-                Color32::from_rgb(11, 14, 21),
-            );
-            ui.painter().line_segment(
-                [
-                    Pos2::new(bar_rect.left(), bar_rect.bottom()),
-                    Pos2::new(bar_rect.right(), bar_rect.bottom()),
-                ],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
-            );
-
-            let compact = bar_rect.width() < 780.0;
-            let right_controls_reserve = if compact { 430.0 } else { 545.0 };
-            let drag_zone = Rect::from_min_max(
-                bar_rect.left_top(),
-                Pos2::new(
-                    (bar_rect.right() - right_controls_reserve).max(bar_rect.left() + 80.0),
-                    bar_rect.bottom(),
-                ),
-            );
-            let drag_resp = ui.interact(
-                drag_zone,
-                ui.scope_id().with("focus-top-drag"),
-                Sense::click_and_drag(),
-            );
-            if drag_resp.drag_started_by(egui::PointerButton::Primary) && !self.is_fullscreen {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
-            if drag_resp.double_clicked() {
-                self.toggle_fullscreen(ctx);
-            }
-
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(bar_rect.shrink2(Vec2::new(10.0, 4.0)))
-                    .layout(Layout::left_to_right(Align::Center)),
-                |ui| {
-                    ui.painter().circle_filled(
-                        Pos2::new(ui.cursor().left() + 5.0, bar_rect.center().y),
-                        3.6,
-                        Color32::from_rgb(34, 197, 94),
-                    );
-                    ui.add_space(13.0);
-
-                    let stats = self.frames.stats();
-                    let dev_title = self.connected_name.as_deref().unwrap_or("Perangkat Apple");
-                    let (disp_w, disp_h) = match self.settings.rotation {
-                        Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
-                        Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
-                    };
-                    let eng_lbl = self.settings.render_engine.short_label();
-                    let vs_lbl = self.settings.vsync_mode.short_label();
-                    let cs_lbl = self.settings.color_space.label();
-                    let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
-                        if compact {
-                            format!("{dev_title} • {disp_w}×{disp_h} • {:.0} fps", stats.fps)
-                        } else if stats.bitrate_mbps > 0.1 {
-                            format!(
-                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {:.1} Mbps  •  {eng_lbl} {vs_lbl} {cs_lbl}",
-                                stats.fps, stats.bitrate_mbps
-                            )
-                        } else {
-                            format!(
-                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {eng_lbl} {vs_lbl} {cs_lbl}",
-                                stats.fps
-                            )
-                        }
-                    } else {
-                        format!("{dev_title}  •  {eng_lbl} {vs_lbl}")
-                    };
-                    ui.label(semibold(info_str, 11.5, Color32::from_gray(236)));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        self.draw_window_buttons(ui, ctx, Color32::from_gray(225));
-
-                        // DISCONNECT
-                        if ui
-                            .add(
-                                egui::Button::new(semibold(
-                                    "Putus",
-                                    11.0,
-                                    Color32::from_rgb(252, 165, 165),
-                                ))
-                                .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 55))
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(239, 68, 68, 140),
-                                ))
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(Vec2::new(50.0, 28.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Putuskan sesi mirroring")
-                            .clicked()
-                        {
-                            self.disconnect_session();
-                        }
-
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::Fullscreen,
-                            self.is_fullscreen,
-                            Color32::from_rgb(59, 130, 246),
-                        )
-                        .on_hover_text("Layar Penuh (F11)")
-                        .clicked()
-                        {
-                            self.toggle_fullscreen(ctx);
-                        }
-
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::Sliders,
-                            self.drawer == ActiveDrawer::Display,
-                            Color32::from_rgb(99, 102, 241),
-                        )
-                        .on_hover_text("Pengaturan Video (Render Engine & Color Space)")
-                        .clicked()
-                        {
-                            self.drawer = if self.drawer == ActiveDrawer::Display {
-                                ActiveDrawer::None
-                            } else {
-                                ActiveDrawer::Display
-                            };
-                        }
-
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::PinTop,
-                            self.settings.always_on_top,
-                            Color32::from_rgb(45, 212, 191),
-                        )
-                        .on_hover_text("Selalu di Atas")
-                        .clicked()
-                        {
-                            self.settings.always_on_top = !self.settings.always_on_top;
-                        }
-
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::Ocr,
-                            self.drawer == ActiveDrawer::Ocr,
-                            Color32::from_rgb(99, 102, 241),
-                        )
-                        .on_hover_text("Salin teks dari layar (Ctrl+Shift+O)")
-                        .clicked()
-                        {
-                            self.trigger_ocr();
-                        }
-
-                        let aud_icon = if self.settings.audio_muted {
-                            UiIcon::AudioMute
-                        } else {
-                            UiIcon::AudioOn
-                        };
-                        if dark_glass_icon_btn(
-                            ui,
-                            aud_icon,
-                            self.settings.audio_muted,
-                            Color32::from_rgb(245, 158, 11),
-                        )
-                        .on_hover_text("Bisukan/Nyalakan speaker laptop")
-                        .clicked()
-                        {
-                            self.settings.audio_muted = !self.settings.audio_muted;
-                        }
-
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::Rotate,
-                            self.settings.rotation != Rotation::Deg0,
-                            Color32::from_rgb(59, 130, 246),
-                        )
-                        .on_hover_text(format!(
-                            "Putar layar 90° ({}°)",
-                            self.settings.rotation.degrees()
-                        ))
-                        .clicked()
-                        {
-                            self.cycle_rotation();
-                        }
-
-                        // VIRTUAL CAMERA
-                        let vcam_on = self.vcam.is_some();
-                        let vcam_txt = if vcam_on { "VCam ON" } else { "VCam" };
-                        if ui
-                            .add(
-                                egui::Button::new(semibold(
-                                    vcam_txt,
-                                    11.0,
-                                    if vcam_on {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_gray(225)
-                                    },
-                                ))
-                                .fill(if vcam_on {
-                                    Color32::from_rgb(16, 185, 129)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if vcam_on {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(10))
-                                .min_size(Vec2::new(56.0, 28.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Virtual Camera & Audio untuk OBS/Discord (Ctrl+Shift+V)")
-                            .clicked()
-                        {
-                            self.toggle_vcam();
-                        }
-
-                        // MIC SOURCE FOR RECORDING
-                        if !compact {
-                            let mic_lbl = self.settings.record_mic_mode.short_label();
-                            let mic_active =
-                                self.settings.record_mic_mode != RecordMicMode::PhoneOnly;
-                            if ui
-                                .add(
-                                    egui::Button::new(semibold(
-                                        mic_lbl,
-                                        11.0,
-                                        if mic_active {
-                                            Color32::from_rgb(165, 243, 252)
-                                        } else {
-                                            Color32::from_gray(220)
-                                        },
-                                    ))
-                                    .fill(if mic_active {
-                                        Color32::from_rgba_unmultiplied(14, 116, 144, 110)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                                    ))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .min_size(Vec2::new(70.0, 28.0)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Ganti sumber audio rekaman")
-                                .clicked()
-                            {
-                                self.settings.record_mic_mode =
-                                    self.settings.record_mic_mode.next();
-                                self.toast = Some((
-                                    format!(
-                                        "Suara rekaman: {}",
-                                        self.settings.record_mic_mode.label()
-                                    ),
-                                    Instant::now(),
-                                ));
-                            }
-                        }
-
-                        // RECORD
-                        let is_rec = self.recorder.is_some();
-                        let rec_label = if let Some(ref r) = self.recorder {
-                            let s = r.elapsed().as_secs();
-                            format!("■ {:02}:{:02}", s / 60, s % 60)
-                        } else {
-                            "● Rekam".to_string()
-                        };
-                        let rec_fill = if is_rec {
-                            Color32::from_rgb(220, 38, 38)
-                        } else {
-                            Color32::from_rgba_unmultiplied(239, 68, 68, 42)
-                        };
-                        let rec_fg = if is_rec {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(252, 165, 165)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(semibold(rec_label, 11.0, rec_fg))
-                                    .fill(rec_fill)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(239, 68, 68, 150),
-                                    ))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .min_size(Vec2::new(72.0, 28.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Rekam video MP4 (Ctrl+R) -> Videos\\ScreenX")
-                            .clicked()
-                        {
-                            self.toggle_recording();
-                        }
-                    });
-                },
-            );
-        }
-
-        // Non-overlapping notification strip right under the 40px top bar when a toast is active
+        // Brief non-overlapping notification strip at top of video stage when toast is active
         if toast_h > 0.0 {
             if let Some((msg, _)) = self.toast.clone() {
                 let strip_rect = Rect::from_min_size(
-                    Pos2::new(full_rect.left(), full_rect.top() + bar_h),
+                    full_rect.left_top(),
                     Vec2::new(full_rect.width(), toast_h),
                 );
                 ui.painter().rect_filled(
                     strip_rect,
                     CornerRadius::ZERO,
-                    Color32::from_rgb(17, 23, 35),
+                    Color32::from_rgb(17, 22, 32),
                 );
                 ui.scope_builder(
                     egui::UiBuilder::new()
-                        .max_rect(strip_rect.shrink2(Vec2::new(12.0, 3.0)))
+                        .max_rect(strip_rect.shrink2(Vec2::new(10.0, 2.0)))
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
                         let clean = sanitize_toast_message(&msg);
-                        ui.label(
-                            RichText::new(clean)
-                                .size(tokens::text::CAPTION)
-                                .color(Color32::from_gray(236)),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(clean)
+                                    .size(tokens::text::MICRO)
+                                    .color(Color32::from_gray(232)),
+                            )
+                            .truncate(),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(semibold(
                                         "×",
-                                        13.0,
-                                        Color32::from_gray(175),
+                                        12.5,
+                                        Color32::from_gray(170),
                                     ))
                                     .frame(false),
                                 )
@@ -1511,16 +1557,13 @@ impl ScreenXApp {
             }
         }
 
-        let inset = if self.is_maximized || self.is_fullscreen {
-            0.0
-        } else {
-            2.0
-        };
+        // Flush edge-to-edge video stage (0px inset -> ZERO black margins; child HWND already
+        // passes 6px edge hits via HTTRANSPARENT for seamless frameless resizing!)
         let stage_rect = Rect::from_min_max(
-            Pos2::new(full_rect.left() + inset, full_rect.top() + bar_h + toast_h),
+            Pos2::new(full_rect.left(), full_rect.top() + toast_h),
             Pos2::new(
-                (full_rect.right() - inset).max(full_rect.left() + inset + 2.0),
-                (full_rect.bottom() - inset).max(full_rect.top() + bar_h + toast_h + 2.0),
+                full_rect.right().max(full_rect.left() + 2.0),
+                full_rect.bottom().max(full_rect.top() + toast_h + 2.0),
             ),
         );
 
@@ -1545,7 +1588,6 @@ impl ScreenXApp {
         };
 
         if use_native_stage {
-            // Native Direct3D 9 / OpenGL child HWND renders the live YUV stream at 60fps hardware VSync!
             return;
         }
 
@@ -1591,12 +1633,6 @@ impl ScreenXApp {
                                 palette.ocr_fill
                             };
                             ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-                            ui.painter().rect_stroke(
-                                r,
-                                CornerRadius::same(4),
-                                Stroke::new(1.2, palette.accent),
-                                StrokeKind::Inside,
-                            );
                             if resp.clicked() && ocr::copy_to_clipboard(&line.text).is_ok() {
                                 self.toast =
                                     Some((format!("Disalin: {}", line.text), Instant::now()));
@@ -1606,12 +1642,12 @@ impl ScreenXApp {
                 }
             }
         } else {
-            // Waiting for first decoded frame
+            // Clean minimal waiting indicator before first decoded frame arrives
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(Rect::from_center_size(
                         stage_rect.center(),
-                        Vec2::new(420.0, 140.0),
+                        Vec2::new(360.0, 120.0),
                     ))
                     .layout(Layout::top_down(Align::Center)),
                 |ui| {
@@ -1624,9 +1660,9 @@ impl ScreenXApp {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Pastikan layar iPhone / iPad menyala (tidak terkunci)")
+                        RichText::new("Pastikan layar perangkat tidak terkunci")
                             .size(tokens::text::CAPTION)
-                            .color(Color32::from_gray(145)),
+                            .color(Color32::from_gray(135)),
                     );
                     ui.add_space(12.0);
                     if ui
@@ -1636,13 +1672,10 @@ impl ScreenXApp {
                                 11.5,
                                 Color32::from_rgb(252, 165, 165),
                             ))
-                            .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 55))
-                            .stroke(Stroke::new(
-                                1.0,
-                                Color32::from_rgba_unmultiplied(239, 68, 68, 140),
-                            ))
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::new(72.0, 28.0)),
+                            .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 50))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(68.0, 26.0)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -1660,6 +1693,13 @@ impl eframe::App for ScreenXApp {
         [5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0]
     }
 
+    fn on_exit(&mut self) {
+        if self.recorder.is_some() {
+            self.stop_recording();
+        }
+        let _ = self.backend.cmd_tx.send(BackendCommand::Disconnect);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -1669,6 +1709,7 @@ impl eframe::App for ScreenXApp {
                 && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
             {
                 let parent_hwnd = win32.hwnd.get() as isize;
+                self.parent_hwnd = parent_hwnd;
                 self.video_stage = Some(VideoStageController::new(
                     parent_hwnd,
                     Arc::clone(&self.frames),
@@ -1729,10 +1770,28 @@ impl eframe::App for ScreenXApp {
         palette.apply_to_egui(&ctx, self.settings.dark_mode);
 
         let in_focus_stage = self.connected_name.is_some();
-        let outer_corner = if self.is_maximized || self.is_fullscreen {
+        let has_frame = self.frames.has_any_frame();
+        let stats = self.frames.stats();
+        let (disp_w, disp_h) = match self.settings.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
+            Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
+        };
+
+        // Keep windowed viewport matched to exact device aspect ratio (0px black bars)
+        self.sync_adaptive_window_size(
+            &ctx,
+            in_focus_stage,
+            has_frame,
+            disp_w,
+            disp_h,
+            STREAM_TOP_BAR_H,
+            tokens::layout::INSPECTOR_W,
+        );
+
+        let outer_corner = if self.is_maximized || self.is_fullscreen || in_focus_stage {
             CornerRadius::ZERO
         } else {
-            CornerRadius::same(14)
+            CornerRadius::same(12)
         };
         let outer_fill = if in_focus_stage {
             Color32::from_rgb(5, 7, 10)
@@ -1741,10 +1800,8 @@ impl eframe::App for ScreenXApp {
         };
         let outer_frame = Frame::new()
             .fill(outer_fill)
-            .stroke(if self.is_maximized || self.is_fullscreen {
+            .stroke(if self.is_maximized || self.is_fullscreen || in_focus_stage {
                 Stroke::NONE
-            } else if in_focus_stage {
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26))
             } else {
                 Stroke::new(1.0, palette.border)
             })
@@ -1754,11 +1811,61 @@ impl eframe::App for ScreenXApp {
         egui::CentralPanel::default()
             .frame(outer_frame)
             .show(ui, |ui| {
+                let outer_window_rect = ui.max_rect();
                 let mut run_ocr = false;
                 let mut restart_airplay = false;
                 let mut close_drawer = false;
                 let mut auto_trim_changed: Option<bool> = None;
+                let mut open_recordings = false;
+                let mut toggle_vcam = false;
 
+                // 1. Full-width top bar FIRST so right inspector docks cleanly BELOW it (zero overlap!)
+                if in_focus_stage {
+                    let pointer_opt = ctx.input(|i| i.pointer.hover_pos());
+                    let child_near_top = self
+                        .video_stage
+                        .as_ref()
+                        .is_some_and(|vs| vs.is_child_cursor_near_top());
+                    let near_top = child_near_top
+                        || pointer_opt.is_some_and(|p| p.y <= outer_window_rect.top() + 44.0);
+                    let show_stream_bar = !self.is_fullscreen
+                        || !has_frame
+                        || near_top
+                        || self.drawer != ActiveDrawer::None
+                        || self.toast.is_some();
+                    if show_stream_bar {
+                        egui::Panel::top("screenx-stream-topbar")
+                            .resizable(false)
+                            .exact_size(STREAM_TOP_BAR_H)
+                            .frame(Frame::NONE)
+                            .show(ui, |ui| {
+                                self.draw_streaming_top_bar(ui, &ctx);
+                            });
+                    }
+                } else {
+                    egui::Panel::top("screenx-home-topbar")
+                        .resizable(false)
+                        .exact_size(HOME_TOP_BAR_H)
+                        .frame(
+                            Frame::new()
+                                .fill(palette.window_bg)
+                                .stroke(Stroke::NONE)
+                                .inner_margin(Margin::ZERO),
+                        )
+                        .show(ui, |ui| {
+                            self.draw_home_top_bar(ui, &ctx, &palette);
+                            let r = ui.max_rect();
+                            ui.painter().line_segment(
+                                [
+                                    Pos2::new(r.left(), r.bottom()),
+                                    Pos2::new(r.right(), r.bottom()),
+                                ],
+                                Stroke::new(1.0, palette.border),
+                            );
+                        });
+                }
+
+                // 2. Right Settings / OCR Inspector docked cleanly below the top bar
                 if self.drawer != ActiveDrawer::None {
                     let insp_w = tokens::layout::INSPECTOR_W.min(ui.available_width() - 40.0);
                     egui::Panel::right("screenx-inspector")
@@ -1768,7 +1875,7 @@ impl eframe::App for ScreenXApp {
                             Frame::new()
                                 .fill(palette.surface_bg)
                                 .stroke(Stroke::new(1.0, palette.border))
-                                .inner_margin(Margin::same(tokens::space::LG as i8)),
+                                .inner_margin(Margin::same(tokens::space::MD as i8)),
                         )
                         .show(ui, |ui| match self.drawer {
                             ActiveDrawer::Ocr => {
@@ -1785,30 +1892,38 @@ impl eframe::App for ScreenXApp {
                                 );
                             }
                             ActiveDrawer::Display => {
-                                draw_display_drawer(
+                                let acts = draw_display_drawer(
                                     ui,
                                     &palette,
                                     &mut self.settings,
                                     &mut self.airplay_name_draft,
-                                    &mut self.effects_dirty,
-                                    &mut restart_airplay,
-                                    &mut auto_trim_changed,
+                                    self.vcam.is_some(),
+                                    has_frame,
                                     true,
-                                    &mut close_drawer,
                                 );
+                                if acts.effects_dirty {
+                                    self.effects_dirty = true;
+                                }
+                                restart_airplay = acts.restart_airplay;
+                                auto_trim_changed = acts.auto_trim_changed;
+                                open_recordings = acts.open_recordings;
+                                toggle_vcam = acts.toggle_vcam;
+                                run_ocr = acts.run_ocr;
+                                close_drawer = acts.close;
                             }
                             ActiveDrawer::None => {}
                         });
                 }
 
+                // 3. Main Content Area (strictly inside remaining available rect -> zero overlap!)
                 if in_focus_stage {
                     self.draw_full_phone_focus_stage(ui, &ctx, &palette);
                 } else {
                     self.pending_stage_cfg.visible = false;
-                    self.draw_simple_connect_screen(ui, &ctx, &palette);
+                    self.draw_simple_connect_body(ui, &palette);
                 }
 
-                self.draw_frameless_resize_grips(ui, &ctx);
+                self.draw_frameless_resize_grips(ui, &ctx, outer_window_rect);
 
                 if close_drawer {
                     self.drawer = ActiveDrawer::None;
@@ -1818,12 +1933,19 @@ impl eframe::App for ScreenXApp {
                         .backend
                         .cmd_tx
                         .send(BackendCommand::SetAutoTrimBars(enabled));
+                    self.last_fitted_video_dims = None;
                     let msg = if enabled {
                         "Auto-rapikan bingkai hitam aktif"
                     } else {
-                        "Menampilkan kanvas HDMI utuh"
+                        "Kanvas HDMI utuh aktif"
                     };
                     self.toast = Some((msg.to_string(), Instant::now()));
+                }
+                if open_recordings {
+                    self.open_recordings_folder();
+                }
+                if toggle_vcam {
+                    self.toggle_vcam();
                 }
                 if run_ocr {
                     self.trigger_ocr();
@@ -1838,35 +1960,32 @@ impl eframe::App for ScreenXApp {
                     ));
                 }
 
-                // Toast expiration & Floating Toast Notification (connect screen only; focus stage uses non-overlapping top strip)
+                // Toast expiration & Floating Toast Notification (Home screen only; focus stage uses slim top strip)
                 let mut dismiss_toast = false;
                 if let Some((msg, when)) = self.toast.clone() {
-                    if when.elapsed() < Duration::from_secs(5) {
+                    if when.elapsed() < Duration::from_secs(4) {
                         if !in_focus_stage {
                             let display_msg = sanitize_toast_message(&msg);
-                            let max_w = (ui.max_rect().width() - 48.0).clamp(240.0, 460.0);
+                            let max_w = (ui.max_rect().width() - 48.0).clamp(220.0, 420.0);
                             egui::Area::new(egui::Id::unique("screenx-toast"))
                                 .order(Order::Tooltip)
-                                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+                                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
                                 .show(&ctx, |ui| {
                                     Frame::new()
-                                        .fill(Color32::from_rgba_unmultiplied(15, 20, 30, 236))
-                                        .stroke(Stroke::new(
-                                            1.0,
-                                            Color32::from_rgba_unmultiplied(255, 255, 255, 45),
-                                        ))
+                                        .fill(palette.toast_bg)
+                                        .stroke(Stroke::new(1.0, palette.border_strong))
                                         .shadow(palette.card_shadow())
-                                        .corner_radius(CornerRadius::same(14))
-                                        .inner_margin(Margin::symmetric(14, 9))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
                                             ui.set_max_width(max_w);
                                             ui.horizontal_top(|ui| {
                                                 ui.add_sized(
-                                                    Vec2::new((max_w - 30.0).max(160.0), 0.0),
+                                                    Vec2::new((max_w - 28.0).max(140.0), 0.0),
                                                     egui::Label::new(
                                                         RichText::new(&display_msg)
-                                                            .size(tokens::text::BODY)
-                                                            .color(Color32::from_gray(242)),
+                                                            .size(tokens::text::CAPTION)
+                                                            .color(palette.toast_fg),
                                                     )
                                                     .wrap(),
                                                 );
@@ -1874,8 +1993,8 @@ impl eframe::App for ScreenXApp {
                                                     .add(
                                                         egui::Button::new(semibold(
                                                             "×",
-                                                            14.0,
-                                                            Color32::from_gray(180),
+                                                            13.0,
+                                                            palette.text_muted,
                                                         ))
                                                         .frame(false),
                                                     )
@@ -1898,7 +2017,7 @@ impl eframe::App for ScreenXApp {
                 }
             });
 
-        // Synchronize the native Direct3D 9 / OpenGL child HWND after layout is finalized
+        // Synchronize the native Direct3D 11 / Direct3D 9 / OpenGL child HWND after layout is finalized
         self.pending_stage_cfg.engine = self.settings.render_engine;
         self.pending_stage_cfg.color_space = self.settings.color_space;
         self.pending_stage_cfg.vsync_mode = self.settings.vsync_mode;
@@ -1914,33 +2033,247 @@ impl eframe::App for ScreenXApp {
     }
 }
 
-fn dark_glass_icon_btn(
+/// Sleek minimal macOS-style icon button for the 34px streaming top bar.
+/// Transparent at rest, soft translucent surface on hover, crisp accent fill when active.
+fn bar_icon_btn(
     ui: &mut Ui,
     icon: UiIcon,
     active: bool,
     active_tint: Color32,
+    idle_icon_tint: Option<Color32>,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
     let fill = if active {
         active_tint
     } else if resp.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-    } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 18)
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(10), fill);
-    paint_icon(
-        ui.painter(),
-        rect.shrink(7.0),
-        icon,
-        if active {
-            Color32::WHITE
+        if idle_icon_tint.is_some() {
+            Color32::from_rgba_unmultiplied(active_tint.r(), active_tint.g(), active_tint.b(), 44)
         } else {
-            Color32::from_gray(228)
-        },
-    );
+            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+        }
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+    }
+    let icon_col = if active {
+        Color32::WHITE
+    } else if resp.hovered() {
+        idle_icon_tint.unwrap_or(Color32::WHITE)
+    } else {
+        idle_icon_tint.unwrap_or(Color32::from_gray(205))
+    };
+    paint_icon(ui.painter(), rect.shrink(5.5), icon, icon_col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(windows)]
+fn monitor_work_area_points(hwnd: isize, ppp: f32) -> Option<Rect> {
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
+    unsafe extern "system" {
+        fn MonitorFromWindow(hwnd: isize, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+    }
+    if hwnd == 0 || !ppp.is_finite() || ppp <= 0.0 {
+        return None;
+    }
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+        if hmon == 0 {
+            return None;
+        }
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: WinRect::default(),
+            rc_work: WinRect::default(),
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut info) == 0 {
+            return None;
+        }
+        let w = info.rc_work.right - info.rc_work.left;
+        let h = info.rc_work.bottom - info.rc_work.top;
+        if w <= 100 || h <= 100 {
+            return None;
+        }
+        Some(Rect::from_min_max(
+            Pos2::new(info.rc_work.left as f32 / ppp, info.rc_work.top as f32 / ppp),
+            Pos2::new(info.rc_work.right as f32 / ppp, info.rc_work.bottom as f32 / ppp),
+        ))
+    }
+}
+
+/// Snaps `(desired_stage_w, desired_stage_h)` to exact physical pixels using the shorter-side-first
+/// rule so the video stage below `bar_h` (and left of `drawer_w`) matches `disp_w : disp_h`
+/// with literally ZERO black pixels on top, bottom, left, or right.
+#[allow(clippy::too_many_arguments)]
+fn snap_stage_to_exact_aspect_points(
+    desired_stage_w: f32,
+    desired_stage_h: f32,
+    disp_w: usize,
+    disp_h: usize,
+    max_stage_w: f32,
+    max_stage_h: f32,
+    min_stage_w: f32,
+    min_stage_h: f32,
+    bar_h: f32,
+    drawer_w: f32,
+    ppp: f32,
+) -> Vec2 {
+    let dw = disp_w.max(1) as f32;
+    let dh = disp_h.max(1) as f32;
+    let ppp = ppp.max(0.5);
+
+    let max_scale = (max_stage_w / dw).min(max_stage_h / dh).max(0.01);
+    let min_scale = (min_stage_w / dw).max(min_stage_h / dh);
+    let cur_scale = (desired_stage_w / dw).min(desired_stage_h / dh);
+
+    let eff_scale = if min_scale <= max_scale {
+        cur_scale.clamp(min_scale, max_scale)
+    } else {
+        max_scale
+    };
+
+    let stage_w = dw * eff_scale;
+    let stage_h = dh * eff_scale;
+
+    // Shorter-side-first integer physical pixel snap guarantees `dst_w == vp_w` & `dst_h == vp_h`
+    let (stage_px_w, stage_px_h) = if dw <= dh {
+        let mut sw = (stage_w * ppp).round().max(1.0);
+        let mut sh = (sw * (dh / dw)).round().max(1.0);
+        let max_px_h = (max_stage_h * ppp).floor().max(1.0);
+        if sh > max_px_h && sw > 1.0 {
+            sw = (max_px_h * (dw / dh)).floor().max(1.0);
+            sh = (sw * (dh / dw)).round().max(1.0);
+        }
+        (sw, sh)
+    } else {
+        let mut sh = (stage_h * ppp).round().max(1.0);
+        let mut sw = (sh * (dw / dh)).round().max(1.0);
+        let max_px_w = (max_stage_w * ppp).floor().max(1.0);
+        if sw > max_px_w && sh > 1.0 {
+            sh = (max_px_w * (dh / dw)).floor().max(1.0);
+            sw = (sh * (dw / dh)).round().max(1.0);
+        }
+        (sw, sh)
+    };
+
+    let bar_px = (bar_h * ppp).round();
+    let drawer_px = (drawer_w * ppp).round();
+    Vec2::new(
+        (stage_px_w + drawer_px) / ppp,
+        (stage_px_h + bar_px) / ppp,
+    )
+}
+
+fn compute_auto_fit_window_size(
+    disp_w: usize,
+    disp_h: usize,
+    work_w: f32,
+    work_h: f32,
+    bar_h: f32,
+    drawer_w: f32,
+    ppp: f32,
+) -> Vec2 {
+    let max_stage_w = (work_w * AUTO_FIT_WORK_FRACTION - drawer_w).max(160.0);
+    let max_stage_h = (work_h * AUTO_FIT_WORK_FRACTION - bar_h).max(160.0);
+    let min_stage_w = (MIN_WIN_W - drawer_w).max(120.0);
+    let min_stage_h = (MIN_WIN_H - bar_h).max(120.0);
+    snap_stage_to_exact_aspect_points(
+        max_stage_w,
+        max_stage_h,
+        disp_w,
+        disp_h,
+        max_stage_w,
+        max_stage_h,
+        min_stage_w,
+        min_stage_h,
+        bar_h,
+        drawer_w,
+        ppp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_manual_snap_window_size(
+    cur_inner: Vec2,
+    origin_inner: Vec2,
+    resize_dir: Option<ResizeDirection>,
+    disp_w: usize,
+    disp_h: usize,
+    work_w: f32,
+    work_h: f32,
+    bar_h: f32,
+    drawer_w: f32,
+    ppp: f32,
+) -> Vec2 {
+    let aspect = (disp_w.max(1) as f32) / (disp_h.max(1) as f32);
+    let cur_stage_w = (cur_inner.x - drawer_w).max(120.0);
+    let cur_stage_h = (cur_inner.y - bar_h).max(120.0);
+
+    let drive_by_width = match resize_dir {
+        Some(ResizeDirection::East | ResizeDirection::West) => true,
+        Some(ResizeDirection::North | ResizeDirection::South) => false,
+        _ => {
+            let dw = (cur_inner.x - origin_inner.x).abs();
+            let dh = (cur_inner.y - origin_inner.y).abs();
+            dw >= dh
+        }
+    };
+
+    let (desired_w, desired_h) = if drive_by_width {
+        (cur_stage_w, cur_stage_w / aspect)
+    } else {
+        (cur_stage_h * aspect, cur_stage_h)
+    };
+
+    let max_stage_w = (work_w * MANUAL_RESIZE_WORK_FRACTION - drawer_w).max(160.0);
+    let max_stage_h = (work_h * MANUAL_RESIZE_WORK_FRACTION - bar_h).max(160.0);
+    let min_stage_w = (MIN_WIN_W - drawer_w).max(120.0);
+    let min_stage_h = (MIN_WIN_H - bar_h).max(120.0);
+
+    snap_stage_to_exact_aspect_points(
+        desired_w,
+        desired_h,
+        disp_w,
+        disp_h,
+        max_stage_w,
+        max_stage_h,
+        min_stage_w,
+        min_stage_h,
+        bar_h,
+        drawer_w,
+        ppp,
+    )
+}
+
+fn clamp_window_top_left_to_work_area(top_left: Pos2, size: Vec2, work: Rect) -> Pos2 {
+    let max_x = (work.right() - size.x).max(work.left());
+    let max_y = (work.bottom() - size.y).max(work.top());
+    Pos2::new(
+        top_left.x.clamp(work.left(), max_x),
+        top_left.y.clamp(work.top(), max_y),
+    )
+}
+
+fn clamp_window_position_to_work_area(center: Pos2, size: Vec2, work: Rect) -> Pos2 {
+    let ideal_tl = Pos2::new(center.x - size.x * 0.5, center.y - size.y * 0.5);
+    clamp_window_top_left_to_work_area(ideal_tl, size, work)
 }
 
 fn sanitize_toast_message(raw: &str) -> String {
@@ -2049,4 +2382,149 @@ fn draw_rotated_texture(
     mesh.add_triangle(0, 1, 2);
     mesh.add_triangle(0, 2, 3);
     painter.add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mirrors `render_engine::compute_aspect_fit_rect` verbatim to verify 0px black bars.
+    fn simulate_render_stage_fit(disp_w: usize, disp_h: usize, vp_w: u32, vp_h: u32) -> (f32, f32) {
+        let dw = disp_w as f32;
+        let dh = disp_h as f32;
+        let vw = vp_w.max(1) as f32;
+        let vh = vp_h.max(1) as f32;
+        let scale = (vw / dw).min(vh / dh);
+        let dst_w = (dw * scale).round().clamp(1.0, vw);
+        let dst_h = (dh * scale).round().clamp(1.0, vh);
+        (vw - dst_w, vh - dst_h)
+    }
+
+    #[test]
+    fn test_display_settings_hides_stream_info_by_default() {
+        let defaults = DisplaySettings::default();
+        assert!(
+            !defaults.show_stream_info,
+            "show_stream_info must default to false"
+        );
+
+        // Ensure legacy serialized JSON without `show_stream_info` also defaults to false
+        let json = serde_json::to_string(&defaults).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        val.as_object_mut().unwrap().remove("show_stream_info");
+        let parsed: DisplaySettings = serde_json::from_value(val).unwrap();
+        assert!(!parsed.show_stream_info);
+    }
+
+    #[test]
+    fn test_auto_fit_zero_black_bars_all_devices_and_dpis() {
+        let devices = [
+            ("iPhone Portrait", 1179usize, 2556usize),
+            ("iPhone Landscape", 2556, 1179),
+            ("iPad Landscape", 2360, 1640),
+            ("iPad Portrait", 1640, 2360),
+            ("16:9 Landscape", 1920, 1080),
+        ];
+        let monitors = [
+            (1920.0f32, 1040.0f32, 1.0f32),
+            (1536.0, 824.0, 1.25),
+            (1280.0, 680.0, 1.5),
+            (1920.0, 1040.0, 2.0),
+        ];
+
+        for (label, dw, dh) in devices {
+            for (work_w, work_h, ppp) in monitors {
+                for drawer_w in [0.0f32, tokens::layout::INSPECTOR_W] {
+                    let inner = compute_auto_fit_window_size(
+                        dw,
+                        dh,
+                        work_w,
+                        work_h,
+                        STREAM_TOP_BAR_H,
+                        drawer_w,
+                        ppp,
+                    );
+                    assert!(
+                        inner.x <= work_w + 1.0 && inner.y <= work_h + 1.0,
+                        "{label} @ ppp={ppp} drawer={drawer_w} exceeded work area: {inner:?} vs ({work_w}, {work_h})"
+                    );
+
+                    // Compute exact child HWND physical pixel dimensions as draw_full_phone_focus_stage does
+                    let px_y = (STREAM_TOP_BAR_H * ppp).round() as i32;
+                    let stage_w_pt = inner.x - drawer_w;
+                    let px_w = (stage_w_pt * ppp).round().max(1.0) as u32;
+                    let px_h = ((inner.y * ppp).round() as i32 - px_y).max(1) as u32;
+
+                    let (bar_x, bar_y) = simulate_render_stage_fit(dw, dh, px_w, px_h);
+                    assert_eq!(
+                        (bar_x, bar_y),
+                        (0.0, 0.0),
+                        "{label} @ ppp={ppp} drawer={drawer_w} produced black bars ({bar_x}px, {bar_y}px) for vp=({px_w}x{px_h})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_manual_resize_snap_preserves_aspect_zero_bars() {
+        let work_w = 1920.0;
+        let work_h = 1040.0;
+        let ppp = 1.25;
+
+        // Portrait iPhone manually stretched too wide on East edge
+        let origin = Vec2::new(380.0, 858.0);
+        let dragged = Vec2::new(500.0, 858.0);
+        let snapped = compute_manual_snap_window_size(
+            dragged,
+            origin,
+            Some(ResizeDirection::East),
+            1179,
+            2556,
+            work_w,
+            work_h,
+            STREAM_TOP_BAR_H,
+            0.0,
+            ppp,
+        );
+        let px_y = (STREAM_TOP_BAR_H * ppp).round() as i32;
+        let px_w = (snapped.x * ppp).round() as u32;
+        let px_h = ((snapped.y * ppp).round() as i32 - px_y) as u32;
+        assert_eq!(simulate_render_stage_fit(1179, 2556, px_w, px_h), (0.0, 0.0));
+
+        // Landscape iPhone dragged taller on South edge
+        let origin_l = Vec2::new(1100.0, 541.0);
+        let dragged_l = Vec2::new(1100.0, 720.0);
+        let snapped_l = compute_manual_snap_window_size(
+            dragged_l,
+            origin_l,
+            Some(ResizeDirection::South),
+            2556,
+            1179,
+            work_w,
+            work_h,
+            STREAM_TOP_BAR_H,
+            0.0,
+            ppp,
+        );
+        let px_wl = (snapped_l.x * ppp).round() as u32;
+        let px_hl = ((snapped_l.y * ppp).round() as i32 - px_y) as u32;
+        assert_eq!(
+            simulate_render_stage_fit(2556, 1179, px_wl, px_hl),
+            (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn test_clamp_window_position_stays_inside_work_area() {
+        let work = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1920.0, 1040.0));
+        // Transitioning near bottom-right corner to wide landscape stays inside monitor bounds
+        let pos = clamp_window_position_to_work_area(
+            Pos2::new(1800.0, 950.0),
+            Vec2::new(1400.0, 680.0),
+            work,
+        );
+        assert!(pos.x >= work.left() && pos.x + 1400.0 <= work.right() + 0.1);
+        assert!(pos.y >= work.top() && pos.y + 680.0 <= work.bottom() + 0.1);
+    }
 }

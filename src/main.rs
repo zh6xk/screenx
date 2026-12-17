@@ -86,8 +86,8 @@ fn main() -> eframe::Result<()> {
         },
         viewport: ViewportBuilder::default()
             .with_title("ScreenX")
-            .with_inner_size([920.0, 580.0])
-            .with_min_inner_size([420.0, 460.0])
+            .with_inner_size([780.0, 560.0])
+            .with_min_inner_size([220.0, 260.0])
             .with_decorations(false)
             .with_transparent(false),
         ..Default::default()

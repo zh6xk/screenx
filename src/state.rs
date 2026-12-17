@@ -936,6 +936,7 @@ pub enum RecordMicMode {
 }
 
 impl RecordMicMode {
+    #[allow(dead_code)]
     pub fn next(self) -> Self {
         match self {
             Self::PhoneOnly => Self::LaptopMic,
@@ -1123,6 +1124,8 @@ pub struct DisplaySettings {
     pub vsync_mode: VSyncMode,
     #[serde(default = "default_true")]
     pub anti_aliasing: bool,
+    #[serde(default)]
+    pub show_stream_info: bool,
 }
 
 impl Default for DisplaySettings {
@@ -1144,6 +1147,7 @@ impl Default for DisplaySettings {
             color_space: VideoColorSpace::Bt601,
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
+            show_stream_info: false,
         }
     }
 }

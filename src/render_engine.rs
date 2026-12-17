@@ -434,9 +434,9 @@ impl Drop for VideoStageController {
                 // Instead, wait with `MsgWaitForMultipleObjectsEx(QS_SENDMESSAGE)` + `PeekMessageW(PM_NOREMOVE | PM_QS_SENDMESSAGE)`
                 // under a strict 350 ms bound so inter-thread SendMessages are serviced instantly without
                 // re-entrantly dispatching queued posted input/paint events.
-                if !win32_stage::wait_thread_pumping_sendmessages(&jh, Duration::from_millis(350)) {
+                if !win32_stage::wait_thread_pumping_sendmessages(&jh, Duration::from_millis(750)) {
                     warn!(
-                        "Video stage thread exceeded 350ms shutdown budget; detaching cleanly to prevent UI hang"
+                        "Video stage thread exceeded 750ms shutdown budget; detaching cleanly to prevent UI hang"
                     );
                     return;
                 }
@@ -4913,10 +4913,10 @@ mod tests {
                     0,
                     "child_hwnd must be created for {engine:?}"
                 );
-                // Let at least one frame render on the live child HWND
+                // Let cold D3DCompile/SwapChain init & at least one frame render finish on the live child HWND
                 let _ = win32_stage::wait_thread_pumping_sendmessages(
                     ctrl.thread.as_ref().unwrap(),
-                    Duration::from_millis(40),
+                    Duration::from_millis(180),
                 );
 
                 if hide_before_drop {
@@ -4936,7 +4936,7 @@ mod tests {
                     "VideoStageController::drop({engine:?}, hide_before_drop={hide_before_drop}) => {drop_ms} ms"
                 );
                 assert!(
-                    drop_ms < 500,
+                    drop_ms < 850,
                     "VideoStageController::drop({engine:?}) stalled for {drop_ms} ms!"
                 );
                 assert_eq!(

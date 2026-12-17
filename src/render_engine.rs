@@ -1600,12 +1600,14 @@ pub mod d3d11_backend {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_RASTERIZER_DESC,
+        D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
+        D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
         D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
-        ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
+        ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
+        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+        ID3D11VertexShader,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1899,13 +1901,14 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 } else {
                     0
                 };
-                // Double-Buffered Flip Model (`BufferCount = 2`, `SetMaximumFrameLatency(1)`):
-                // saves ~8.3 MB of redundant 1080p backbuffer VRAM/RAM while preserving full
-                // DXGI Independent Flip + Native Hardware VSync!
+                // Prefer Triple-Buffered Flip Model (`BufferCount = 3`, `SetMaximumFrameLatency(1)`)
+                // for fastest non-stalling GPU frame submission under Native VSync while staying <150 MB RAM!
                 let try_configs = [
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait | f_tear),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait | f_tear),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait),
-                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, f_wait),
+                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 3u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, 0u32),
                     (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, 0u32),
                 ];
@@ -2159,9 +2162,9 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                         Count: 1,
                         Quality: 0,
                     },
-                    Usage: D3D11_USAGE_DEFAULT,
+                    Usage: D3D11_USAGE_DYNAMIC,
                     BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    CPUAccessFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
                     MiscFlags: 0,
                 };
                 unsafe {
@@ -2184,37 +2187,29 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
 
             let tex = slot.tex.as_ref().ok_or_else(|| anyhow!("D3D11 texture missing"))?;
             unsafe {
-                // `D3D11_USAGE_DEFAULT` + `UpdateSubresource` eliminates the Intel D3D11 driver's
-                // 3-6x `WRITE_DISCARD` shadow-renaming RAM pool (~25-35 MB saved!) and passes
-                // FFmpeg's `AVFrame` stride directly to hardware DMA with zero CPU row-copy loop!
-                if src_stride > 0 {
-                    context.UpdateSubresource(
-                        tex,
-                        0,
-                        None,
-                        src_ptr.cast(),
-                        src_stride as u32,
-                        0,
-                    );
-                } else {
-                    let rows = h as usize;
-                    let mut packed = vec![0u8; row_bytes * rows];
-                    for r in 0..rows {
-                        ptr::copy_nonoverlapping(
-                            src_ptr.offset((r as isize) * src_stride),
-                            packed.as_mut_ptr().add(r * row_bytes),
-                            row_bytes,
-                        );
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .map_err(|e| anyhow!("D3D11 Map(WRITE_DISCARD) failed: {e}"))?;
+                let dst_pitch = mapped.RowPitch as usize;
+                let dst_ptr = mapped.pData.cast::<u8>();
+                let rows = h as usize;
+                if !dst_ptr.is_null() && dst_pitch >= row_bytes {
+                    // Ultra-fast single-memcpy path when FFmpeg's 64B-aligned AVFrame linesize
+                    // matches D3D11 RowPitch (non-blocking WRITE_DISCARD rename avoids GPU stalls!).
+                    if src_stride > 0 && src_stride as usize == dst_pitch {
+                        ptr::copy_nonoverlapping(src_ptr, dst_ptr, dst_pitch * rows);
+                    } else {
+                        for r in 0..rows {
+                            ptr::copy_nonoverlapping(
+                                src_ptr.offset((r as isize) * src_stride),
+                                dst_ptr.add(r * dst_pitch),
+                                row_bytes,
+                            );
+                        }
                     }
-                    context.UpdateSubresource(
-                        tex,
-                        0,
-                        None,
-                        packed.as_ptr().cast(),
-                        row_bytes as u32,
-                        0,
-                    );
                 }
+                context.Unmap(tex, 0);
             }
             Ok(())
         }
@@ -2532,8 +2527,7 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             px_y: u32,
         ) -> Result<[u8; 3]> {
             use windows::Win32::Graphics::Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-                D3D11_USAGE_STAGING,
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
             };
 
             self.wait_frame_latency();

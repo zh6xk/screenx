@@ -43,7 +43,7 @@ fn main() -> eframe::Result<()> {
     // Auto-register ScreenX Virtual Camera & ScreenX Virtual Audio in HKCU (no Admin required)
     let _ = vcam::ensure_vcam_registered();
 
-    let settings = DisplaySettings::default();
+    let settings = DisplaySettings::load_or_default();
     let frames = FrameStore::new();
     frames.set_hw_decoder_mode(settings.hw_decoder);
     frames.set_color_space(settings.color_space);

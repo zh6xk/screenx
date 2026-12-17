@@ -435,6 +435,7 @@ pub struct FrameStore {
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
     recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
+    recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
     auto_rot: Mutex<AutoRotationState>,
 }
 
@@ -474,6 +475,7 @@ impl FrameStore {
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
             recorder_tap: Mutex::new(None),
+            recorder_yuv_tap: Mutex::new(None),
             auto_rot: Mutex::new(AutoRotationState::default()),
         })
     }
@@ -531,8 +533,9 @@ impl FrameStore {
     }
 
     pub fn set_color_space(&self, cs: VideoColorSpace) {
-        self.color_space_mode.store(cs as u8, Ordering::Relaxed);
-        self.notify_render_engine();
+        if self.color_space_mode.swap(cs as u8, Ordering::Relaxed) != cs as u8 {
+            self.notify_render_engine();
+        }
     }
 
     pub fn set_hw_decoder_label(&self, label: impl Into<String>) {
@@ -589,6 +592,12 @@ impl FrameStore {
 
     pub fn set_recorder_tap(&self, tap: Option<Sender<Arc<VideoFrame>>>) {
         *self.recorder_tap.lock() = tap;
+    }
+
+    /// Zero-copy planar YUV tap for screen recording: avoids CPU YUV->RGBA conversion on the
+    /// live decoder thread so recording adds 0 ms mirroring delay.
+    pub fn set_recorder_yuv_tap(&self, tap: Option<Sender<Arc<YuvVideoFrame>>>) {
+        *self.recorder_yuv_tap.lock() = tap;
     }
 
     pub fn request_repaint(&self) {
@@ -655,6 +664,28 @@ impl FrameStore {
         }
         let arc_yuv = Arc::new(yuv);
 
+        // 1. ALWAYS publish to GPU display FIRST (0 ms display delay even while recording or using VCam!)
+        if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
+            let now_qpc = qpc_now_ticks();
+            let mut q = self.yuv_pacing_queue.lock();
+            // Hard cap at 2 frames: keeps Native VSync micro-jitter absorption active with minimal RAM.
+            while q.len() >= 2 {
+                q.pop_front();
+            }
+            q.push_back((Arc::clone(&arc_yuv), now_qpc));
+        }
+
+        let _prev_yuv = self.latest_yuv.lock().replace(Arc::clone(&arc_yuv));
+
+        // Wake the dedicated Direct3D 11 / Direct3D 9 / OpenGL render thread IMMEDIATELY!
+        self.notify_render_engine();
+
+        // 2. Zero-copy YUV recorder tap: O(1) atomic Arc clone (0 bytes copied, 0 CPU on decoder thread!)
+        if let Some(tx) = self.recorder_yuv_tap.lock().as_ref() {
+            let _ = tx.try_send(Arc::clone(&arc_yuv));
+        }
+
+        // 3. Only convert YUV -> RGBA when Virtual Camera or legacy RGBA recorder tap is active
         let need_rgba_tap =
             self.vcam_tap.lock().is_some() || self.recorder_tap.lock().is_some();
         if need_rgba_tap {
@@ -675,21 +706,6 @@ impl FrameStore {
                 self.recycle_frame(old_rgba);
             }
         }
-
-        if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
-            let now_qpc = qpc_now_ticks();
-            let mut q = self.yuv_pacing_queue.lock();
-            // Hard cap at 2 frames: keeps Native VSync micro-jitter absorption active with minimal RAM.
-            while q.len() >= 2 {
-                q.pop_front();
-            }
-            q.push_back((Arc::clone(&arc_yuv), now_qpc));
-        }
-
-        let _prev_yuv = self.latest_yuv.lock().replace(arc_yuv);
-
-        // Wake the dedicated Direct3D 9 / OpenGL render thread immediately!
-        self.notify_render_engine();
 
         // Keep `egui` UI thread near 0% CPU when native D3D11/D3D9/OpenGL stage is active:
         // only wake `egui` on frame #1-2 (to dismiss loading state) or every 60 frames (~1 Hz HUD stats refresh).
@@ -727,6 +743,11 @@ impl FrameStore {
 
     pub fn has_any_frame(&self) -> bool {
         self.latest_yuv.lock().is_some() || self.latest.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn has_cached_rgba(&self) -> bool {
+        self.latest.lock().is_some()
     }
 
     pub fn latest(&self) -> Option<Arc<VideoFrame>> {
@@ -1099,7 +1120,7 @@ impl VSyncMode {
     pub const ALL: [Self; 3] = [Self::NativeSmooth, Self::LowLatency, Self::Off];
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisplaySettings {
     pub dark_mode: bool,
     pub glass_style: GlassStyle,
@@ -1114,6 +1135,8 @@ pub struct DisplaySettings {
     pub dock_auto_trim_bars: bool,
     #[serde(default)]
     pub record_mic_mode: RecordMicMode,
+    #[serde(default)]
+    pub record_output_dir: String,
     #[serde(default)]
     pub hw_decoder: HwDecoderMode,
     #[serde(default)]
@@ -1142,12 +1165,46 @@ impl Default for DisplaySettings {
             airplay_enabled: true,
             dock_auto_trim_bars: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
+            record_output_dir: String::new(),
             hw_decoder: HwDecoderMode::Auto,
             render_engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
             show_stream_info: false,
+        }
+    }
+}
+
+impl DisplaySettings {
+    fn settings_file_path() -> Option<std::path::PathBuf> {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| std::path::PathBuf::from(p).join("ScreenX").join("settings.json"))
+            .or_else(|| {
+                directories::BaseDirs::new()
+                    .map(|b| b.config_local_dir().join("ScreenX").join("settings.json"))
+            })
+    }
+
+    pub fn load_or_default() -> Self {
+        let Some(path) = Self::settings_file_path() else {
+            return Self::default();
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        serde_json::from_str::<Self>(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::settings_file_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(&path, json);
         }
     }
 }

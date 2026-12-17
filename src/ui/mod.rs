@@ -14,7 +14,9 @@ use egui::{
 
 use crate::audio::AudioPlayer;
 use crate::ocr;
-use crate::recorder::{ScreenRecorder, default_recordings_dir};
+use crate::recorder::{
+    ScreenRecorder, pick_recordings_folder_dialog, resolve_recordings_dir,
+};
 use crate::render_engine::{StageConfig, VideoStageController};
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
@@ -60,6 +62,10 @@ pub struct ScreenXApp {
     rec_saving: bool,
     rec_done_rx: Receiver<Result<(PathBuf, Duration), String>>,
     rec_done_tx: Sender<Result<(PathBuf, Duration), String>>,
+    folder_pick_rx: Receiver<Option<PathBuf>>,
+    folder_pick_tx: Sender<Option<PathBuf>>,
+    folder_pick_busy: bool,
+    last_saved_settings: DisplaySettings,
     vcam: Option<VirtualCamBridge>,
 
     // Video GPU texture & dedicated Direct3D 11 / Direct3D 9 / OpenGL child-HWND stage
@@ -117,8 +123,10 @@ impl ScreenXApp {
 
         let (ocr_tx, ocr_rx) = unbounded();
         let (rec_done_tx, rec_done_rx) = unbounded();
+        let (folder_pick_tx, folder_pick_rx) = unbounded();
         let airplay_name_draft = settings.airplay_name.clone();
         let last_always_on_top = settings.always_on_top;
+        let last_saved_settings = settings.clone();
 
         Self {
             frames,
@@ -140,6 +148,10 @@ impl ScreenXApp {
             rec_saving: false,
             rec_done_rx,
             rec_done_tx,
+            folder_pick_rx,
+            folder_pick_tx,
+            folder_pick_busy: false,
+            last_saved_settings,
             vcam: None,
             texture: None,
             last_uploaded_seq: 0,
@@ -204,11 +216,13 @@ impl ScreenXApp {
                 Instant::now(),
             ));
         } else {
+            let rec_dir = resolve_recordings_dir(&self.settings.record_output_dir);
             match ScreenRecorder::start(
                 Arc::clone(&self.frames),
                 Arc::clone(&self.audio),
                 self.settings.record_mic_mode,
                 self.settings.rotation,
+                Some(&rec_dir),
             ) {
                 Ok(rec) => {
                     let mic_info = rec.mic_label().to_string();
@@ -274,9 +288,27 @@ impl ScreenXApp {
     }
 
     fn open_recordings_folder(&mut self) {
-        let dir = default_recordings_dir();
+        let dir = resolve_recordings_dir(&self.settings.record_output_dir);
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+
+    fn pick_recordings_folder(&mut self) {
+        if self.folder_pick_busy {
+            return;
+        }
+        self.folder_pick_busy = true;
+        let initial = resolve_recordings_dir(&self.settings.record_output_dir);
+        let tx = self.folder_pick_tx.clone();
+        let frames = Arc::clone(&self.frames);
+        std::thread::Builder::new()
+            .name("screenx-folder-picker".into())
+            .spawn(move || {
+                let picked = pick_recordings_folder_dialog(&initial);
+                let _ = tx.send(picked);
+                frames.request_repaint();
+            })
+            .ok();
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
@@ -617,6 +649,17 @@ impl ScreenXApp {
             }
         }
 
+        while let Ok(picked) = self.folder_pick_rx.try_recv() {
+            self.folder_pick_busy = false;
+            if let Some(dir) = picked {
+                self.settings.record_output_dir = dir.display().to_string();
+                self.toast = Some((
+                    format!("Folder rekaman diatur ke {}", dir.display()),
+                    Instant::now(),
+                ));
+            }
+        }
+
         while let Ok(res) = self.rec_done_rx.try_recv() {
             self.rec_saving = false;
             match res {
@@ -625,11 +668,16 @@ impl ScreenXApp {
                         .file_name()
                         .map(|f| f.to_string_lossy().to_string())
                         .unwrap_or_else(|| path.display().to_string());
+                    let folder_name = path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "Videos\\ScreenX".to_string());
                     self.toast = Some((
                         format!(
-                            "Tersimpan ({:.0} dtk): {} di Videos\\ScreenX",
+                            "Tersimpan ({:.0} dtk): {} di {}",
                             dur.as_secs_f32(),
-                            file_name
+                            file_name,
+                            folder_name
                         ),
                         Instant::now(),
                     ));
@@ -1829,6 +1877,8 @@ impl eframe::App for ScreenXApp {
                 let mut close_drawer = false;
                 let mut auto_trim_changed: Option<bool> = None;
                 let mut open_recordings = false;
+                let mut pick_recording_dir = false;
+                let mut reset_recording_dir = false;
                 let mut toggle_vcam = false;
 
                 // 1. Full-width top bar FIRST so right inspector docks cleanly BELOW it (zero overlap!)
@@ -1904,11 +1954,14 @@ impl eframe::App for ScreenXApp {
                                 );
                             }
                             ActiveDrawer::Display => {
+                                let active_rec_dir =
+                                    resolve_recordings_dir(&self.settings.record_output_dir);
                                 let acts = draw_display_drawer(
                                     ui,
                                     &palette,
                                     &mut self.settings,
                                     &mut self.airplay_name_draft,
+                                    &active_rec_dir,
                                     self.vcam.is_some(),
                                     has_frame,
                                     true,
@@ -1919,6 +1972,8 @@ impl eframe::App for ScreenXApp {
                                 restart_airplay = acts.restart_airplay;
                                 auto_trim_changed = acts.auto_trim_changed;
                                 open_recordings = acts.open_recordings;
+                                pick_recording_dir = acts.pick_recording_dir;
+                                reset_recording_dir = acts.reset_recording_dir;
                                 toggle_vcam = acts.toggle_vcam;
                                 run_ocr = acts.run_ocr;
                                 close_drawer = acts.close;
@@ -1955,6 +2010,20 @@ impl eframe::App for ScreenXApp {
                 }
                 if open_recordings {
                     self.open_recordings_folder();
+                }
+                if pick_recording_dir {
+                    self.pick_recordings_folder();
+                }
+                if reset_recording_dir {
+                    self.settings.record_output_dir.clear();
+                    self.toast = Some((
+                        "Folder rekaman dikembalikan ke Videos\\ScreenX".to_string(),
+                        Instant::now(),
+                    ));
+                }
+                if self.settings != self.last_saved_settings {
+                    self.settings.save();
+                    self.last_saved_settings = self.settings.clone();
                 }
                 if toggle_vcam {
                     self.toggle_vcam();

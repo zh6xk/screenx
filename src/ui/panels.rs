@@ -25,6 +25,8 @@ pub struct SettingsActions {
     pub restart_airplay: bool,
     pub auto_trim_changed: Option<bool>,
     pub open_recordings: bool,
+    pub pick_recording_dir: bool,
+    pub reset_recording_dir: bool,
     pub toggle_vcam: bool,
     pub run_ocr: bool,
     pub close: bool,
@@ -192,6 +194,7 @@ pub fn draw_display_drawer(
     palette: &MacPalette,
     settings: &mut DisplaySettings,
     airplay_name_draft: &mut String,
+    active_recordings_dir: &std::path::Path,
     vcam_active: bool,
     has_video: bool,
     show_close: bool,
@@ -352,24 +355,99 @@ pub fn draw_display_drawer(
                     }
                 });
 
-                if ui
-                    .add(
-                        egui::Button::new(semibold(
-                            "Buka Folder Rekaman",
-                            tokens::text::CAPTION,
-                            palette.text_primary,
-                        ))
-                        .fill(palette.control_bg)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(tokens::radius::MD))
-                        .min_size(Vec2::new(ui.available_width(), 26.0)),
+                // Recording output folder selector + open folder
+                let full_dir_str = active_recordings_dir.display().to_string();
+                let short_dir_str = if full_dir_str.chars().count() > 34 {
+                    let tail: String = full_dir_str
+                        .chars()
+                        .rev()
+                        .take(31)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    format!("...{tail}")
+                } else {
+                    full_dir_str.clone()
+                };
+                let has_custom_dir = !settings.record_output_dir.trim().is_empty();
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Folder rekaman")
+                            .size(tokens::text::MICRO)
+                            .color(palette.text_muted),
+                    );
+                    if has_custom_dir {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Reset")
+                                            .size(tokens::text::MICRO)
+                                            .color(palette.accent),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Kembalikan ke folder bawaan (Videos\\ScreenX)")
+                                .clicked()
+                            {
+                                actions.reset_recording_dir = true;
+                            }
+                        });
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&short_dir_str)
+                            .size(tokens::text::MICRO)
+                            .color(palette.text_secondary),
                     )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Buka Videos\\ScreenX")
-                    .clicked()
-                {
-                    actions.open_recordings = true;
-                }
+                    .truncate(),
+                )
+                .on_hover_text(&full_dir_str);
+
+                ui.horizontal(|ui| {
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            egui::Button::new(semibold(
+                                "Pilih Folder...",
+                                tokens::text::CAPTION,
+                                palette.text_primary,
+                            ))
+                            .fill(palette.control_bg)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                            .min_size(Vec2::new(half_w, 26.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Pilih folder tujuan penyimpanan video MP4")
+                        .clicked()
+                    {
+                        actions.pick_recording_dir = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(semibold(
+                                "Buka Folder",
+                                tokens::text::CAPTION,
+                                palette.text_primary,
+                            ))
+                            .fill(palette.control_bg)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                            .min_size(Vec2::new(half_w, 26.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(&full_dir_str)
+                        .clicked()
+                    {
+                        actions.open_recordings = true;
+                    }
+                });
 
                 // Quick actions: Virtual Camera & OCR
                 ui.horizontal(|ui| {

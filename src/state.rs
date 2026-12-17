@@ -642,8 +642,8 @@ impl HwDecoderMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
+            Self::D3d11va => "D3D11VA (Direct3D 11)",
             Self::Dxva2 => "DXVA2 (Direct3D 9)",
-            Self::D3d11va => "D3D11VA",
             Self::Qsv => "Intel QuickSync",
             Self::Cuda => "NVIDIA CUDA",
             Self::Software => "Disable (Software CPU)",
@@ -652,18 +652,19 @@ impl HwDecoderMode {
 
     pub const ALL: [Self; 6] = [
         Self::Auto,
-        Self::Dxva2,
         Self::D3d11va,
+        Self::Dxva2,
         Self::Qsv,
         Self::Cuda,
         Self::Software,
     ];
 }
 
-/// GPU Video Render Engine matching DouWan's `Video -> Render Engine` (`Direct3D 9` / `OpenGL`).
+/// GPU Video Render Engine (`Direct3D 11 Flip Model`, `Direct3D 9`, or `OpenGL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VideoRenderEngine {
     #[default]
+    Direct3D11,
     Direct3D9,
     OpenGL,
 }
@@ -671,6 +672,7 @@ pub enum VideoRenderEngine {
 impl VideoRenderEngine {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Direct3D11 => "Direct3D 11 (Flip)",
             Self::Direct3D9 => "Direct3D 9",
             Self::OpenGL => "OpenGL",
         }
@@ -678,12 +680,13 @@ impl VideoRenderEngine {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            Self::Direct3D11 => "D3D11",
             Self::Direct3D9 => "D3D9",
             Self::OpenGL => "OpenGL",
         }
     }
 
-    pub const ALL: [Self; 2] = [Self::Direct3D9, Self::OpenGL];
+    pub const ALL: [Self; 3] = [Self::Direct3D11, Self::Direct3D9, Self::OpenGL];
 }
 
 /// YUV -> RGB Color Space matrix matching DouWan's `Video -> Color Space` (`BT.601` / `BT.709`).
@@ -734,7 +737,7 @@ pub struct DisplaySettings {
     pub render_engine: VideoRenderEngine,
     #[serde(default)]
     pub color_space: VideoColorSpace,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub anti_aliasing: bool,
 }
 
@@ -753,7 +756,7 @@ impl Default for DisplaySettings {
             dock_auto_trim_bars: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
             hw_decoder: HwDecoderMode::Auto,
-            render_engine: VideoRenderEngine::Direct3D9,
+            render_engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
             anti_aliasing: true,
         }

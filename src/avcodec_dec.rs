@@ -270,7 +270,7 @@ impl RawDecoderCtx {
         // (matching DouWan v4.4.0.8 exact `AVCodecContext->hw_device_ctx` offset +0x230).
         if !is_444_stream && hw_mode != HwDecoderMode::Software && api.avcodec_major == 61 {
             let candidates: &[&CStr] = match hw_mode {
-                HwDecoderMode::Auto => &[c"dxva2", c"d3d11va", c"qsv", c"cuda"],
+                HwDecoderMode::Auto => &[c"d3d11va", c"dxva2", c"qsv", c"cuda"],
                 HwDecoderMode::Dxva2 => &[c"dxva2"],
                 HwDecoderMode::D3d11va => &[c"d3d11va"],
                 HwDecoderMode::Qsv => &[c"qsv"],
@@ -1046,18 +1046,95 @@ mod tests {
         )
         .expect("spawn DXVA2 Auto decoder");
 
-        for au in split_aud_frames(&h264_420) {
+        let aus_420 = split_aud_frames(&h264_420);
+        let total_420 = aus_420.len();
+        let hw_t0 = std::time::Instant::now();
+        for au in aus_420 {
             dec_hw.push_nal_nonblocking(au, true, &[]).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        let hw_wait_end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while dec_hw.in_flight() > 0 && std::time::Instant::now() < hw_wait_end {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        dec_hw.flush(std::time::Duration::from_millis(500));
+        let hw_elapsed_ms = hw_t0.elapsed().as_secs_f64() * 1000.0;
         let st_hw = frames_hw.stats();
         println!(
-            "In-process Auto 4:2:0 => hw='{}' received={} dims={}x{}",
+            "In-process Auto 4:2:0 => hw='{}' received={}/{total_420} dims={}x{} total_ms={hw_elapsed_ms:.1}",
             st_hw.hw_decoder_active, st_hw.frames_received, st_hw.width, st_hw.height
         );
-        assert!(st_hw.frames_received >= 10);
+        assert_eq!(st_hw.hw_decoder_active, "D3D11VA");
+        assert!(
+            st_hw.frames_received as usize >= total_420.saturating_sub(1),
+            "D3D11VA dropped frames: {}/{total_420}",
+            st_hw.frames_received
+        );
         assert_eq!((st_hw.width, st_hw.height), (1920, 1200));
+
+        // 1b. Measure D3D11VA steady-state burst FPS (zero sleep) vs DXVA2
+        let h264_420_burst = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1200:rate=60",
+                "-frames:v",
+                "40",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x264-params",
+                "aud=1",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap()
+            .stdout;
+        for mode in [HwDecoderMode::D3d11va, HwDecoderMode::Dxva2] {
+            let f_bench = FrameStore::new();
+            f_bench.set_hw_decoder_mode(mode);
+            let mut d_bench = InProcessVideoDecoder::spawn(
+                Arc::clone(&f_bench),
+                "USB Dock Connector".into(),
+                true,
+                false,
+                None,
+            )
+            .expect("spawn HW bench decoder");
+            let aus_b = split_aud_frames(&h264_420_burst);
+            let n_b = aus_b.len();
+            let bt0 = std::time::Instant::now();
+            for au in aus_b {
+                d_bench.push_nal_nonblocking(au, true, &[]).unwrap();
+            }
+            let b_end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while d_bench.in_flight() > 0 && std::time::Instant::now() < b_end {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            d_bench.flush(std::time::Duration::from_millis(500));
+            let b_ms = bt0.elapsed().as_secs_f64() * 1000.0;
+            let b_st = f_bench.stats();
+            let b_fps = (b_st.frames_received as f64) / (b_ms / 1000.0).max(0.001);
+            println!(
+                "HW Burst 1920x1200 4:2:0 [{:?}] => hw='{}' recv={}/{n_b} total={b_ms:.1}ms ({b_fps:.1} FPS)",
+                mode, b_st.hw_decoder_active, b_st.frames_received
+            );
+            assert!(b_st.frames_received as usize >= n_b.saturating_sub(1));
+        }
 
         // 2. Verify Native Retina odd-width 1179x2556 H.264 High 4:4:4 at real 32 Mbps 1-slice CABAC
         //    + full in-loop deblocking achieves >65 FPS sustained throughput (locking 60fps with zero

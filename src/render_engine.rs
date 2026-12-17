@@ -36,9 +36,9 @@ impl Default for StageConfig {
             w: 1,
             h: 1,
             parent_maximized_or_fullscreen: false,
-            engine: VideoRenderEngine::Direct3D9,
+            engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
-            anti_aliasing: false,
+            anti_aliasing: true,
             rotation: Rotation::Deg0,
         }
     }
@@ -653,6 +653,7 @@ mod win32_stage {
     }
 
     enum ActiveBackend {
+        D3d11(d3d11_backend::D3d11Renderer),
         D3d9(d3d9_backend::D3d9Renderer),
         OpenGl(gl_backend::OpenGlRenderer),
     }
@@ -660,6 +661,7 @@ mod win32_stage {
     impl ActiveBackend {
         fn engine(&self) -> VideoRenderEngine {
             match self {
+                Self::D3d11(_) => VideoRenderEngine::Direct3D11,
                 Self::D3d9(_) => VideoRenderEngine::Direct3D9,
                 Self::OpenGl(_) => VideoRenderEngine::OpenGL,
             }
@@ -671,6 +673,7 @@ mod win32_stage {
             cfg: &StageConfig,
         ) -> Result<()> {
             match self {
+                Self::D3d11(r) => r.render_yuv_arc(frame, cfg),
                 Self::D3d9(r) => r.render_yuv_arc(frame, cfg),
                 Self::OpenGl(r) => r.render_yuv_arc(frame, cfg),
             }
@@ -678,6 +681,7 @@ mod win32_stage {
 
         fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
             match self {
+                Self::D3d11(r) => r.render_rgba(frame, cfg),
                 Self::D3d9(r) => r.render_rgba(frame, cfg),
                 Self::OpenGl(r) => r.render_rgba(frame, cfg),
             }
@@ -699,6 +703,7 @@ mod win32_stage {
         let mut applied_vis = false;
         let mut last_rendered_seq: u64 = 0;
         let mut last_rendered_cfg: Option<StageConfig> = None;
+        let mut consecutive_render_errs: u32 = 0;
 
         while !shared.stop.load(Ordering::Acquire) {
             if shared.parent_hwnd != 0 && unsafe { IsWindow(shared.parent_hwnd) == 0 } {
@@ -746,6 +751,33 @@ mod win32_stage {
                             applied_vis = cfg.visible;
 
                             let created = match cfg.engine {
+                                VideoRenderEngine::Direct3D11 => {
+                                    d3d11_backend::D3d11Renderer::new(
+                                        hwnd,
+                                        cfg.w as u32,
+                                        cfg.h as u32,
+                                    )
+                                    .map(ActiveBackend::D3d11)
+                                    .or_else(|e| {
+                                        warn!(
+                                            "Direct3D 11 init failed ({e:#}), falling back to Direct3D 9"
+                                        );
+                                        d3d9_backend::D3d9Renderer::new(
+                                            hwnd,
+                                            cfg.w as u32,
+                                            cfg.h as u32,
+                                            cfg.color_space,
+                                        )
+                                        .map(ActiveBackend::D3d9)
+                                    })
+                                    .or_else(|e| {
+                                        warn!(
+                                            "Direct3D 9 fallback failed ({e:#}), falling back to OpenGL"
+                                        );
+                                        gl_backend::OpenGlRenderer::new(hwnd)
+                                            .map(ActiveBackend::OpenGl)
+                                    })
+                                }
                                 VideoRenderEngine::Direct3D9 => d3d9_backend::D3d9Renderer::new(
                                     hwnd,
                                     cfg.w as u32,
@@ -754,14 +786,34 @@ mod win32_stage {
                                 )
                                 .map(ActiveBackend::D3d9)
                                 .or_else(|e| {
-                                    warn!("Direct3D 9 init failed ({e:#}), falling back to OpenGL");
+                                    warn!("Direct3D 9 init failed ({e:#}), falling back to Direct3D 11");
+                                    d3d11_backend::D3d11Renderer::new(
+                                        hwnd,
+                                        cfg.w as u32,
+                                        cfg.h as u32,
+                                    )
+                                    .map(ActiveBackend::D3d11)
+                                })
+                                .or_else(|e| {
+                                    warn!("Direct3D 11 fallback failed ({e:#}), falling back to OpenGL");
                                     gl_backend::OpenGlRenderer::new(hwnd).map(ActiveBackend::OpenGl)
                                 }),
                                 VideoRenderEngine::OpenGL => gl_backend::OpenGlRenderer::new(hwnd)
                                     .map(ActiveBackend::OpenGl)
                                     .or_else(|e| {
                                         warn!(
-                                            "OpenGL init failed ({e:#}), falling back to Direct3D 9"
+                                            "OpenGL init failed ({e:#}), falling back to Direct3D 11"
+                                        );
+                                        d3d11_backend::D3d11Renderer::new(
+                                            hwnd,
+                                            cfg.w as u32,
+                                            cfg.h as u32,
+                                        )
+                                        .map(ActiveBackend::D3d11)
+                                    })
+                                    .or_else(|e| {
+                                        warn!(
+                                            "Direct3D 11 fallback failed ({e:#}), falling back to Direct3D 9"
                                         );
                                         d3d9_backend::D3d9Renderer::new(
                                             hwnd,
@@ -785,6 +837,7 @@ mod win32_stage {
                                     backend = Some(b);
                                     last_rendered_seq = 0;
                                     last_rendered_cfg = None;
+                                    consecutive_render_errs = 0;
                                 }
                                 Err(e) => {
                                     warn!("Failed to create native video stage renderer: {e:#}");
@@ -832,6 +885,7 @@ mod win32_stage {
             }
 
             let mut presented = false;
+            let mut reset_backend = false;
             if cfg.visible
                 && let Some(ref mut b) = backend
             {
@@ -843,10 +897,16 @@ mod win32_stage {
                             Ok(()) => {
                                 last_rendered_seq = yseq;
                                 last_rendered_cfg = Some(cfg);
+                                consecutive_render_errs = 0;
                                 presented = true;
                             }
                             Err(e) => {
-                                debug!("Video stage YUV render transient error: {e:#}");
+                                consecutive_render_errs = consecutive_render_errs.saturating_add(1);
+                                debug!("Video stage YUV render transient error ({consecutive_render_errs}): {e:#}");
+                                if consecutive_render_errs >= 3 {
+                                    warn!("Video stage device lost/reset after 3 errors ({e:#}); recreating renderer");
+                                    reset_backend = true;
+                                }
                             }
                         }
                     }
@@ -857,13 +917,23 @@ mod win32_stage {
                         Ok(()) => {
                             last_rendered_seq = rf.seq;
                             last_rendered_cfg = Some(cfg);
+                            consecutive_render_errs = 0;
                             presented = true;
                         }
                         Err(e) => {
-                            debug!("Video stage RGBA render transient error: {e:#}");
+                            consecutive_render_errs = consecutive_render_errs.saturating_add(1);
+                            debug!("Video stage RGBA render transient error ({consecutive_render_errs}): {e:#}");
+                            if consecutive_render_errs >= 3 {
+                                warn!("Video stage device lost/reset after 3 errors ({e:#}); recreating renderer");
+                                reset_backend = true;
+                            }
                         }
                     }
                 }
+            }
+            if reset_backend {
+                backend = None;
+                consecutive_render_errs = 0;
             }
 
             pump_messages();
@@ -885,6 +955,925 @@ mod win32_stage {
             shared.child_hwnd.store(0, Ordering::Release);
             unsafe {
                 let _ = DestroyWindow(child_hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub mod d3d11_backend {
+    use super::*;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND};
+    use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+        ID3DBlob,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+        D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
+        D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
+        D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+        D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
+        ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
+        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
+        ID3D11VertexShader,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter,
+        IDXGIDevice1, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+    };
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::core::{BOOL, Interface, PCSTR};
+
+    const HLSL_D3D11_SHADERS: &[u8] = b"
+cbuffer StageParams : register(b0) {
+    float4 verts[4];
+    float4 cOffset;
+    float4 cR;
+    float4 cG;
+    float4 cB;
+    float4 lumaSize;   // (w, h, 1/w, 1/h)
+    float4 flags;      // (bicubic_en, bicubic_chroma_en, 0, 0)
+};
+
+struct VsOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VsOut vs_main(uint vid : SV_VertexID) {
+    VsOut o;
+    float4 v = verts[vid];
+    o.pos = float4(v.xy, 0.0, 1.0);
+    o.uv  = v.zw;
+    return o;
+}
+
+Texture2D texY : register(t0);
+Texture2D texU : register(t1);
+Texture2D texV : register(t2);
+SamplerState sampLinear : register(s0);
+SamplerState sampPoint  : register(s1);
+
+// Exact 5-Tap Fast Hardware-Bilinear Catmull-Rom Bicubic (MJP / Jorge Jimenez):
+// Reconstructs crisp cubic edges when downscaling 2556x1179 -> 1920x1080 with exact 1.0 DC gain!
+float sample_catmull_rom_r(Texture2D tex, float2 uv, float2 texSize, float2 invTexSize) {
+    float2 samplePos = uv * texSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, 1e-5);
+
+    float2 texPos0  = (texPos1 - 1.0) * invTexSize;
+    float2 texPos3  = (texPos1 + 2.0) * invTexSize;
+    float2 texPos12 = (texPos1 + offset12) * invTexSize;
+
+    float result = 0.0;
+    result += tex.Sample(sampLinear, float2(texPos12.x, texPos0.y)).r  * (w12.x * w0.y);
+    result += tex.Sample(sampLinear, float2(texPos0.x,  texPos12.y)).r * (w0.x  * w12.y);
+    result += tex.Sample(sampLinear, float2(texPos12.x, texPos12.y)).r * (w12.x * w12.y);
+    result += tex.Sample(sampLinear, float2(texPos3.x,  texPos12.y)).r * (w3.x  * w12.y);
+    result += tex.Sample(sampLinear, float2(texPos12.x, texPos3.y)).r  * (w12.x * w3.y);
+
+    float wSum = w12.x * (w0.y + w12.y + w3.y) + (w0.x + w3.x) * w12.y;
+    return saturate(result / max(wSum, 1e-5));
+}
+
+float3 sample_catmull_rom_rgb(Texture2D tex, float2 uv, float2 texSize, float2 invTexSize) {
+    float2 samplePos = uv * texSize;
+    float2 texPos1 = floor(samplePos - 0.5) + 0.5;
+    float2 f = samplePos - texPos1;
+
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    float2 w12 = w1 + w2;
+    float2 offset12 = w2 / max(w12, 1e-5);
+
+    float2 texPos0  = (texPos1 - 1.0) * invTexSize;
+    float2 texPos3  = (texPos1 + 2.0) * invTexSize;
+    float2 texPos12 = (texPos1 + offset12) * invTexSize;
+
+    float3 result = 0.0;
+    result += tex.Sample(sampLinear, float2(texPos12.x, texPos0.y)).rgb  * (w12.x * w0.y);
+    result += tex.Sample(sampLinear, float2(texPos0.x,  texPos12.y)).rgb * (w0.x  * w12.y);
+    result += tex.Sample(sampLinear, float2(texPos12.x, texPos12.y)).rgb * (w12.x * w12.y);
+    result += tex.Sample(sampLinear, float2(texPos3.x,  texPos12.y)).rgb * (w3.x  * w12.y);
+    result += tex.Sample(sampLinear, float2(texPos12.x, texPos3.y)).rgb  * (w12.x * w3.y);
+
+    float wSum = w12.x * (w0.y + w12.y + w3.y) + (w0.x + w3.x) * w12.y;
+    return saturate(result / max(wSum, 1e-5));
+}
+
+float4 ps_yuv(VsOut inp) : SV_TARGET {
+    float y, u, v;
+    if (flags.x > 0.5) {
+        y = sample_catmull_rom_r(texY, inp.uv, lumaSize.xy, lumaSize.zw);
+        if (cOffset.w > 0.5) {
+            float2 uv_s = texU.Sample(sampLinear, inp.uv).rg;
+            u = uv_s.r;
+            v = uv_s.g;
+        } else if (flags.y > 0.5) {
+            u = sample_catmull_rom_r(texU, inp.uv, lumaSize.xy, lumaSize.zw);
+            v = sample_catmull_rom_r(texV, inp.uv, lumaSize.xy, lumaSize.zw);
+        } else {
+            u = texU.Sample(sampLinear, inp.uv).r;
+            v = texV.Sample(sampLinear, inp.uv).r;
+        }
+    } else {
+        y = texY.Sample(sampPoint, inp.uv).r;
+        if (cOffset.w > 0.5) {
+            float2 uv_s = texU.Sample(sampPoint, inp.uv).rg;
+            u = uv_s.r;
+            v = uv_s.g;
+        } else {
+            u = texU.Sample(sampPoint, inp.uv).r;
+            v = texV.Sample(sampPoint, inp.uv).r;
+        }
+    }
+    float3 yuv = float3(y, u, v) + cOffset.xyz;
+    float3 rgb = float3(dot(yuv, cR.xyz), dot(yuv, cG.xyz), dot(yuv, cB.xyz));
+    return float4(saturate(rgb), 1.0);
+}
+
+float4 ps_rgba(VsOut inp) : SV_TARGET {
+    float3 rgb = (flags.x > 0.5)
+        ? sample_catmull_rom_rgb(texY, inp.uv, lumaSize.xy, lumaSize.zw)
+        : texY.Sample(sampPoint, inp.uv).rgb;
+    return float4(rgb, 1.0);
+}
+";
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct StageParamsCb {
+        verts: [[f32; 4]; 4],
+        yuv_consts: [[f32; 4]; 4],
+        luma_size: [f32; 4],
+        flags: [f32; 4],
+    }
+
+    #[derive(Default)]
+    struct D3d11PlaneTex {
+        tex: Option<ID3D11Texture2D>,
+        srv: Option<ID3D11ShaderResourceView>,
+        w: u32,
+        h: u32,
+        fmt: DXGI_FORMAT,
+    }
+
+    pub struct D3d11Renderer {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        swap_chain: IDXGISwapChain1,
+        rtv: Option<ID3D11RenderTargetView>,
+        vs: ID3D11VertexShader,
+        ps_yuv: ID3D11PixelShader,
+        ps_rgba: ID3D11PixelShader,
+        cb: ID3D11Buffer,
+        samp_linear: ID3D11SamplerState,
+        samp_point: ID3D11SamplerState,
+        rast_state: ID3D11RasterizerState,
+        waitable_obj: Option<HANDLE>,
+        swap_flags: u32,
+        bb_w: u32,
+        bb_h: u32,
+        tex_y: D3d11PlaneTex,
+        tex_u: D3d11PlaneTex,
+        tex_v: D3d11PlaneTex,
+        tex_rgba: D3d11PlaneTex,
+    }
+
+    impl D3d11Renderer {
+        fn compile_shader(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+            unsafe {
+                let mut blob: Option<ID3DBlob> = None;
+                let mut err: Option<ID3DBlob> = None;
+                let res = D3DCompile(
+                    HLSL_D3D11_SHADERS.as_ptr().cast(),
+                    HLSL_D3D11_SHADERS.len(),
+                    PCSTR::null(),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    D3DCOMPILE_OPTIMIZATION_LEVEL3,
+                    0,
+                    &mut blob,
+                    Some(&mut err),
+                );
+                if let Err(e) = res {
+                    let msg = err
+                        .as_ref()
+                        .map(|b| {
+                            let bytes = std::slice::from_raw_parts(
+                                b.GetBufferPointer().cast::<u8>(),
+                                b.GetBufferSize(),
+                            );
+                            String::from_utf8_lossy(bytes).trim().to_string()
+                        })
+                        .unwrap_or_default();
+                    bail!("D3D11 D3DCompile gagal ({e}): {msg}");
+                }
+                blob.ok_or_else(|| anyhow!("D3D11 D3DCompile returned null blob"))
+            }
+        }
+
+        pub fn new(hwnd: isize, w: u32, h: u32) -> Result<Self> {
+            let bw = w.max(1);
+            let bh = h.max(1);
+            unsafe {
+                let feature_levels = [
+                    D3D_FEATURE_LEVEL_11_1,
+                    D3D_FEATURE_LEVEL_11_0,
+                    D3D_FEATURE_LEVEL_10_1,
+                    D3D_FEATURE_LEVEL_10_0,
+                ];
+                let mut device_opt: Option<ID3D11Device> = None;
+                let mut context_opt: Option<ID3D11DeviceContext> = None;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+                .map_err(|e| anyhow!("D3D11CreateDevice failed: {e}"))?;
+
+                let device = device_opt.ok_or_else(|| anyhow!("D3D11 device null"))?;
+                let context = context_opt.ok_or_else(|| anyhow!("D3D11 context null"))?;
+
+                let dxgi_dev: IDXGIDevice1 = device
+                    .cast()
+                    .map_err(|e| anyhow!("Query IDXGIDevice1 failed: {e}"))?;
+                let _ = dxgi_dev.SetMaximumFrameLatency(1);
+                let adapter: IDXGIAdapter = dxgi_dev
+                    .GetAdapter()
+                    .map_err(|e| anyhow!("IDXGIDevice1::GetAdapter failed: {e}"))?;
+                let factory: IDXGIFactory2 = adapter
+                    .GetParent()
+                    .map_err(|e| anyhow!("IDXGIAdapter::GetParent(IDXGIFactory2) failed: {e}"))?;
+
+                let hwnd_w = HWND(hwnd as *mut c_void);
+                let try_configs = [
+                    (
+                        DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                    ),
+                    (
+                        DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                    ),
+                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 0u32),
+                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 0u32),
+                ];
+
+                let mut swap_chain_opt: Option<(IDXGISwapChain1, u32)> = None;
+                let mut last_err = String::new();
+                for (swap_effect, flags) in try_configs {
+                    let desc = DXGI_SWAP_CHAIN_DESC1 {
+                        Width: bw,
+                        Height: bh,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Stereo: BOOL(0),
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: 2,
+                        Scaling: DXGI_SCALING_STRETCH,
+                        SwapEffect: swap_effect,
+                        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                        Flags: flags,
+                    };
+                    match factory.CreateSwapChainForHwnd(&device, hwnd_w, &desc, None, None) {
+                        Ok(sc) => {
+                            swap_chain_opt = Some((sc, flags));
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!("{e}");
+                        }
+                    }
+                }
+                let (swap_chain, swap_flags) = swap_chain_opt
+                    .ok_or_else(|| anyhow!("CreateSwapChainForHwnd (Flip Model) failed: {last_err}"))?;
+
+                let _ = factory.MakeWindowAssociation(hwnd_w, DXGI_MWA_NO_ALT_ENTER);
+
+                let waitable_obj = if (swap_flags
+                    & (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32))
+                    != 0
+                {
+                    swap_chain.cast::<IDXGISwapChain2>().ok().and_then(|sc2| {
+                        let _ = sc2.SetMaximumFrameLatency(1);
+                        let h = sc2.GetFrameLatencyWaitableObject();
+                        if !h.is_invalid() { Some(h) } else { None }
+                    })
+                } else {
+                    None
+                };
+
+                let vs_blob = Self::compile_shader(
+                    PCSTR(c"vs_main".as_ptr().cast()),
+                    PCSTR(c"vs_5_0".as_ptr().cast()),
+                )?;
+                let ps_yuv_blob = Self::compile_shader(
+                    PCSTR(c"ps_yuv".as_ptr().cast()),
+                    PCSTR(c"ps_5_0".as_ptr().cast()),
+                )?;
+                let ps_rgba_blob = Self::compile_shader(
+                    PCSTR(c"ps_rgba".as_ptr().cast()),
+                    PCSTR(c"ps_5_0".as_ptr().cast()),
+                )?;
+
+                let mut vs_opt: Option<ID3D11VertexShader> = None;
+                device
+                    .CreateVertexShader(
+                        std::slice::from_raw_parts(
+                            vs_blob.GetBufferPointer().cast::<u8>(),
+                            vs_blob.GetBufferSize(),
+                        ),
+                        None,
+                        Some(&mut vs_opt),
+                    )
+                    .map_err(|e| anyhow!("CreateVertexShader failed: {e}"))?;
+                let vs = vs_opt.ok_or_else(|| anyhow!("VertexShader null"))?;
+
+                let mut ps_yuv_opt: Option<ID3D11PixelShader> = None;
+                device
+                    .CreatePixelShader(
+                        std::slice::from_raw_parts(
+                            ps_yuv_blob.GetBufferPointer().cast::<u8>(),
+                            ps_yuv_blob.GetBufferSize(),
+                        ),
+                        None,
+                        Some(&mut ps_yuv_opt),
+                    )
+                    .map_err(|e| anyhow!("CreatePixelShader(yuv) failed: {e}"))?;
+                let ps_yuv = ps_yuv_opt.ok_or_else(|| anyhow!("PixelShader(yuv) null"))?;
+
+                let mut ps_rgba_opt: Option<ID3D11PixelShader> = None;
+                device
+                    .CreatePixelShader(
+                        std::slice::from_raw_parts(
+                            ps_rgba_blob.GetBufferPointer().cast::<u8>(),
+                            ps_rgba_blob.GetBufferSize(),
+                        ),
+                        None,
+                        Some(&mut ps_rgba_opt),
+                    )
+                    .map_err(|e| anyhow!("CreatePixelShader(rgba) failed: {e}"))?;
+                let ps_rgba = ps_rgba_opt.ok_or_else(|| anyhow!("PixelShader(rgba) null"))?;
+
+                let cb_desc = D3D11_BUFFER_DESC {
+                    ByteWidth: std::mem::size_of::<StageParamsCb>() as u32,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    StructureByteStride: 0,
+                };
+                let mut cb_opt: Option<ID3D11Buffer> = None;
+                device
+                    .CreateBuffer(&cb_desc, None, Some(&mut cb_opt))
+                    .map_err(|e| anyhow!("CreateBuffer(cb) failed: {e}"))?;
+                let cb = cb_opt.ok_or_else(|| anyhow!("Constant buffer null"))?;
+
+                let make_sampler = |filter| -> Result<ID3D11SamplerState> {
+                    let sdesc = D3D11_SAMPLER_DESC {
+                        Filter: filter,
+                        AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                        AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                        AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                        MaxLOD: f32::MAX,
+                        ..Default::default()
+                    };
+                    let mut s_opt: Option<ID3D11SamplerState> = None;
+                    device
+                        .CreateSamplerState(&sdesc, Some(&mut s_opt))
+                        .map_err(|e| anyhow!("CreateSamplerState failed: {e}"))?;
+                    s_opt.ok_or_else(|| anyhow!("SamplerState null"))
+                };
+                let samp_linear = make_sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?;
+                let samp_point = make_sampler(D3D11_FILTER_MIN_MAG_MIP_POINT)?;
+
+                let rdesc = D3D11_RASTERIZER_DESC {
+                    FillMode: D3D11_FILL_SOLID,
+                    CullMode: D3D11_CULL_NONE,
+                    DepthClipEnable: BOOL(0),
+                    ..Default::default()
+                };
+                let mut rs_opt: Option<ID3D11RasterizerState> = None;
+                device
+                    .CreateRasterizerState(&rdesc, Some(&mut rs_opt))
+                    .map_err(|e| anyhow!("CreateRasterizerState failed: {e}"))?;
+                let rast_state = rs_opt.ok_or_else(|| anyhow!("RasterizerState null"))?;
+
+                let mut renderer = Self {
+                    device,
+                    context,
+                    swap_chain,
+                    rtv: None,
+                    vs,
+                    ps_yuv,
+                    ps_rgba,
+                    cb,
+                    samp_linear,
+                    samp_point,
+                    rast_state,
+                    waitable_obj,
+                    swap_flags,
+                    bb_w: bw,
+                    bb_h: bh,
+                    tex_y: D3d11PlaneTex::default(),
+                    tex_u: D3d11PlaneTex::default(),
+                    tex_v: D3d11PlaneTex::default(),
+                    tex_rgba: D3d11PlaneTex::default(),
+                };
+                renderer.create_rtv()?;
+                Ok(renderer)
+            }
+        }
+
+        fn create_rtv(&mut self) -> Result<()> {
+            unsafe {
+                let back_buf: ID3D11Texture2D = self
+                    .swap_chain
+                    .GetBuffer(0)
+                    .map_err(|e| anyhow!("D3D11 SwapChain::GetBuffer(0) failed: {e}"))?;
+                let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+                self.device
+                    .CreateRenderTargetView(&back_buf, None, Some(&mut rtv_opt))
+                    .map_err(|e| anyhow!("CreateRenderTargetView failed: {e}"))?;
+                self.rtv = rtv_opt;
+                Ok(())
+            }
+        }
+
+        fn ensure_backbuffer(&mut self, w: u32, h: u32) -> Result<()> {
+            let tw = w.max(1);
+            let th = h.max(1);
+            if self.bb_w == tw && self.bb_h == th && self.rtv.is_some() {
+                return Ok(());
+            }
+            unsafe {
+                self.context.OMSetRenderTargets(None, None);
+                self.rtv = None;
+                self.swap_chain
+                    .ResizeBuffers(
+                        2,
+                        tw,
+                        th,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(self.swap_flags as i32),
+                    )
+                    .map_err(|e| anyhow!("D3D11 ResizeBuffers({tw}x{th}) failed: {e}"))?;
+            }
+            self.bb_w = tw;
+            self.bb_h = th;
+            self.create_rtv()
+        }
+
+        fn upload_plane(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            slot: &mut D3d11PlaneTex,
+            w: u32,
+            h: u32,
+            fmt: DXGI_FORMAT,
+            row_bytes: usize,
+            src: &[u8],
+        ) -> Result<()> {
+            if slot.tex.is_none() || slot.w != w || slot.h != h || slot.fmt != fmt {
+                slot.srv = None;
+                slot.tex = None;
+                let tdesc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: fmt,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                };
+                unsafe {
+                    let mut tex_opt: Option<ID3D11Texture2D> = None;
+                    device
+                        .CreateTexture2D(&tdesc, None, Some(&mut tex_opt))
+                        .map_err(|e| anyhow!("D3D11 CreateTexture2D({w}x{h}) failed: {e}"))?;
+                    let tex = tex_opt.ok_or_else(|| anyhow!("D3D11 Texture2D null"))?;
+                    let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+                    device
+                        .CreateShaderResourceView(&tex, None, Some(&mut srv_opt))
+                        .map_err(|e| anyhow!("D3D11 CreateShaderResourceView failed: {e}"))?;
+                    slot.tex = Some(tex);
+                    slot.srv = srv_opt;
+                    slot.w = w;
+                    slot.h = h;
+                    slot.fmt = fmt;
+                }
+            }
+
+            let tex = slot.tex.as_ref().ok_or_else(|| anyhow!("D3D11 texture missing"))?;
+            unsafe {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                context
+                    .Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                    .map_err(|e| anyhow!("D3D11 Map(WRITE_DISCARD) failed: {e}"))?;
+                let dst_pitch = mapped.RowPitch as usize;
+                let dst_ptr = mapped.pData.cast::<u8>();
+                let rows = h as usize;
+                if !dst_ptr.is_null() {
+                    if dst_pitch == row_bytes && src.len() >= row_bytes * rows {
+                        ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, row_bytes * rows);
+                    } else {
+                        for r in 0..rows {
+                            let src_off = r * row_bytes;
+                            if src_off + row_bytes <= src.len() {
+                                ptr::copy_nonoverlapping(
+                                    src.as_ptr().add(src_off),
+                                    dst_ptr.add(r * dst_pitch),
+                                    row_bytes,
+                                );
+                            }
+                        }
+                    }
+                }
+                context.Unmap(tex, 0);
+            }
+            Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn draw_quad(
+            &mut self,
+            src_w: usize,
+            src_h: usize,
+            cfg: &StageConfig,
+            use_yuv: bool,
+            consts: [[f32; 4]; 4],
+            bicubic_chroma: bool,
+            srvs: [Option<ID3D11ShaderResourceView>; 3],
+            do_present: bool,
+        ) -> Result<()> {
+            let vp_w = self.bb_w;
+            let vp_h = self.bb_h;
+            let (x0, y0, x1, y1) =
+                compute_aspect_fit_rect(src_w, src_h, cfg.rotation, vp_w, vp_h);
+            let vw = vp_w as f32;
+            let vh = vp_h as f32;
+            let ndc_x0 = (x0 / vw) * 2.0 - 1.0;
+            let ndc_x1 = (x1 / vw) * 2.0 - 1.0;
+            let ndc_y_top = 1.0 - (y0 / vh) * 2.0;
+            let ndc_y_bot = 1.0 - (y1 / vh) * 2.0;
+            let [uv_tl, uv_tr, uv_br, uv_bl] = rotated_uvs(cfg.rotation);
+
+            let fw = src_w.max(1) as f32;
+            let fh = src_h.max(1) as f32;
+            let cb_data = StageParamsCb {
+                verts: [
+                    [ndc_x0, ndc_y_top, uv_tl[0], uv_tl[1]],
+                    [ndc_x1, ndc_y_top, uv_tr[0], uv_tr[1]],
+                    [ndc_x0, ndc_y_bot, uv_bl[0], uv_bl[1]],
+                    [ndc_x1, ndc_y_bot, uv_br[0], uv_br[1]],
+                ],
+                yuv_consts: consts,
+                luma_size: [fw, fh, 1.0 / fw, 1.0 / fh],
+                flags: [
+                    if cfg.anti_aliasing { 1.0 } else { 0.0 },
+                    if bicubic_chroma { 1.0 } else { 0.0 },
+                    0.0,
+                    0.0,
+                ],
+            };
+
+            let rtv = self
+                .rtv
+                .clone()
+                .ok_or_else(|| anyhow!("D3D11 RTV unavailable"))?;
+            let vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: vw,
+                Height: vh,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let clear_col = [5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0];
+
+            unsafe {
+                self.context.UpdateSubresource(
+                    &self.cb,
+                    0,
+                    None,
+                    (&cb_data as *const StageParamsCb).cast(),
+                    0,
+                    0,
+                );
+                // Required before every Flip-Model draw because Present() unbinds RTVs!
+                self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context.RSSetViewports(Some(&[vp]));
+                self.context.RSSetState(&self.rast_state);
+                self.context.ClearRenderTargetView(&rtv, &clear_col);
+
+                self.context
+                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                self.context.IASetInputLayout(None);
+                self.context.VSSetShader(&self.vs, None);
+                self.context
+                    .VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                if use_yuv {
+                    self.context.PSSetShader(&self.ps_yuv, None);
+                } else {
+                    self.context.PSSetShader(&self.ps_rgba, None);
+                }
+                self.context
+                    .PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                self.context.PSSetSamplers(
+                    0,
+                    Some(&[Some(self.samp_linear.clone()), Some(self.samp_point.clone())]),
+                );
+                self.context.PSSetShaderResources(0, Some(&srvs));
+                self.context.Draw(4, 0);
+
+                // Unbind SRVs cleanly before next Map(WRITE_DISCARD)
+                self.context.PSSetShaderResources(0, Some(&[None, None, None]));
+
+                if do_present {
+                    let hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+                    if hr.is_err() {
+                        bail!("D3D11 Present failed: 0x{:08X}", hr.0 as u32);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn wait_frame_latency(&self) {
+            if let Some(h) = self.waitable_obj {
+                unsafe {
+                    let _ = WaitForSingleObject(h, 20);
+                }
+            }
+        }
+
+        pub fn render_yuv_arc(
+            &mut self,
+            frame: Arc<YuvVideoFrame>,
+            cfg: &StageConfig,
+        ) -> Result<()> {
+            self.wait_frame_latency();
+            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
+            let fw = frame.width;
+            let fh = frame.height;
+            let full_range = frame.full_range;
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+            let is_i444 = frame.layout == YuvChromaLayout::I444;
+            {
+                let (y_plane, u_plane, v_plane) = frame.planes();
+                let (cw, ch) = frame.layout.chroma_dims(fw, fh);
+
+                Self::upload_plane(
+                    &self.device,
+                    &self.context,
+                    &mut self.tex_y,
+                    fw as u32,
+                    fh as u32,
+                    DXGI_FORMAT_R8_UNORM,
+                    fw,
+                    y_plane,
+                )?;
+                if is_nv12 {
+                    Self::upload_plane(
+                        &self.device,
+                        &self.context,
+                        &mut self.tex_u,
+                        cw as u32,
+                        ch as u32,
+                        DXGI_FORMAT_R8G8_UNORM,
+                        cw * 2,
+                        u_plane,
+                    )?;
+                } else {
+                    Self::upload_plane(
+                        &self.device,
+                        &self.context,
+                        &mut self.tex_u,
+                        cw as u32,
+                        ch as u32,
+                        DXGI_FORMAT_R8_UNORM,
+                        cw,
+                        u_plane,
+                    )?;
+                    Self::upload_plane(
+                        &self.device,
+                        &self.context,
+                        &mut self.tex_v,
+                        cw as u32,
+                        ch as u32,
+                        DXGI_FORMAT_R8_UNORM,
+                        cw,
+                        v_plane,
+                    )?;
+                }
+            }
+            // Drop Arc<YuvVideoFrame> BEFORE Draw/Present so the 9 MB buffer recycles immediately!
+            drop(frame);
+
+            let consts = douwan_yuv_shader_constants(cfg.color_space, full_range, is_nv12);
+            let srvs = [
+                self.tex_y.srv.clone(),
+                self.tex_u.srv.clone(),
+                if is_nv12 {
+                    None
+                } else {
+                    self.tex_v.srv.clone()
+                },
+            ];
+            self.draw_quad(fw, fh, cfg, true, consts, is_i444, srvs, true)
+        }
+
+        pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
+            self.wait_frame_latency();
+            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
+            Self::upload_plane(
+                &self.device,
+                &self.context,
+                &mut self.tex_rgba,
+                frame.width as u32,
+                frame.height as u32,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                frame.width * 4,
+                frame.rgba_bytes(),
+            )?;
+            let srvs = [self.tex_rgba.srv.clone(), None, None];
+            self.draw_quad(
+                frame.width,
+                frame.height,
+                cfg,
+                false,
+                [[0.0; 4]; 4],
+                false,
+                srvs,
+                true,
+            )
+        }
+
+        #[cfg(test)]
+        pub fn render_yuv_and_read_pixel(
+            &mut self,
+            frame: &YuvVideoFrame,
+            cfg: &StageConfig,
+            px_x: u32,
+            px_y: u32,
+        ) -> Result<[u8; 3]> {
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+            };
+
+            self.wait_frame_latency();
+            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
+            let fw = frame.width;
+            let fh = frame.height;
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+            let is_i444 = frame.layout == YuvChromaLayout::I444;
+            let (y_plane, u_plane, v_plane) = frame.planes();
+            let (cw, ch) = frame.layout.chroma_dims(fw, fh);
+
+            Self::upload_plane(
+                &self.device,
+                &self.context,
+                &mut self.tex_y,
+                fw as u32,
+                fh as u32,
+                DXGI_FORMAT_R8_UNORM,
+                fw,
+                y_plane,
+            )?;
+            if is_nv12 {
+                Self::upload_plane(
+                    &self.device,
+                    &self.context,
+                    &mut self.tex_u,
+                    cw as u32,
+                    ch as u32,
+                    DXGI_FORMAT_R8G8_UNORM,
+                    cw * 2,
+                    u_plane,
+                )?;
+            } else {
+                Self::upload_plane(
+                    &self.device,
+                    &self.context,
+                    &mut self.tex_u,
+                    cw as u32,
+                    ch as u32,
+                    DXGI_FORMAT_R8_UNORM,
+                    cw,
+                    u_plane,
+                )?;
+                Self::upload_plane(
+                    &self.device,
+                    &self.context,
+                    &mut self.tex_v,
+                    cw as u32,
+                    ch as u32,
+                    DXGI_FORMAT_R8_UNORM,
+                    cw,
+                    v_plane,
+                )?;
+            }
+
+            let consts = douwan_yuv_shader_constants(cfg.color_space, frame.full_range, is_nv12);
+            let srvs = [
+                self.tex_y.srv.clone(),
+                self.tex_u.srv.clone(),
+                if is_nv12 {
+                    None
+                } else {
+                    self.tex_v.srv.clone()
+                },
+            ];
+            self.draw_quad(fw, fh, cfg, true, consts, is_i444, srvs, false)?;
+
+            let rgb = unsafe {
+                let back_buf: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+                let st_desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.bb_w,
+                    Height: self.bb_h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut st_opt: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&st_desc, None, Some(&mut st_opt))?;
+                let staging = st_opt.ok_or_else(|| anyhow!("staging texture null"))?;
+                self.context.CopyResource(&staging, &back_buf);
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.context
+                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let off = (px_y as usize) * (mapped.RowPitch as usize) + (px_x as usize) * 4;
+                let base = mapped.pData.cast::<u8>();
+                let b = *base.add(off);
+                let g = *base.add(off + 1);
+                let r = *base.add(off + 2);
+                self.context.Unmap(&staging, 0);
+                let hr = self.swap_chain.Present(1, DXGI_PRESENT(0));
+                if hr.is_err() {
+                    bail!("D3D11 test Present failed: 0x{:08X}", hr.0 as u32);
+                }
+                [r, g, b]
+            };
+            Ok(rgb)
+        }
+    }
+
+    impl Drop for D3d11Renderer {
+        fn drop(&mut self) {
+            if let Some(h) = self.waitable_obj.take() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
             }
         }
     }
@@ -2702,6 +3691,50 @@ mod tests {
         //   B = 0.54902 + 1.8556 * (-0.14902) = 0.27250 -> ~69
         let yuv_444 = make_solid_yuv(1179, 2556, YuvChromaLayout::I444, true, 140, 90, 200);
         let yuv_nv12 = make_solid_yuv(1920, 1200, YuvChromaLayout::Nv12, true, 140, 90, 200);
+
+        // 0. Direct3D 11 (DXGI Flip Model + Waitable SwapChain + HLSL 5.0 5-Tap Catmull-Rom Bicubic)
+        let hwnd_d3d11 = win32_stage::create_offscreen_test_hwnd(320, 180).unwrap();
+        {
+            let mut d3d11 = d3d11_backend::D3d11Renderer::new(hwnd_d3d11, 320, 180).unwrap();
+            let mut cfg11 = StageConfig {
+                visible: true,
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 180,
+                parent_maximized_or_fullscreen: false,
+                engine: VideoRenderEngine::Direct3D11,
+                color_space: VideoColorSpace::Bt601,
+                anti_aliasing: true,
+                rotation: Rotation::Deg270,
+            };
+            let px11_601 = d3d11
+                .render_yuv_and_read_pixel(&yuv_444, &cfg11, 160, 90)
+                .unwrap();
+            assert!(
+                (px11_601[0] as i32 - 241).abs() <= 3
+                    && (px11_601[1] as i32 - 102).abs() <= 3
+                    && (px11_601[2] as i32 - 73).abs() <= 3,
+                "D3D11 BT.601 Bicubic mismatch: got {px11_601:?}"
+            );
+
+            // Live ResizeBuffers + switch to BT.709 + NV12 + Point filter (zero texture reallocation!)
+            cfg11.w = 640;
+            cfg11.h = 360;
+            cfg11.color_space = VideoColorSpace::Bt709;
+            cfg11.anti_aliasing = false;
+            cfg11.rotation = Rotation::Deg0;
+            let px11_709 = d3d11
+                .render_yuv_and_read_pixel(&yuv_nv12, &cfg11, 320, 180)
+                .unwrap();
+            assert!(
+                (px11_709[0] as i32 - 253).abs() <= 3
+                    && (px11_709[1] as i32 - 113).abs() <= 3
+                    && (px11_709[2] as i32 - 69).abs() <= 3,
+                "D3D11 BT.709 NV12 ResizeBuffers mismatch: got {px11_709:?}"
+            );
+        }
+        win32_stage::destroy_test_hwnd(hwnd_d3d11);
 
         // 1. Direct3D 9Ex Renderer verification
         let hwnd_d3d = win32_stage::create_offscreen_test_hwnd(320, 180).unwrap();

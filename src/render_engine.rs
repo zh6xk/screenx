@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -121,6 +121,9 @@ struct StageShared {
     fullscreen_toggle_req: AtomicBool,
     parent_max_or_fs: AtomicBool,
     pointer_epoch_ms: AtomicU64,
+    last_cursor_screen_x: AtomicI32,
+    last_cursor_screen_y: AtomicI32,
+    cursor_near_top: AtomicBool,
     start_instant: Instant,
     child_hwnd: AtomicIsize,
     parent_hwnd: isize,
@@ -146,6 +149,9 @@ impl VideoStageController {
             fullscreen_toggle_req: AtomicBool::new(false),
             parent_max_or_fs: AtomicBool::new(false),
             pointer_epoch_ms: AtomicU64::new(0),
+            last_cursor_screen_x: AtomicI32::new(i32::MIN),
+            last_cursor_screen_y: AtomicI32::new(i32::MIN),
+            cursor_near_top: AtomicBool::new(false),
             start_instant: Instant::now(),
             child_hwnd: AtomicIsize::new(0),
             parent_hwnd,
@@ -198,7 +204,7 @@ impl VideoStageController {
             .swap(false, Ordering::AcqRel)
     }
 
-    /// Returns `true` if the user moved the mouse over the native video child `HWND` since the last check.
+    /// Returns `true` if the user physically moved the mouse over the native video child `HWND` since the last check.
     pub fn poll_child_pointer_moved(&mut self) -> bool {
         let cur = self.shared.pointer_epoch_ms.load(Ordering::Relaxed);
         if cur != 0 && cur != self.last_seen_pointer_ms {
@@ -207,6 +213,11 @@ impl VideoStageController {
         } else {
             false
         }
+    }
+
+    /// Returns `true` when the physical cursor is within the top 48px reveal zone of the parent window.
+    pub fn is_child_cursor_near_top(&self) -> bool {
+        self.shared.cursor_near_top.load(Ordering::Relaxed)
     }
 }
 
@@ -256,7 +267,6 @@ mod win32_stage {
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
-    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
 
     const PM_REMOVE: u32 = 0x0001;
 
@@ -367,6 +377,7 @@ mod win32_stage {
         fn GetWindowLongPtrW(h_wnd: isize, n_index: c_int) -> isize;
         fn SetWindowLongPtrW(h_wnd: isize, n_index: c_int, dw_new_long: isize) -> isize;
         fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn ScreenToClient(h_wnd: isize, lp_point: *mut Point) -> i32;
         fn SetFocus(h_wnd: isize) -> isize;
         fn IsWindow(h_wnd: isize) -> i32;
@@ -499,12 +510,47 @@ mod win32_stage {
             }
             WM_MOUSEMOVE => {
                 if let Some(shared) = shared_opt {
-                    let ms = shared.start_instant.elapsed().as_millis() as u64 + 1;
-                    let prev = shared.pointer_epoch_ms.swap(ms, Ordering::Relaxed);
-                    let y_in_child = ((l_param >> 16) as i16) as i32;
-                    // Wake egui if user reaches top edge in fullscreen or after >120ms idle
-                    if y_in_child <= 20 || ms.saturating_sub(prev) >= 120 {
-                        shared.frames.request_repaint();
+                    let mut screen_pt = Point::default();
+                    if unsafe { GetCursorPos(&mut screen_pt) != 0 } {
+                        // Compute top-edge reveal zone relative to `parent_hwnd` (100% invariant to
+                        // `child_hwnd` SetWindowPos shifts, so moving `child_hwnd` can NEVER oscillate!).
+                        let mut near_top_now = false;
+                        if shared.parent_hwnd != 0 {
+                            let mut parent_pt = screen_pt;
+                            if unsafe { ScreenToClient(shared.parent_hwnd, &mut parent_pt) != 0 } {
+                                let was_near = shared.cursor_near_top.load(Ordering::Relaxed);
+                                let thresh = if was_near { 52 } else { 14 };
+                                near_top_now = parent_pt.y >= 0 && parent_pt.y <= thresh;
+                            }
+                        }
+                        let prev_near =
+                            shared.cursor_near_top.swap(near_top_now, Ordering::Relaxed);
+                        if near_top_now != prev_near {
+                            shared.frames.request_repaint();
+                        }
+
+                        let prev_x = shared.last_cursor_screen_x.load(Ordering::Relaxed);
+                        let prev_y = shared.last_cursor_screen_y.load(Ordering::Relaxed);
+                        let physically_moved = prev_x == i32::MIN
+                            || (screen_pt.x - prev_x).abs() >= 3
+                            || (screen_pt.y - prev_y).abs() >= 3;
+
+                        // Ignore synthetic WM_MOUSEMOVE generated by SetWindowPos when `child_hwnd`
+                        // moves under a stationary cursor!
+                        if physically_moved {
+                            shared
+                                .last_cursor_screen_x
+                                .store(screen_pt.x, Ordering::Relaxed);
+                            shared
+                                .last_cursor_screen_y
+                                .store(screen_pt.y, Ordering::Relaxed);
+
+                            let ms = shared.start_instant.elapsed().as_millis() as u64 + 1;
+                            let prev_ms = shared.pointer_epoch_ms.swap(ms, Ordering::Relaxed);
+                            if near_top_now || ms.saturating_sub(prev_ms) >= 150 {
+                                shared.frames.request_repaint();
+                            }
+                        }
                     }
                 }
                 0
@@ -660,7 +706,19 @@ mod win32_stage {
             }
             pump_messages();
 
-            let cfg = *shared.config.lock();
+            let mut cfg = *shared.config.lock();
+            if shared.parent_hwnd != 0 {
+                let mut pr = Rect::default();
+                if unsafe { GetClientRect(shared.parent_hwnd, &mut pr) != 0 }
+                    && pr.right > 0
+                    && pr.bottom > 0
+                {
+                    cfg.x = cfg.x.clamp(0, (pr.right - 1).max(0));
+                    cfg.y = cfg.y.clamp(0, (pr.bottom - 1).max(0));
+                    cfg.w = cfg.w.clamp(1, (pr.right - cfg.x).max(1));
+                    cfg.h = cfg.h.clamp(1, (pr.bottom - cfg.y).max(1));
+                }
+            }
 
             // If Render Engine changed (Direct3D 9 <-> OpenGL), recreate a clean child HWND
             // because Win32 SetPixelFormat can only be set once per HWND lifecycle.
@@ -752,9 +810,10 @@ mod win32_stage {
                             cfg.y,
                             cfg.w,
                             cfg.h,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
+                    pump_messages();
                     applied_rect = target_rect;
                 }
                 if cfg.visible != applied_vis {

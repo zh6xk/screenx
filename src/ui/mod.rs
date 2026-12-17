@@ -262,6 +262,7 @@ impl ScreenXApp {
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.is_fullscreen = !self.is_fullscreen;
+        self.effects_dirty = true;
         ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
         self.last_pointer_move = Instant::now();
     }
@@ -1121,31 +1122,35 @@ impl ScreenXApp {
     ) {
         let full_rect = ui.available_rect_before_wrap();
 
-        // Pure OLED black backdrop behind the mirrored device screen
-        ui.painter()
-            .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(5, 7, 10));
-
         let has_frame = self.frames.has_any_frame();
         let ocr_overlay_active = self.drawer == ActiveDrawer::Ocr
             && self.ocr_show_overlay
             && self.ocr_result.is_some();
+        let use_native_stage = has_frame && !ocr_overlay_active && self.video_stage.is_some();
+
+        // Only fill the entire parent DX12 surface when the child Direct3D 9 / OpenGL HWND is NOT covering stage_rect
+        if !use_native_stage {
+            ui.painter()
+                .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(5, 7, 10));
+        }
 
         let pointer_opt = ctx.input(|i| i.pointer.hover_pos());
-        let near_top = pointer_opt.is_some_and(|p| p.y <= full_rect.top() + 44.0);
-        let recently_moved = self.last_pointer_move.elapsed() < Duration::from_millis(1600);
+        let child_near_top = self
+            .video_stage
+            .as_ref()
+            .is_some_and(|vs| vs.is_child_cursor_near_top());
+        let near_top =
+            child_near_top || pointer_opt.is_some_and(|p| p.y <= full_rect.top() + 48.0);
 
-        // In Windowed/Maximized mode, keep the docked top bar always visible like DouWan;
-        // in F11 Fullscreen, auto-hide the top bar for 100% edge-to-edge screen coverage!
+        // In Windowed/Maximized mode, keep the docked top bar steadily visible like DouWan;
+        // in F11 Fullscreen, keep the video 100% stationary edge-to-edge and only reveal the top bar
+        // when the cursor moves up to the top edge (or a drawer/toast is open) — zero 1.6s bounce!
         let show_top_bar = !self.is_fullscreen
             || !has_frame
             || near_top
-            || recently_moved
             || self.drawer != ActiveDrawer::None
             || self.toast.is_some();
 
-        if self.is_fullscreen && recently_moved {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
         if self.recorder.is_some() || self.rec_saving {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -1518,7 +1523,6 @@ impl ScreenXApp {
             ),
         );
 
-        let use_native_stage = has_frame && !ocr_overlay_active && self.video_stage.is_some();
         let ppp = ctx.pixels_per_point();
         let px_x = (stage_rect.min.x * ppp).round() as i32;
         let px_y = (stage_rect.min.y * ppp).round() as i32;
@@ -1703,6 +1707,7 @@ impl eframe::App for ScreenXApp {
                 frame,
                 self.settings.glass_style,
                 self.settings.dark_mode,
+                self.is_maximized || self.is_fullscreen,
             );
             self.effects_applied = true;
             self.effects_dirty = false;

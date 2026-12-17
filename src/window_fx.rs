@@ -3,20 +3,30 @@ use crate::state::GlassStyle;
 /// Apply Windows 10/11 frosted glass (Acrylic / Mica), DWM rounded corners,
 /// and DWM dark mode titlebar hints to the native `eframe` window.
 #[cfg(windows)]
-pub fn apply_window_effects(frame: &eframe::Frame, style: GlassStyle, dark_mode: bool) {
+pub fn apply_window_effects(
+    frame: &eframe::Frame,
+    style: GlassStyle,
+    dark_mode: bool,
+    maximized_or_fullscreen: bool,
+) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-        DwmSetWindowAttribute,
+        DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND, DwmSetWindowAttribute,
     };
     use window_vibrancy::{apply_acrylic, apply_mica, clear_acrylic, clear_mica};
 
-    // 1. Apply DWM rounded corners & dark mode preference
+    // 1. Apply DWM rounded corners (windowed only; square corners when maximized/fullscreen
+    //    so Windows 11 DWM never shifts the frameless client rect by +1px vertically!)
     if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(frame) {
         if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
             let hwnd = HWND(win32.hwnd.get() as *mut std::ffi::c_void);
             unsafe {
-                let corner = DWMWCP_ROUND;
+                let corner = if maximized_or_fullscreen {
+                    DWMWCP_DONOTROUND
+                } else {
+                    DWMWCP_ROUND
+                };
                 let _ = DwmSetWindowAttribute(
                     hwnd,
                     DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -64,7 +74,13 @@ pub fn apply_window_effects(frame: &eframe::Frame, style: GlassStyle, dark_mode:
 }
 
 #[cfg(not(windows))]
-pub fn apply_window_effects(_frame: &eframe::Frame, _style: GlassStyle, _dark_mode: bool) {}
+pub fn apply_window_effects(
+    _frame: &eframe::Frame,
+    _style: GlassStyle,
+    _dark_mode: bool,
+    _maximized_or_fullscreen: bool,
+) {
+}
 
 /// Gently asks the Windows kernel memory manager to reclaim transient working-set pages
 /// (such as one-time font parsing, shader compilation, or freed video buffers) without

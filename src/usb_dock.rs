@@ -4920,11 +4920,15 @@ fn handle_dock_frame(
                                 st.stevenote_active,
                                 Arc::clone(&st.matte_cfg),
                             )?);
+                            emit_params_now = true;
                         }
 
                         if let Some(raw_nalus) = sbuf.sample_data {
                             let is_hevc = st.current_video_dims.0 == CODEC_HVC1
                                 || st.current_video_dims.0 == CODEC_HEV1;
+                            // Only prepend `fdsc` parameter sets on initial decoder configuration (`emit_params_now`)!
+                            // Re-prepending older `fdsc` SPS/PPS onto subsequent IDRs overwrites newer in-band
+                            // PPS updates across in-flight frame-threaded workers and causes periodic GOP glitches.
                             let (mut annex_b, has_idr) =
                                 if emit_params_now && !st.cached_param_sets.is_empty() {
                                     let (body, idr) = length_prefixed_to_annex_b_with_idr(
@@ -4943,7 +4947,7 @@ fn handle_dock_frame(
                                     length_prefixed_to_annex_b_with_idr(
                                         raw_nalus,
                                         st.nal_len_size,
-                                        &st.cached_param_sets,
+                                        &[],
                                         is_hevc,
                                     )
                                 };

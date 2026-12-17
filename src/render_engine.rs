@@ -1175,7 +1175,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
         ) -> Result<*mut c_void> {
             let mut blob: *mut c_void = ptr::null_mut();
             let mut err_blob: *mut c_void = ptr::null_mut();
-            let hr = unsafe {
+            let mut hr = unsafe {
                 d3d_compile(
                     hlsl.as_ptr().cast(),
                     hlsl.len(),
@@ -1183,7 +1183,7 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                     ptr::null(),
                     ptr::null(),
                     c"main".as_ptr().cast(),
-                    c"ps_2_0".as_ptr().cast(),
+                    c"ps_3_0".as_ptr().cast(),
                     0,
                     0,
                     &mut blob,
@@ -1194,7 +1194,27 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                 com_release(&mut err_blob);
             }
             if hr < 0 || blob.is_null() {
-                bail!("D3DCompile ps_2_0 failed: 0x{:08X}", hr as u32);
+                hr = unsafe {
+                    d3d_compile(
+                        hlsl.as_ptr().cast(),
+                        hlsl.len(),
+                        c"screenx_ps".as_ptr().cast(),
+                        ptr::null(),
+                        ptr::null(),
+                        c"main".as_ptr().cast(),
+                        c"ps_2_0".as_ptr().cast(),
+                        0,
+                        0,
+                        &mut blob,
+                        &mut err_blob,
+                    )
+                };
+                unsafe {
+                    com_release(&mut err_blob);
+                }
+            }
+            if hr < 0 || blob.is_null() {
+                bail!("D3DCompile ps_3_0/ps_2_0 failed: 0x{:08X}", hr as u32);
             }
 
             type FnGetBufferPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;

@@ -4765,14 +4765,11 @@ fn handle_dock_frame(
             let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
             match sub_magic {
                 ASYN_FEED => {
-                    // Credit-paced 60Hz VSync request:
-                    // - When <= 2 frames are currently decoding (99.9% steady state), send ASYN_NEED
-                    //   immediately in 0.01ms so iOS FigScreenCapture never misses a 16.67ms VSync.
-                    // - If a huge keyframe or OS scheduling spike temporarily queues > 2 frames, hold
-                    //   ASYN_NEED until `in_flight <= 1` so iOS pauses encoding cleanly on the phone
-                    //   without ever dropping an H.264 P-frame or breaking the GOP reference chain!
+                    // Send ASYN_NEED immediately in 0.01ms whenever `in_flight <= 12` so iOS FigScreenCapture
+                    // NEVER detects late consumption (`ConsumedAtLeast16msLate` -> `QualityOfServiceDegraded`
+                    // bitrate drop during motion!), while still preventing unbounded queue growth (>12 frames).
                     let cur_in_flight = st.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
-                    if cur_in_flight <= 2 {
+                    if cur_in_flight <= 12 {
                         st.deferred_need_since = None;
                         if let Some(need) = st.need_msg {
                             let _ = write_pkt(&need);

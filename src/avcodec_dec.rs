@@ -376,19 +376,16 @@ impl RawDecoderCtx {
             }
             if let Some(opt_set) = api.av_opt_set {
                 let _ = opt_set(ctx.cast(), c"flags".as_ptr(), c"+low_delay".as_ptr(), 0);
-                let _ = opt_set(ctx.cast(), c"flags2".as_ptr(), c"+fast".as_ptr(), 0);
             } else if api.avcodec_major == 61 {
                 let flags_ptr = ctx.add(0x40).cast::<c_int>();
                 flags_ptr.write_unaligned(flags_ptr.read_unaligned() | AV_CODEC_FLAG_LOW_DELAY);
             }
+            // Keep 100% spec-compliant H.264 In-Loop Deblocking (`skip_loop_filter = AVDISCARD_DEFAULT = 0`)
+            // and exact 6-tap Wiener sub-pel motion compensation (no `+fast` shortcut!), matching DouWan
+            // (`0x14008FD60`) so 120-frame P-frame GOPs stay razor-sharp with zero motion block drift!
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), 8, 0);
             let _ = (api.av_opt_set_int)(ctx.cast(), c"thread_type".as_ptr(), FF_THREAD_SLICE, 0);
-            let _ = (api.av_opt_set_int)(
-                ctx.cast(),
-                c"skip_loop_filter".as_ptr(),
-                AVDISCARD_NONKEY,
-                0,
-            );
+            let _ = AVDISCARD_NONKEY;
 
             if (api.avcodec_open2)(ctx, codec, ptr::null_mut()) < 0 {
                 let mut ctx_p = ctx;
@@ -955,7 +952,46 @@ mod tests {
         assert_eq!((yf.width, yf.height), (1179, 2556));
         assert_eq!(yf.layout, YuvChromaLayout::I444);
         assert!(yf.full_range);
-        assert!(p50 < 10.0, "Expected <10ms in-process decode latency, got {p50:.2}ms");
+        assert!(p50 < 12.0, "Expected <12ms in-process decode latency, got {p50:.2}ms");
+
+        // Verify 100% bit-exact H.264 P-frame reconstruction (zero deblocking/fast-MC drift on frame #60!)
+        let mut ref_child = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "h264",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "select=eq(n\\,59)",
+                "-fps_mode",
+                "passthrough",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ref_stdin = ref_child.stdin.take().unwrap();
+        let h264_clone = h264_444.clone();
+        let writer_jh = std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = ref_stdin.write_all(&h264_clone);
+        });
+        let ref_y = ref_child.wait_with_output().unwrap().stdout;
+        let _ = writer_jh.join();
+        assert_eq!(ref_y.len(), 1179 * 2556);
+        assert_eq!(
+            &yf.planes().0[..1179 * 2556],
+            &ref_y[..],
+            "Decoded P-frame #60 must be 100% bit-exact with reference H.264 deblocking!"
+        );
     }
 
     fn split_aud_frames(raw: &[u8]) -> Vec<Vec<u8>> {

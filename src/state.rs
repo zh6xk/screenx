@@ -755,7 +755,7 @@ impl Default for DisplaySettings {
             hw_decoder: HwDecoderMode::Auto,
             render_engine: VideoRenderEngine::Direct3D9,
             color_space: VideoColorSpace::Bt601,
-            anti_aliasing: false,
+            anti_aliasing: true,
         }
     }
 }

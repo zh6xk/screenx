@@ -1895,13 +1895,6 @@ impl DockVideoSink {
         }
     }
 
-    fn in_flight_frames(&self) -> usize {
-        match self {
-            Self::Pipe { dec, .. } => dec.in_flight_frames(),
-            Self::OpenH264(_) => 0,
-        }
-    }
-
     fn push(
         &mut self,
         annex_b: Vec<u8>,
@@ -3330,7 +3323,7 @@ impl PersistentLockdownSession {
                                     }
                                 }
                             }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::time::sleep(Duration::from_millis(150)).await;
                         }
                     });
 
@@ -4274,7 +4267,6 @@ struct DockProtocolState {
     local_audio_clock: CmClock,
     device_audio_clock_ref: u64,
     need_msg: Option<[u8; 20]>,
-    need_deferred_since: Option<Instant>,
     first_audio_pts: Option<(CmTime, CmTime)>,
     last_audio_pts: Option<(CmTime, CmTime)>,
     current_video_dims: (u32, u32, u32),
@@ -4348,7 +4340,6 @@ impl DockProtocolState {
             local_audio_clock: CmClock::new(),
             device_audio_clock_ref: 0,
             need_msg: None,
-            need_deferred_since: None,
             first_audio_pts: None,
             last_audio_pts: None,
             current_video_dims: (0, 0, 0),
@@ -4397,24 +4388,6 @@ impl DockProtocolState {
     /// Releases a deferred `ASYN_NEED` credit as soon as the decoder's `in_flight` count drops
     /// below 2 (at most 1 frame decoding + 1 frame on USB wire), capping video queue lag to ~1 frame
     /// while keeping 60fps fully pipelined. Includes an 85ms watchdog so startup priming never stalls.
-    fn flush_deferred_need(
-        &mut self,
-        now: Instant,
-        write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        if let (Some(since), Some(need)) = (self.need_deferred_since, self.need_msg) {
-            let in_flight = self
-                .video_sink
-                .as_ref()
-                .map_or(0, DockVideoSink::in_flight_frames);
-            if in_flight < 2 || now.saturating_duration_since(since) >= Duration::from_millis(85) {
-                self.need_deferred_since = None;
-                write_pkt(&need)?;
-            }
-        }
-        Ok(())
-    }
-
     fn arm_startup_timers(&mut self, now: Instant) {
         // - +100ms proactive PING if iOS has not sent PING first,
         // - +1800ms fallback HPD1 if iOS waits for HPD1 before sending CWPA/AFMT.
@@ -4494,7 +4467,6 @@ impl DockProtocolState {
                 );
             }
         }
-        self.flush_deferred_need(now, write_pkt)?;
         Ok(())
     }
 
@@ -4710,6 +4682,11 @@ fn handle_dock_frame(
             let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
             match sub_magic {
                 ASYN_FEED => {
+                    // Request the next VSync frame immediately upon arrival (before parsing/copying)
+                    // so iOS FigScreenCapture always receives ASYN_NEED well ahead of its 16.67ms 60Hz VSync!
+                    if let Some(need) = st.need_msg {
+                        let _ = write_pkt(&need);
+                    }
                     st.emit_connected_if_needed(device_name, event_tx);
                     frames.record_received_bytes(data.len());
 
@@ -4803,22 +4780,6 @@ fn handle_dock_frame(
                             }
                         }
                     }
-
-                    // Credit-paced `ASYN_NEED`: request next frame immediately if < 2 frames are in-flight
-                    // (keeps 60fps 100% pipelined), or defer by a few ms until FFmpeg finishes the active frame
-                    // so multi-hundred-ms stale frame backlogs can NEVER form!
-                    if let Some(need) = st.need_msg {
-                        let in_flight = st
-                            .video_sink
-                            .as_ref()
-                            .map_or(0, DockVideoSink::in_flight_frames);
-                        if in_flight < 2 {
-                            st.need_deferred_since = None;
-                            let _ = write_pkt(&need);
-                        } else if st.need_deferred_since.is_none() {
-                            st.need_deferred_since = Some(Instant::now());
-                        }
-                    }
                 }
                 ASYN_EAT => {
                     if let Some(sbuf) = parse_cm_sample_buffer(&data[16..]) {
@@ -4850,7 +4811,6 @@ fn handle_dock_frame(
                         st.cvrp_active = false;
                         st.active_video_ref = 0;
                         st.need_msg = None;
-                        st.need_deferred_since = None;
                     }
                 }
                 ASYN_SPRP | ASYN_SRAT | ASYN_TBAS | ASYN_TJMP | ASYN_TSMU | ASYN_UCLK
@@ -4914,7 +4874,7 @@ fn drain_framed_packets(
         )?;
     }
 
-    if *rx_pos > 0 && (*rx_pos >= rx_buf.len() || *rx_pos >= 256 * 1024) {
+    if *rx_pos > 0 && (*rx_pos >= rx_buf.len() || *rx_pos >= 512 * 1024) {
         rx_buf.drain(..*rx_pos);
         *rx_pos = 0;
     }
@@ -4952,9 +4912,10 @@ fn run_dock_protocol_loop(
     input_rx: &Receiver<InputCommand>,
     stop: &AtomicBool,
 ) -> Result<()> {
-    // 8-slot async URB ring (512 KB in-flight) keeps native Retina & 120fps ProMotion bursts stall-free
+    // 8-slot x 256 KB async URB ring (2 MB in-flight) delivers full 110+ KB Native Retina 4:4:4 frames
+    // in a single URB completion without multi-URB fragmentation stalls.
     const URB_COUNT: usize = 8;
-    const URB_BUF_SIZE: usize = 64 * 1024;
+    const URB_BUF_SIZE: usize = 256 * 1024;
 
     let shared = guard
         .shared_handle
@@ -4972,7 +4933,7 @@ fn run_dock_protocol_loop(
     let loop_start = Instant::now();
     st.arm_startup_timers(loop_start);
 
-    let mut rx_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
     let mut rx_pos: usize = 0;
 
     let poll_dock_inputs = |st: &mut DockProtocolState| {
@@ -5104,7 +5065,7 @@ fn run_dock_protocol_loop(
                     }
                 }
 
-                let n = unsafe { reap_fn(contexts[slot], 3) };
+                let n = unsafe { reap_fn(contexts[slot], 2) };
                 if n > 0 {
                     consecutive_errs = 0;
                     rx_buf.extend_from_slice(&buffers[slot][..n as usize]);
@@ -5116,6 +5077,34 @@ fn run_dock_protocol_loop(
                         );
                     }
                     slot = (slot + 1) % URB_COUNT;
+
+                    // Burst-reap any additional already-completed URBs (0ms poll) so large IDR keyframes
+                    // spanning >256 KB assemble instantaneously in one pass.
+                    for _ in 1..URB_COUNT {
+                        let n_more = unsafe { reap_fn(contexts[slot], 0) };
+                        if n_more > 0 {
+                            rx_buf.extend_from_slice(&buffers[slot][..n_more as usize]);
+                            unsafe {
+                                let _ = submit_fn(
+                                    contexts[slot],
+                                    buffers[slot].as_mut_ptr(),
+                                    URB_BUF_SIZE as c_int,
+                                );
+                            }
+                            slot = (slot + 1) % URB_COUNT;
+                        } else if n_more == 0 {
+                            unsafe {
+                                let _ = submit_fn(
+                                    contexts[slot],
+                                    buffers[slot].as_mut_ptr(),
+                                    URB_BUF_SIZE as c_int,
+                                );
+                            }
+                            slot = (slot + 1) % URB_COUNT;
+                        } else {
+                            break;
+                        }
+                    }
 
                     let mut write_fn = |pkt: &[u8]| {
                         bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)

@@ -55,13 +55,13 @@ fn main() -> eframe::Result<()> {
 
     let default_setup = match eframe::egui_wgpu::WgpuSetup::without_display_handle() {
         eframe::egui_wgpu::WgpuSetup::CreateNew(mut create_new) => {
-            // Lock to native Windows DirectX 12 only so Vulkan/OpenGL ICDs are never loaded.
+            // Lock to native Windows DirectX 12 on the highest-performance GPU adapter for zero-stall 60fps Retina uploads.
             create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-            create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            create_new.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
             let base_desc_fn = create_new.device_descriptor;
             create_new.device_descriptor = Arc::new(move |adapter| {
                 let mut desc = (base_desc_fn)(adapter);
-                desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
+                desc.memory_hints = eframe::wgpu::MemoryHints::Performance;
                 desc
             });
             eframe::egui_wgpu::WgpuSetup::CreateNew(create_new)

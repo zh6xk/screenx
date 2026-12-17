@@ -69,6 +69,8 @@ pub struct FrameStore {
 #[derive(Debug, Clone, Default)]
 pub struct StreamStats {
     pub fps: f32,
+    pub fps_frames_window: u32,
+    pub fps_window_start: Option<Instant>,
     pub bitrate_mbps: f32,
     pub bytes_window: u64,
     pub bitrate_window_start: Option<Instant>,
@@ -86,7 +88,7 @@ impl FrameStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             latest: Mutex::new(None),
-            image_pool: Mutex::new(Vec::with_capacity(2)),
+            image_pool: Mutex::new(Vec::with_capacity(4)),
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
@@ -110,7 +112,7 @@ impl FrameStore {
             && let Ok(img) = Arc::try_unwrap(vf.image)
         {
             let mut pool = self.image_pool.lock();
-            if pool.len() < 2 {
+            if pool.len() < 4 {
                 pool.push(img);
             }
         }
@@ -138,15 +140,32 @@ impl FrameStore {
         let now = Instant::now();
         {
             let mut stats = self.stats.lock();
-            if let Some(prev) = stats.last_frame_time {
-                let dt = now.duration_since(prev).as_secs_f32();
-                if dt > 0.0001 && dt < 2.0 {
-                    let inst_fps = 1.0 / dt;
-                    stats.fps = if stats.fps == 0.0 {
-                        inst_fps
+            match stats.fps_window_start {
+                Some(win_start) => {
+                    let dt = now.duration_since(win_start).as_secs_f32();
+                    if dt > 2.0 {
+                        stats.fps_window_start = Some(now);
+                        stats.fps_frames_window = 0;
                     } else {
-                        stats.fps * 0.85 + inst_fps * 0.15
-                    };
+                        stats.fps_frames_window += 1;
+                        if stats.fps == 0.0 && stats.fps_frames_window >= 4 && dt > 0.01 {
+                            stats.fps = (stats.fps_frames_window as f32) / dt;
+                        }
+                        if dt >= 0.4 {
+                            let win_fps = (stats.fps_frames_window as f32) / dt;
+                            stats.fps = if stats.fps == 0.0 {
+                                win_fps
+                            } else {
+                                stats.fps * 0.35 + win_fps * 0.65
+                            };
+                            stats.fps_frames_window = 0;
+                            stats.fps_window_start = Some(now);
+                        }
+                    }
+                }
+                None => {
+                    stats.fps_window_start = Some(now);
+                    stats.fps_frames_window = 0;
                 }
             }
             stats.width = frame.width;
@@ -188,6 +207,8 @@ impl FrameStore {
         *self.auto_rot.lock() = AutoRotationState::default();
         let mut stats = self.stats.lock();
         stats.fps = 0.0;
+        stats.fps_frames_window = 0;
+        stats.fps_window_start = None;
         stats.bitrate_mbps = 0.0;
         stats.bytes_window = 0;
         stats.bitrate_window_start = None;

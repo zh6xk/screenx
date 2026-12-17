@@ -60,9 +60,9 @@ fn main() -> eframe::Result<()> {
     let default_setup = match eframe::egui_wgpu::WgpuSetup::without_display_handle() {
         eframe::egui_wgpu::WgpuSetup::CreateNew(mut create_new) => {
             // Live video renders on our dedicated native Direct3D 11 child HWND (primary iGPU).
-            // Keeping the lightweight egui chrome on LowPower + MemoryUsage avoids waking a discrete
-            // dGPU (e.g. NVIDIA RTX) and cuts ~55-75 MB of duplicate GPU driver & heap memory!
-            create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            // Using GL (with LowPower + MemoryUsage fallback) for the tiny 40px egui chrome avoids
+            // DX12 probing/loading the discrete NVIDIA RTX driver (~200 MB mapped DLLs + ~140 MB Commit RAM)!
+            create_new.instance_descriptor.backends = eframe::wgpu::Backends::GL;
             create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
             let base_desc_fn = create_new.device_descriptor;
             create_new.device_descriptor = Arc::new(move |adapter| {
@@ -79,7 +79,6 @@ fn main() -> eframe::Result<()> {
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: default_setup,
             surface: eframe::egui_wgpu::SurfaceConfig {
-                // Hardware VSync (Fifo) + opaque window matches DouWan's DWM Independent Flip pacing
                 present_mode: eframe::wgpu::PresentMode::Fifo,
                 desired_maximum_frame_latency: Some(1),
             },

@@ -5,7 +5,7 @@ edition = "2024"
 description = "Fast, ultra-lightweight native Rust iOS & iPadOS Pure USB Dock Connector screen mirroring for Windows 10 & 11"
 
 [dependencies]
-# Native GUI & GPU rendering (zero bundled fonts/WebView; uses native Windows Segoe UI + DX12)
+# Native GUI & GPU rendering (zero bundled fonts/WebView; uses native Windows Segoe UI)
 eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
 egui = { version = "0.38", default-features = false }
 window-vibrancy = "0.8"

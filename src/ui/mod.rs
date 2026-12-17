@@ -1316,16 +1316,20 @@ impl ScreenXApp {
 
                         let stats = self.frames.stats();
                         let dev_title = self.connected_name.as_deref().unwrap_or("Perangkat Apple");
-                        let info_str = if stats.fps > 0.5 && stats.width > 0 && stats.height > 0 {
+                        let (disp_w, disp_h) = match self.settings.rotation {
+                            Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
+                            Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
+                        };
+                        let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
                             if stats.bitrate_mbps > 0.1 {
                                 format!(
-                                    "{dev_title}  •  {}×{}  •  {:.0} fps  •  {:.1} Mbps",
-                                    stats.width, stats.height, stats.fps, stats.bitrate_mbps
+                                    "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {:.1} Mbps",
+                                    stats.fps, stats.bitrate_mbps
                                 )
                             } else {
                                 format!(
-                                    "{dev_title}  •  {}×{}  •  {:.0} fps",
-                                    stats.width, stats.height, stats.fps
+                                    "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps",
+                                    stats.fps
                                 )
                             }
                         } else {

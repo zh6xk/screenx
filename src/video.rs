@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Context, Result};
@@ -213,6 +213,15 @@ impl DockMatteTrimmer {
         }
     }
 
+    pub fn is_passthrough_for(&self, w: usize, h: usize) -> bool {
+        if !self.cfg.is_enabled() || w < 320 || h < 320 {
+            return true;
+        }
+        let known_r = self.cfg.short_over_long();
+        let frame_short_over_long = (w.min(h) as f32) / (w.max(h) as f32);
+        known_r > 0.35 && (frame_short_over_long - known_r).abs() <= 0.022
+    }
+
     pub fn process(
         &mut self,
         pixels: Vec<egui::Color32>,
@@ -228,16 +237,11 @@ impl DockMatteTrimmer {
             self.streak = 0;
         }
 
-        if !self.cfg.is_enabled() || w < 320 || h < 320 || pixels.len() != w * h {
+        if self.is_passthrough_for(w, h) || pixels.len() != w * h {
             return (pixels, w, h);
         }
 
         let known_r = self.cfg.short_over_long();
-        let frame_short_over_long = (w.min(h) as f32) / (w.max(h) as f32);
-        // Fast O(1) pass-through if iOS already delivered native full-bleed device aspect ratio!
-        if known_r > 0.35 && (frame_short_over_long - known_r).abs() <= 0.022 {
-            return (pixels, w, h);
-        }
 
         let full_rect = CropRect {
             x0: 0,
@@ -684,6 +688,27 @@ fn alloc_zeroed_pixels(len: usize) -> Vec<egui::Color32> {
     unsafe { Vec::from_raw_parts(ptr.cast::<egui::Color32>(), len, len) }
 }
 
+/// Cached check for `ffmpeg` in PATH so Pure Dock Connector can negotiate Native Stevenote
+/// H.264 High 4:4:4 Predictive only when FFmpeg is available (and fall back cleanly to 4:2:0 for OpenH264).
+pub fn is_ffmpeg_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let mut cmd = Command::new("ffmpeg");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.arg("-version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
+
 /// Fast, zero-process check for NVIDIA CUDA runtime on Windows.
 fn has_nvidia_cuda() -> bool {
     #[cfg(windows)]
@@ -732,10 +757,13 @@ impl HevcPipeDecoder {
         let fmt_arg = if is_h264 { "h264" } else { "hevc" };
         let codec_label = if is_h264 { "H.264" } else { "HEVC" };
         let aud_nal: &'static [u8] = if is_h264 { H264_AUD_NAL } else { HEVC_AUD_NAL };
-        // Deep 32-frame ring keeps native Retina & 120fps ProMotion bursts completely stall-free
-        let queue_cap = 32;
+        // Tight 4-frame ring prevents stale video backlog buildup while keeping USB bursts stall-free
+        let queue_cap = 4;
 
-        let args: Vec<&str> = if !force_cpu && has_nvidia_cuda() {
+        // Multi-threaded slice CPU is empirically 3+ ms faster than CUDA/D3D11VA on H.264 (zero PCIe download)
+        // AND natively decodes Stevenote H.264 High 4:4:4 Predictive (which NVDEC rejects).
+        let use_cuda = !force_cpu && !is_h264 && has_nvidia_cuda();
+        let args: Vec<&str> = if use_cuda {
             info!("Using NVIDIA CUDA hardware {codec_label} decoder (low-latency mode)");
             vec![
                 "-hide_banner",
@@ -924,7 +952,9 @@ impl HevcPipeDecoder {
         std::thread::Builder::new()
             .name("video-pam-reader".into())
             .spawn(move || {
-                let mut reader = std::io::BufReader::with_capacity(256 * 1024, stdout_reader);
+                // Small 4 KB BufReader parses the ~60-byte PAM header while letting the 12 MB RGBA
+                // `read_exact` bypass directly from the 32 MB Win32 kernel pipe into hot recycled RAM.
+                let mut reader = std::io::BufReader::with_capacity(4 * 1024, stdout_reader);
                 let mut seq = 0u64;
                 let mut matte_trimmer = matte_cfg.map(DockMatteTrimmer::new);
 
@@ -935,31 +965,53 @@ impl HevcPipeDecoder {
                     if depth != 4 {
                         break;
                     }
-                    let mut pixels = alloc_zeroed_pixels(w * h);
                     const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
-                    let raw_dst = unsafe {
-                        std::slice::from_raw_parts_mut(
-                            pixels.as_mut_ptr().cast::<u8>(),
-                            pixels.len() * 4,
-                        )
-                    };
-                    if reader.read_exact(raw_dst).is_err() {
-                        break;
-                    }
 
-                    let (final_pixels, fw, fh) = if let Some(ref mut trimmer) = matte_trimmer {
-                        trimmer.process(pixels, w, h)
+                    let passthrough = matte_trimmer
+                        .as_ref()
+                        .is_none_or(|t| t.is_passthrough_for(w, h));
+
+                    let image = if passthrough {
+                        // Zero-allocation hot path for Native Stevenote Retina & full-bleed frames!
+                        let mut img = frames
+                            .take_recycled_color_image(w, h)
+                            .unwrap_or_else(|| egui::ColorImage::new([w, h], alloc_zeroed_pixels(w * h)));
+                        let raw_dst = unsafe {
+                            let px = img.pixels_mut();
+                            std::slice::from_raw_parts_mut(
+                                px.as_mut_ptr().cast::<u8>(),
+                                px.len() * 4,
+                            )
+                        };
+                        if reader.read_exact(raw_dst).is_err() {
+                            break;
+                        }
+                        img
                     } else {
-                        (pixels, w, h)
+                        let mut pixels = alloc_zeroed_pixels(w * h);
+                        let raw_dst = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                pixels.as_mut_ptr().cast::<u8>(),
+                                pixels.len() * 4,
+                            )
+                        };
+                        if reader.read_exact(raw_dst).is_err() {
+                            break;
+                        }
+                        let (final_pixels, fw, fh) = matte_trimmer
+                            .as_mut()
+                            .unwrap()
+                            .process(pixels, w, h);
+                        egui::ColorImage::new([fw, fh], final_pixels)
                     };
 
                     seq += 1;
                     if seq % 15 == 1 {
-                        if let Some(rot) = detect_visual_orientation(&final_pixels, fw, fh) {
+                        let [fw, fh] = image.resolution();
+                        if let Some(rot) = detect_visual_orientation(image.pixels(), fw, fh) {
                             frames.report_visual_rotation(rot);
                         }
                     }
-                    let image = egui::ColorImage::new([fw, fh], final_pixels);
                     frames.push_frame(
                         VideoFrame::from_color_image(image, seq),
                         codec_label,

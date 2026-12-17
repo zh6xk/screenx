@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use cpal::{BufferSize, SampleFormat};
+use cpal::{BufferSize, SampleFormat, SupportedBufferSize};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::Sender;
 use parking_lot::Mutex;
@@ -13,6 +13,8 @@ struct PlaybackRing {
     primed: bool,
     last_l: f32,
     last_r: f32,
+    recent_pkt_samples: usize,
+    high_drift_streak: u32,
 }
 
 impl PlaybackRing {
@@ -22,6 +24,8 @@ impl PlaybackRing {
             primed: false,
             last_l: 0.0,
             last_r: 0.0,
+            recent_pkt_samples: 0,
+            high_drift_streak: 0,
         }
     }
 
@@ -53,11 +57,11 @@ impl PlaybackRing {
     }
 }
 
-/// Low-latency, glitch-free Windows WASAPI audio output player + isolated iPhone-only audio hub.
-/// - Uses WASAPI's native engine buffer period (`BufferSize::Default`, ~10 ms) across F32/I16/U16
-///   formats so USB DACs, headsets, and laptop speakers never suffer driver buffer-mismatch crackling.
-/// - Uses a 20 ms pre-roll and 60 ms drift ceiling (smoothly crossfading to 28 ms only on burst spikes)
-///   so 10 ms CoreDevice AAC-ELD packets play continuously with zero chopping and tight lip/gunshot sync.
+/// Ultra-low-latency, glitch-free Windows WASAPI audio output player + isolated iPhone-only audio hub.
+/// - Requests a crisp 10 ms WASAPI fixed buffer period when supported by the audio driver (falling back
+///   automatically to `BufferSize::Default` on drivers that require engine default sizing).
+/// - Uses an 8 ms pre-roll and packet-adaptive tight drift ceiling (~10–24 ms steady-state, smoothly
+///   crossfading out excess clock drift) so lossless 48 kHz USB LPCM (`EAT!`) plays with tight gunshot/lip sync.
 /// - Taps pure pre-mute 48 kHz stereo iPhone PCM directly to Virtual Audio (OBS/Discord) and Recorder.
 pub struct AudioPlayer {
     ring: Arc<Mutex<PlaybackRing>>,
@@ -111,100 +115,125 @@ impl AudioPlayer {
         let sample_rate = supported.sample_rate();
         let channels = (supported.channels() as usize).max(1);
         let sample_format = supported.sample_format();
-        // 20 ms pre-roll (2 x 10ms AAC-ELD packets) guarantees continuous WASAPI callback feed
-        let preroll_samples = ((sample_rate as usize * 2) * 20) / 1000;
+        // 8 ms pre-roll starts playback on the very first USB LPCM packet without extra packet delay
+        let preroll_samples = (((sample_rate as usize * 2) * 8) / 1000) & !1;
 
-        let mut stream_cfg: cpal::StreamConfig = supported.into();
-        stream_cfg.buffer_size = BufferSize::Default;
+        // Prefer a crisp 10 ms WASAPI buffer period if the device reports a supported range,
+        // automatically falling back to BufferSize::Default if the driver rejects fixed sizing.
+        let preferred_buf = match *supported.buffer_size() {
+            SupportedBufferSize::Range { min, max } => {
+                let target_10ms = (sample_rate / 100).max(128);
+                BufferSize::Fixed(target_10ms.clamp(min, max))
+            }
+            SupportedBufferSize::Unknown => BufferSize::Default,
+        };
 
-        let ring_clone = Arc::clone(&ring);
-        let muted_clone = Arc::clone(&muted);
-        let vol_clone = Arc::clone(&volume_bits);
-
-        let stream_res = match sample_format {
-            SampleFormat::I16 => device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    let is_muted = muted_clone.load(Ordering::Relaxed);
-                    let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
-                    let mut rb = ring_clone.lock();
-                    for frame in data.chunks_mut(channels) {
-                        let (l, r) = rb.pop_stereo(preroll_samples);
-                        if is_muted {
-                            frame.fill(0);
-                        } else {
-                            let sl = (l * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            let sr = (r * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            frame[0] = sl;
-                            if channels >= 2 {
-                                frame[1] = sr;
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 0;
+        let base_cfg: cpal::StreamConfig = supported.into();
+        let build_with_cfg = |cfg: cpal::StreamConfig| {
+            let ring_clone = Arc::clone(&ring);
+            let muted_clone = Arc::clone(&muted);
+            let vol_clone = Arc::clone(&volume_bits);
+            match sample_format {
+                SampleFormat::I16 => device.build_output_stream(
+                    cfg,
+                    move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                        let is_muted = muted_clone.load(Ordering::Relaxed);
+                        let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
+                        let mut rb = ring_clone.lock();
+                        for frame in data.chunks_mut(channels) {
+                            let (l, r) = rb.pop_stereo(preroll_samples);
+                            if is_muted {
+                                frame.fill(0);
+                            } else {
+                                let sl = (l * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                let sr = (r * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                frame[0] = sl;
+                                if channels >= 2 {
+                                    frame[1] = sr;
+                                }
+                                for extra in frame.iter_mut().skip(2) {
+                                    *extra = 0;
+                                }
                             }
                         }
-                    }
-                },
-                |err| warn!("Audio output stream error: {err}"),
-                None,
-            ),
-            SampleFormat::U16 => device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                    let is_muted = muted_clone.load(Ordering::Relaxed);
-                    let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
-                    let mut rb = ring_clone.lock();
-                    for frame in data.chunks_mut(channels) {
-                        let (l, r) = rb.pop_stereo(preroll_samples);
-                        if is_muted {
-                            frame.fill(32768);
-                        } else {
-                            let sl = ((l * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
-                            let sr = ((r * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
-                            frame[0] = sl;
-                            if channels >= 2 {
-                                frame[1] = sr;
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 32768;
-                            }
-                        }
-                    }
-                },
-                |err| warn!("Audio output stream error: {err}"),
-                None,
-            ),
-            _ => device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let is_muted = muted_clone.load(Ordering::Relaxed);
-                    let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
-                    let mut rb = ring_clone.lock();
-                    for frame in data.chunks_mut(channels) {
-                        let (l, r) = rb.pop_stereo(preroll_samples);
-                        if is_muted {
-                            frame.fill(0.0);
-                        } else {
-                            frame[0] = (l * vol).clamp(-1.0, 1.0);
-                            if channels >= 2 {
-                                frame[1] = (r * vol).clamp(-1.0, 1.0);
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 0.0;
+                    },
+                    |err| warn!("Audio output stream error: {err}"),
+                    None,
+                ),
+                SampleFormat::U16 => device.build_output_stream(
+                    cfg,
+                    move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                        let is_muted = muted_clone.load(Ordering::Relaxed);
+                        let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
+                        let mut rb = ring_clone.lock();
+                        for frame in data.chunks_mut(channels) {
+                            let (l, r) = rb.pop_stereo(preroll_samples);
+                            if is_muted {
+                                frame.fill(32768);
+                            } else {
+                                let sl =
+                                    ((l * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+                                let sr =
+                                    ((r * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+                                frame[0] = sl;
+                                if channels >= 2 {
+                                    frame[1] = sr;
+                                }
+                                for extra in frame.iter_mut().skip(2) {
+                                    *extra = 32768;
+                                }
                             }
                         }
-                    }
-                },
-                |err| warn!("Audio output stream error: {err}"),
-                None,
-            ),
+                    },
+                    |err| warn!("Audio output stream error: {err}"),
+                    None,
+                ),
+                _ => device.build_output_stream(
+                    cfg,
+                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        let is_muted = muted_clone.load(Ordering::Relaxed);
+                        let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
+                        let mut rb = ring_clone.lock();
+                        for frame in data.chunks_mut(channels) {
+                            let (l, r) = rb.pop_stereo(preroll_samples);
+                            if is_muted {
+                                frame.fill(0.0);
+                            } else {
+                                frame[0] = (l * vol).clamp(-1.0, 1.0);
+                                if channels >= 2 {
+                                    frame[1] = (r * vol).clamp(-1.0, 1.0);
+                                }
+                                for extra in frame.iter_mut().skip(2) {
+                                    *extra = 0.0;
+                                }
+                            }
+                        }
+                    },
+                    |err| warn!("Audio output stream error: {err}"),
+                    None,
+                ),
+            }
+        };
+
+        let mut preferred_cfg = base_cfg.clone();
+        preferred_cfg.buffer_size = preferred_buf;
+        let mut active_buf_label = format!("{preferred_buf:?}");
+        let stream_res = match build_with_cfg(preferred_cfg) {
+            Ok(s) => Ok(s),
+            Err(_) if !matches!(preferred_buf, BufferSize::Default) => {
+                active_buf_label = "Default".to_string();
+                let mut fallback_cfg = base_cfg;
+                fallback_cfg.buffer_size = BufferSize::Default;
+                build_with_cfg(fallback_cfg)
+            }
+            Err(e) => Err(e),
         };
 
         let built_stream = match stream_res {
             Ok(s) => match s.play() {
                 Ok(()) => {
                     info!(
-                        "WASAPI audio output active ({sample_rate} Hz, {channels} ch, fmt={sample_format:?})"
+                        "WASAPI audio output active ({sample_rate} Hz, {channels} ch, fmt={sample_format:?}, buf={active_buf_label})"
                     );
                     Some(s)
                 }
@@ -286,26 +315,60 @@ impl AudioPlayer {
 
     fn enqueue_wasapi(&self, samples: &[i16], src_rate: u32) {
         let out_rate = self.sample_rate.max(8_000);
-        // 60 ms ceiling -> smoothly crossfades back to 28 ms only on burst spikes (zero periodic chopping!)
-        let max_samples = (((out_rate as usize * 2) * 60) / 1000) & !1;
-        let target_samples = (((out_rate as usize * 2) * 28) / 1000) & !1;
+        let ms_samples = |ms: usize| -> usize { (((out_rate as usize * 2) * ms) / 1000) & !1 };
 
         let mut rb = self.ring.lock();
-        if src_rate == out_rate {
+        let pushed_len = if src_rate == out_rate {
             for &s in samples {
                 rb.samples.push_back(s as f32 * (1.0 / 32768.0));
             }
+            samples.len()
         } else {
             let resampled = resample_stereo_i16(samples, src_rate, out_rate);
+            let n = resampled.len();
             for s in resampled {
                 rb.samples.push_back(s as f32 * (1.0 / 32768.0));
             }
-        }
+            n
+        };
 
-        if rb.samples.len() > max_samples {
+        // Track incoming USB/AirPlay packet chunk size (e.g. 10ms AirPlay vs 21.3ms USB LPCM)
+        // so the ring never drops half a packet while staying locked to ~10-22ms total latency.
+        let clamped_pkt = pushed_len.clamp(ms_samples(4), ms_samples(48)) & !1;
+        rb.recent_pkt_samples = if rb.recent_pkt_samples == 0 || clamped_pkt >= rb.recent_pkt_samples {
+            clamped_pkt
+        } else {
+            ((rb.recent_pkt_samples * 15 + clamped_pkt) / 16) & !1
+        };
+
+        let target_samples = ((rb.recent_pkt_samples / 2) & !1).max(ms_samples(10));
+        let soft_ceiling = (target_samples + ms_samples(8)) & !1;
+        let max_samples = (rb.recent_pkt_samples + ms_samples(12))
+            .max(ms_samples(24))
+            & !1;
+
+        let should_trim = if rb.samples.len() > max_samples {
+            rb.high_drift_streak = 0;
+            true
+        } else if rb.samples.len() > soft_ceiling {
+            rb.high_drift_streak = rb.high_drift_streak.saturating_add(1);
+            if rb.high_drift_streak >= 14 {
+                rb.high_drift_streak = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            rb.high_drift_streak = 0;
+            false
+        };
+
+        if should_trim {
             let excess = rb.samples.len().saturating_sub(target_samples);
             let drop_even = excess & !1;
-            let fade_frames = 64usize.min(drop_even / 2).min((rb.samples.len() - drop_even) / 2);
+            let fade_frames = 64usize
+                .min(drop_even / 2)
+                .min((rb.samples.len() - drop_even) / 2);
             if drop_even >= 4 && fade_frames >= 4 {
                 // Smooth 64-frame stereo overlap-blend between tail of dropped region and kept audio
                 let mut tail_fade = Vec::with_capacity(fade_frames * 2);
@@ -334,6 +397,8 @@ impl AudioPlayer {
         rb.primed = false;
         rb.last_l = 0.0;
         rb.last_r = 0.0;
+        rb.recent_pkt_samples = 0;
+        rb.high_drift_streak = 0;
     }
 }
 

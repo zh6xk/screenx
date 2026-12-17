@@ -54,8 +54,11 @@ struct AutoRotationState {
 }
 
 /// Shared latest-frame slot so the UI always renders the freshest frame with zero queueing lag.
+/// Recycles `egui::ColorImage` buffers across frames so 60/120fps native Retina decoding performs
+/// zero steady-state `VirtualAlloc`/page-fault allocations.
 pub struct FrameStore {
     latest: Mutex<Option<Arc<VideoFrame>>>,
+    image_pool: Mutex<Vec<egui::ColorImage>>,
     stats: Mutex<StreamStats>,
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
@@ -83,12 +86,34 @@ impl FrameStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             latest: Mutex::new(None),
+            image_pool: Mutex::new(Vec::with_capacity(2)),
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
             recorder_tap: Mutex::new(None),
             auto_rot: Mutex::new(AutoRotationState::default()),
         })
+    }
+
+    /// Reuses a hot, already page-faulted `egui::ColorImage` of exact `[width, height]` if available,
+    /// avoiding 12+ MB per-frame `VirtualAlloc` page faults on Windows during 60/120fps native Retina capture.
+    pub fn take_recycled_color_image(&self, width: usize, height: usize) -> Option<egui::ColorImage> {
+        let mut pool = self.image_pool.lock();
+        if let Some(pos) = pool.iter().position(|img| img.resolution() == [width, height]) {
+            return Some(pool.swap_remove(pos));
+        }
+        None
+    }
+
+    fn recycle_frame(&self, old_frame: Arc<VideoFrame>) {
+        if let Ok(vf) = Arc::try_unwrap(old_frame)
+            && let Ok(img) = Arc::try_unwrap(vf.image)
+        {
+            let mut pool = self.image_pool.lock();
+            if pool.len() < 2 {
+                pool.push(img);
+            }
+        }
     }
 
     pub fn set_repaint_callback(&self, cb: impl Fn() + Send + Sync + 'static) {
@@ -143,7 +168,10 @@ impl FrameStore {
         if let Some(tx) = self.recorder_tap.lock().as_ref() {
             let _ = tx.try_send(Arc::clone(&arc_frame));
         }
-        *self.latest.lock() = Some(arc_frame);
+        let prev = self.latest.lock().replace(arc_frame);
+        if let Some(old_frame) = prev {
+            self.recycle_frame(old_frame);
+        }
 
         if let Some(cb) = self.repaint_cb.lock().as_ref() {
             cb();
@@ -156,6 +184,7 @@ impl FrameStore {
 
     pub fn clear(&self) {
         *self.latest.lock() = None;
+        self.image_pool.lock().clear();
         *self.auto_rot.lock() = AutoRotationState::default();
         let mut stats = self.stats.lock();
         stats.fps = 0.0;

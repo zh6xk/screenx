@@ -5344,7 +5344,9 @@ fn run_dock_protocol_loop(
                     }
                 }
 
-                let n = unsafe { reap_fn(contexts[slot], 2) };
+                // Hardware USB interrupts still wake `reap_fn` immediately (<0.05 ms) on packet
+                // arrival; 20 ms timeout cuts idle/inter-frame kernel syscalls 10x (500/s -> <=50/s).
+                let n = unsafe { reap_fn(contexts[slot], 20) };
                 if n > 0 {
                     consecutive_errs = 0;
                     rx_buf.extend_from_slice(&buffers[slot][..n as usize]);

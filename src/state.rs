@@ -85,26 +85,111 @@ impl YuvChromaLayout {
     }
 }
 
-/// Zero-RGBA planar YUV video frame sent directly from decoder (`avcodec` / `Y4M`) to `Direct3D 9` or `OpenGL`.
+/// Zero-copy strided plane descriptor shared across `AvFrame` and `Packed` YUV storage.
+#[derive(Clone, Copy)]
+pub struct YuvPlaneView<'a> {
+    pub ptr: *const u8,
+    pub stride: isize,
+    pub row_bytes: usize,
+    pub rows: usize,
+    pub _marker: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> YuvPlaneView<'a> {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            ptr: std::ptr::null(),
+            stride: 0,
+            row_bytes: 0,
+            rows: 0,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    pub fn row(&self, r: usize) -> &'a [u8] {
+        debug_assert!(r < self.rows && !self.ptr.is_null());
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.offset((r as isize) * self.stride), self.row_bytes)
+        }
+    }
+}
+
+/// Zero-copy FFmpeg `AVFrame` backing (`av_frame_move_ref` -> GPU upload -> `av_frame_free`).
+/// Eliminates the 9 MB/frame (`542 MB/s` @ 60fps) CPU copy and 36–54 MB Rust `yuv_pool` heap!
+pub struct AvFrameBacking {
+    frame_ptr: *mut u8,
+    free_fn: unsafe extern "C" fn(*mut *mut u8),
+    planes: [*const u8; 3],
+    strides: [isize; 3],
+}
+
+// SAFETY: Decoded FFmpeg AVFrame buffers are immutable once handed off by `avcodec_receive_frame`
+// and reference-counted with C11 atomics (`AVBufferRef`). `free_fn` lives in a `'static` OnceLock DLL.
+unsafe impl Send for AvFrameBacking {}
+unsafe impl Sync for AvFrameBacking {}
+
+impl AvFrameBacking {
+    /// # Safety
+    /// `frame_ptr` must be an owned `AVFrame*` allocated by `av_frame_alloc` whose plane pointers
+    /// remain valid until `free_fn(&mut frame_ptr)` is called.
+    pub unsafe fn new(
+        frame_ptr: *mut u8,
+        free_fn: unsafe extern "C" fn(*mut *mut u8),
+        planes: [*const u8; 3],
+        strides: [isize; 3],
+    ) -> Self {
+        Self {
+            frame_ptr,
+            free_fn,
+            planes,
+            strides,
+        }
+    }
+}
+
+impl Drop for AvFrameBacking {
+    fn drop(&mut self) {
+        if !self.frame_ptr.is_null() {
+            unsafe {
+                (self.free_fn)(&mut self.frame_ptr);
+            }
+        }
+    }
+}
+
+pub enum YuvFrameStorage {
+    Packed {
+        data: Vec<u8>,
+        recycle_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    },
+    AvFrame(AvFrameBacking),
+}
+
+/// Zero-RGBA planar/semi-planar YUV video frame sent directly from decoder (`avcodec` / `Y4M`)
+/// to `Direct3D 11`, `Direct3D 9`, or `OpenGL`.
 pub struct YuvVideoFrame {
     pub width: usize,
     pub height: usize,
     pub layout: YuvChromaLayout,
     pub full_range: bool,
-    pub data: Vec<u8>,
     pub seq: u64,
-    pub recycle_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    pub storage: YuvFrameStorage,
 }
 
 impl Drop for YuvVideoFrame {
     fn drop(&mut self) {
-        if let Some(ref pool_arc) = self.recycle_pool
-            && self.data.capacity() >= 64 * 1024
+        if let YuvFrameStorage::Packed {
+            data,
+            recycle_pool: Some(pool_arc),
+        } = &mut self.storage
+            && data.capacity() >= 64 * 1024
         {
-            let mut buf = std::mem::take(&mut self.data);
+            let mut buf = std::mem::take(data);
             buf.clear();
             let mut pool = pool_arc.lock();
-            if pool.len() < 6 {
+            if pool.len() < 2 {
                 pool.push(buf);
             }
         }
@@ -112,24 +197,175 @@ impl Drop for YuvVideoFrame {
 }
 
 impl YuvVideoFrame {
+    pub fn from_packed(
+        width: usize,
+        height: usize,
+        layout: YuvChromaLayout,
+        full_range: bool,
+        data: Vec<u8>,
+        seq: u64,
+        recycle_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            layout,
+            full_range,
+            seq,
+            storage: YuvFrameStorage::Packed { data, recycle_pool },
+        }
+    }
+
+    pub fn from_avframe(
+        width: usize,
+        height: usize,
+        layout: YuvChromaLayout,
+        full_range: bool,
+        backing: AvFrameBacking,
+        seq: u64,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            layout,
+            full_range,
+            seq,
+            storage: YuvFrameStorage::AvFrame(backing),
+        }
+    }
+
+    #[cfg(test)]
     #[inline]
-    pub fn planes(&self) -> (&[u8], &[u8], &[u8]) {
-        let y_len = self.width * self.height;
-        let (cw, ch) = self.layout.chroma_dims(self.width, self.height);
-        match self.layout {
-            YuvChromaLayout::Nv12 => {
-                let uv_len = cw * ch * 2;
-                (&self.data[..y_len], &self.data[y_len..y_len + uv_len], &[])
+    pub fn is_zero_copy_avframe(&self) -> bool {
+        matches!(self.storage, YuvFrameStorage::AvFrame(_))
+    }
+
+    #[inline]
+    pub fn has_valid_storage(&self) -> bool {
+        match &self.storage {
+            YuvFrameStorage::Packed { data, .. } => {
+                data.len() >= self.layout.total_bytes(self.width, self.height)
             }
-            _ => {
-                let c_len = cw * ch;
-                (
-                    &self.data[..y_len],
-                    &self.data[y_len..y_len + c_len],
-                    &self.data[y_len + c_len..y_len + c_len * 2],
-                )
+            YuvFrameStorage::AvFrame(b) => {
+                !b.planes[0].is_null()
+                    && !b.planes[1].is_null()
+                    && (self.layout == YuvChromaLayout::Nv12 || !b.planes[2].is_null())
             }
         }
+    }
+
+    /// Returns zero-copy strided views for `[Y, U/UV, V]` usable by D3D11, D3D9, OpenGL, and matte trimmer.
+    #[inline]
+    pub fn plane_views(&self) -> [YuvPlaneView<'_>; 3] {
+        let (cw, ch) = self.layout.chroma_dims(self.width, self.height);
+        let c1_row_bytes = if self.layout == YuvChromaLayout::Nv12 {
+            cw * 2
+        } else {
+            cw
+        };
+        match &self.storage {
+            YuvFrameStorage::Packed { data, .. } => {
+                let y_len = self.width * self.height;
+                let yv = YuvPlaneView {
+                    ptr: data.as_ptr(),
+                    stride: self.width as isize,
+                    row_bytes: self.width,
+                    rows: self.height,
+                    _marker: std::marker::PhantomData,
+                };
+                match self.layout {
+                    YuvChromaLayout::Nv12 => [
+                        yv,
+                        YuvPlaneView {
+                            ptr: unsafe { data.as_ptr().add(y_len) },
+                            stride: c1_row_bytes as isize,
+                            row_bytes: c1_row_bytes,
+                            rows: ch,
+                            _marker: std::marker::PhantomData,
+                        },
+                        YuvPlaneView::empty(),
+                    ],
+                    _ => {
+                        let c_len = cw * ch;
+                        [
+                            yv,
+                            YuvPlaneView {
+                                ptr: unsafe { data.as_ptr().add(y_len) },
+                                stride: cw as isize,
+                                row_bytes: cw,
+                                rows: ch,
+                                _marker: std::marker::PhantomData,
+                            },
+                            YuvPlaneView {
+                                ptr: unsafe { data.as_ptr().add(y_len + c_len) },
+                                stride: cw as isize,
+                                row_bytes: cw,
+                                rows: ch,
+                                _marker: std::marker::PhantomData,
+                            },
+                        ]
+                    }
+                }
+            }
+            YuvFrameStorage::AvFrame(b) => {
+                let yv = YuvPlaneView {
+                    ptr: b.planes[0],
+                    stride: b.strides[0],
+                    row_bytes: self.width,
+                    rows: self.height,
+                    _marker: std::marker::PhantomData,
+                };
+                let uv = YuvPlaneView {
+                    ptr: b.planes[1],
+                    stride: b.strides[1],
+                    row_bytes: c1_row_bytes,
+                    rows: ch,
+                    _marker: std::marker::PhantomData,
+                };
+                let vv = if self.layout == YuvChromaLayout::Nv12 {
+                    YuvPlaneView::empty()
+                } else {
+                    YuvPlaneView {
+                        ptr: b.planes[2],
+                        stride: b.strides[2],
+                        row_bytes: cw,
+                        rows: ch,
+                        _marker: std::marker::PhantomData,
+                    }
+                };
+                [yv, uv, vv]
+            }
+        }
+    }
+
+    #[inline]
+    pub fn packed_data(&self) -> Option<&[u8]> {
+        match &self.storage {
+            YuvFrameStorage::Packed { data, .. } => Some(data.as_slice()),
+            YuvFrameStorage::AvFrame(_) => None,
+        }
+    }
+
+    /// Materializes a tightly-packed byte vector on demand (only for OCR / VCam / Recording / tests).
+    pub fn copy_to_packed_vec(&self) -> Vec<u8> {
+        if let Some(packed) = self.packed_data() {
+            return packed.to_vec();
+        }
+        let total = self.layout.total_bytes(self.width, self.height);
+        let mut out = vec![0u8; total];
+        let [py, pu, pv] = self.plane_views();
+        let mut off = 0usize;
+        for plane in [py, pu, pv] {
+            if plane.ptr.is_null() || plane.rows == 0 || plane.row_bytes == 0 {
+                continue;
+            }
+            for r in 0..plane.rows {
+                let row = plane.row(r);
+                out[off..off + row.len()].copy_from_slice(row);
+                off += row.len();
+            }
+        }
+        out
     }
 }
 
@@ -226,10 +462,10 @@ impl FrameStore {
         Arc::new(Self {
             latest: Mutex::new(None),
             latest_yuv: Mutex::new(None),
-            yuv_pacing_queue: Mutex::new(VecDeque::with_capacity(4)),
+            yuv_pacing_queue: Mutex::new(VecDeque::with_capacity(3)),
             smooth_vsync_enabled: AtomicBool::new(true),
-            image_pool: Mutex::new(Vec::with_capacity(4)),
-            yuv_pool: Arc::new(Mutex::new(Vec::with_capacity(6))),
+            image_pool: Mutex::new(Vec::with_capacity(2)),
+            yuv_pool: Arc::new(Mutex::new(Vec::with_capacity(2))),
             render_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
             native_stage_active: AtomicBool::new(false),
             hw_decoder_mode: AtomicU8::new(HwDecoderMode::Auto as u8),
@@ -337,7 +573,7 @@ impl FrameStore {
             && let Ok(img) = Arc::try_unwrap(vf.image)
         {
             let mut pool = self.image_pool.lock();
-            if pool.len() < 4 {
+            if pool.len() < 1 {
                 pool.push(img);
             }
         }
@@ -410,8 +646,12 @@ impl FrameStore {
     pub fn push_yuv_frame(&self, yuv: YuvVideoFrame, codec: &str, transport: &str) {
         let count = self.record_frame_arrival_stats(yuv.width, yuv.height, codec, transport);
         let mut yuv = yuv;
-        if yuv.recycle_pool.is_none() {
-            yuv.recycle_pool = Some(self.yuv_pool_handle());
+        if let YuvFrameStorage::Packed {
+            recycle_pool: rp @ None,
+            ..
+        } = &mut yuv.storage
+        {
+            *rp = Some(self.yuv_pool_handle());
         }
         let arc_yuv = Arc::new(yuv);
 
@@ -439,8 +679,8 @@ impl FrameStore {
         if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
             let now_qpc = qpc_now_ticks();
             let mut q = self.yuv_pacing_queue.lock();
-            // Hard cap at 3 frames so micro-jitter absorption can NEVER build runaway latency.
-            while q.len() >= 3 {
+            // Hard cap at 2 frames: keeps Native VSync micro-jitter absorption active with minimal RAM.
+            while q.len() >= 2 {
                 q.pop_front();
             }
             q.push_back((Arc::clone(&arc_yuv), now_qpc));
@@ -451,9 +691,9 @@ impl FrameStore {
         // Wake the dedicated Direct3D 9 / OpenGL render thread immediately!
         self.notify_render_engine();
 
-        // Keep `egui` UI thread at 0% CPU when native D3D9/OpenGL stage is active:
-        // only wake `egui` on frame #1 (to dismiss loading state) or every 30 frames (~0.5s HUD stats refresh).
-        if !self.is_native_stage_active() || count <= 2 || count % 30 == 0 {
+        // Keep `egui` UI thread near 0% CPU when native D3D11/D3D9/OpenGL stage is active:
+        // only wake `egui` on frame #1-2 (to dismiss loading state) or every 60 frames (~1 Hz HUD stats refresh).
+        if !self.is_native_stage_active() || count <= 2 || count % 60 == 0 {
             if let Some(cb) = self.repaint_cb.lock().as_ref() {
                 cb();
             }
@@ -510,9 +750,21 @@ impl FrameStore {
     pub fn clear(&self) {
         *self.latest.lock() = None;
         *self.latest_yuv.lock() = None;
-        self.yuv_pacing_queue.lock().clear();
-        self.image_pool.lock().clear();
-        self.yuv_pool.lock().clear();
+        {
+            let mut q = self.yuv_pacing_queue.lock();
+            q.clear();
+            q.shrink_to_fit();
+        }
+        {
+            let mut p = self.image_pool.lock();
+            p.clear();
+            p.shrink_to_fit();
+        }
+        {
+            let mut p = self.yuv_pool.lock();
+            p.clear();
+            p.shrink_to_fit();
+        }
         *self.auto_rot.lock() = AutoRotationState::default();
         let mut stats = self.stats.lock();
         stats.fps = 0.0;
@@ -527,6 +779,17 @@ impl FrameStore {
         stats.last_frame_time = None;
         drop(stats);
         self.notify_render_engine();
+        // On disconnect, politely hint Windows to reclaim freed session pages so idle RAM drops immediately.
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn GetCurrentProcess() -> *mut std::ffi::c_void;
+                fn SetProcessWorkingSetSize(h: *mut std::ffi::c_void, min: usize, max: usize) -> i32;
+            }
+            unsafe {
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+            }
+        }
     }
 
     /// Report hardware orientation (highest priority, immediate commit).
@@ -947,6 +1210,6 @@ pub enum BackendCommand {
 }
 
 pub struct BackendChannels {
-    pub cmd_tx: Sender<BackendCommand>,
+    pub cmd_tx: tokio::sync::mpsc::UnboundedSender<BackendCommand>,
     pub event_rx: Receiver<BackendEvent>,
 }

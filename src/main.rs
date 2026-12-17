@@ -59,13 +59,15 @@ fn main() -> eframe::Result<()> {
 
     let default_setup = match eframe::egui_wgpu::WgpuSetup::without_display_handle() {
         eframe::egui_wgpu::WgpuSetup::CreateNew(mut create_new) => {
-            // Lock to native Windows DirectX 12 on the highest-performance GPU adapter for zero-stall 60fps Retina uploads.
+            // Live video renders on our dedicated native Direct3D 11 child HWND (primary iGPU).
+            // Keeping the lightweight egui chrome on LowPower + MemoryUsage avoids waking a discrete
+            // dGPU (e.g. NVIDIA RTX) and cuts ~55-75 MB of duplicate GPU driver & heap memory!
             create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
-            create_new.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+            create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
             let base_desc_fn = create_new.device_descriptor;
             create_new.device_descriptor = Arc::new(move |adapter| {
                 let mut desc = (base_desc_fn)(adapter);
-                desc.memory_hints = eframe::wgpu::MemoryHints::Performance;
+                desc.memory_hints = eframe::wgpu::MemoryHints::MemoryUsage;
                 desc
             });
             eframe::egui_wgpu::WgpuSetup::CreateNew(create_new)

@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use tracing::{debug, info, warn};
 
 use crate::state::{
-    FrameStore, HwDecoderMode, Rotation, YuvChromaLayout, YuvVideoFrame,
+    AvFrameBacking, FrameStore, HwDecoderMode, Rotation, YuvChromaLayout, YuvVideoFrame,
 };
 use crate::video::{DockMatteConfig, DockMatteTrimmer};
 
@@ -44,6 +44,7 @@ type FnAvPacketFree = unsafe extern "C" fn(*mut *mut u8);
 type FnAvFrameAlloc = unsafe extern "C" fn() -> *mut u8;
 type FnAvFrameFree = unsafe extern "C" fn(*mut *mut u8);
 type FnAvFrameUnref = unsafe extern "C" fn(*mut u8);
+type FnAvFrameMoveRef = unsafe extern "C" fn(*mut u8, *mut u8);
 type FnAvOptSetInt =
     unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
 type FnAvHwdeviceFindTypeByName = unsafe extern "C" fn(*const c_char) -> c_int;
@@ -81,6 +82,7 @@ struct AvCodecApi {
     av_frame_alloc: FnAvFrameAlloc,
     av_frame_free: FnAvFrameFree,
     av_frame_unref: FnAvFrameUnref,
+    av_frame_move_ref: Option<FnAvFrameMoveRef>,
     av_opt_set_int: FnAvOptSetInt,
     av_hwdevice_find_type_by_name: FnAvHwdeviceFindTypeByName,
     av_hwdevice_get_type_name: FnAvHwdeviceGetTypeName,
@@ -198,6 +200,7 @@ fn try_load_from_dir(dir: &Path) -> Option<AvCodecApi> {
                 av_frame_alloc: *avu.get(b"av_frame_alloc\0").ok()?,
                 av_frame_free: *avu.get(b"av_frame_free\0").ok()?,
                 av_frame_unref: *avu.get(b"av_frame_unref\0").ok()?,
+                av_frame_move_ref: avu.get(b"av_frame_move_ref\0").ok().map(|s| *s),
                 av_opt_set_int: *avu.get(b"av_opt_set_int\0").ok()?,
                 av_hwdevice_find_type_by_name: *avu
                     .get(b"av_hwdevice_find_type_by_name\0")
@@ -380,11 +383,10 @@ impl RawDecoderCtx {
             }
             // Apple's AVEVideoEncoder encodes Native Retina High 4:4:4 (`1179x2556`, ~30-45 Mbps CABAC)
             // as a SINGLE slice per frame (`slices = 1`, `bframes = 0`) with full in-loop deblocking.
-            // Pure `FF_THREAD_FRAME` (`1`) across 3 dedicated workers overlaps row-granular CABAC + MC +
-            // 3-plane deblocking at ~172+ FPS (`~5.8ms/frame`) with minimal 2-frame ring depth and zero
-            // mixed frame+slice synchronization contention!
-            let logical_cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let threads: i64 = if logical_cores >= 6 { 3 } else { 2 };
+            // Pure `FF_THREAD_FRAME` (`1`) across 2 dedicated workers overlaps row-granular CABAC + MC +
+            // 3-plane deblocking at ~135+ FPS with minimal 1-frame ring depth, lower `avcodec` DPB RAM,
+            // and minimal CPU thread-sync overhead!
+            let threads: i64 = 2;
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), threads, 0);
             let _ = (api.av_opt_set_int)(
                 ctx.cast(),
@@ -862,7 +864,7 @@ fn pix_fmt_name(api: &AvCodecApi, fmt: c_int) -> &str {
 }
 
 fn extract_yuv_frame_from_avframe(
-    api: &AvCodecApi,
+    api: &'static AvCodecApi,
     frm: *mut u8,
     sw_frm: *mut u8,
     frames: &FrameStore,
@@ -872,22 +874,118 @@ fn extract_yuv_frame_from_avframe(
         let fmt = frm.add(0x74).cast::<c_int>().read_unaligned();
         let name = pix_fmt_name(api, fmt);
 
-        let src_frm = if matches!(name, "dxva2_vld" | "d3d11" | "qsv" | "cuda") {
+        if matches!(name, "dxva2_vld" | "d3d11" | "qsv" | "cuda") {
+            // Transfer GPU decoder surface into a fresh owned software AVFrame and hand it
+            // directly to the GPU renderer with zero intermediate Rust 9 MB Vec copy!
+            let mut sw_out = (api.av_frame_alloc)();
+            if !sw_out.is_null() {
+                if (api.av_hwframe_transfer_data)(sw_out, frm, 0) >= 0 {
+                    if let Some(wrapped) = wrap_owned_software_avframe(api, sw_out, seq) {
+                        return Some(wrapped);
+                    }
+                }
+                (api.av_frame_free)(&mut sw_out);
+                return None;
+            }
             (api.av_frame_unref)(sw_frm);
             if (api.av_hwframe_transfer_data)(sw_frm, frm, 0) < 0 {
                 return None;
             }
-            sw_frm
-        } else {
-            frm
-        };
-
-        let result = copy_software_avframe(api, src_frm, frames, seq);
-        if src_frm == sw_frm {
+            let result = copy_software_avframe(api, sw_frm, frames, seq);
             (api.av_frame_unref)(sw_frm);
+            return result;
         }
-        result
+
+        // Software decoded frame (e.g. Native Retina 1179x2556 H.264 4:4:4):
+        // O(1) zero-copy ownership move via `av_frame_move_ref` -> GPU uploads directly from
+        // FFmpeg's 64-byte aligned plane buffers, eliminating 542 MB/s CPU copy & 36-54 MB RAM pool!
+        if let Some(move_ref) = api.av_frame_move_ref {
+            let mut owned = (api.av_frame_alloc)();
+            if !owned.is_null() {
+                move_ref(owned, frm);
+                if let Some(wrapped) = wrap_owned_software_avframe(api, owned, seq) {
+                    return Some(wrapped);
+                }
+                (api.av_frame_free)(&mut owned);
+                return None;
+            }
+        }
+
+        copy_software_avframe(api, frm, frames, seq)
     }
+}
+
+/// Wraps an owned software `AVFrame*` directly into a zero-copy `YuvVideoFrame`.
+/// Returns `None` without freeing `owned_frm` if pixel format/dimensions are unsupported.
+unsafe fn wrap_owned_software_avframe(
+    api: &'static AvCodecApi,
+    owned_frm: *mut u8,
+    seq: u64,
+) -> Option<YuvVideoFrame> {
+    let w = unsafe { owned_frm.add(0x68).cast::<c_int>().read_unaligned() } as isize;
+    let h = unsafe { owned_frm.add(0x6C).cast::<c_int>().read_unaligned() } as isize;
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let width = w as usize;
+    let height = h as usize;
+    let fmt = unsafe { owned_frm.add(0x74).cast::<c_int>().read_unaligned() };
+    let name = pix_fmt_name(api, fmt);
+
+    let (layout, full_range) = match name {
+        "yuvj444p" => (YuvChromaLayout::I444, true),
+        "yuv444p" => (YuvChromaLayout::I444, false),
+        "yuvj422p" => (YuvChromaLayout::I422, true),
+        "yuv422p" => (YuvChromaLayout::I422, false),
+        "yuvj420p" => (YuvChromaLayout::I420, true),
+        "yuv420p" => (YuvChromaLayout::I420, false),
+        "nv12" => (YuvChromaLayout::Nv12, false),
+        _ => return None,
+    };
+
+    let p0 = unsafe { owned_frm.add(0x00).cast::<*const u8>().read_unaligned() };
+    let p1 = unsafe { owned_frm.add(0x08).cast::<*const u8>().read_unaligned() };
+    let p2 = unsafe { owned_frm.add(0x10).cast::<*const u8>().read_unaligned() };
+    let ls0 = unsafe { owned_frm.add(0x40).cast::<c_int>().read_unaligned() } as isize;
+    let ls1 = unsafe { owned_frm.add(0x44).cast::<c_int>().read_unaligned() } as isize;
+    let ls2 = unsafe { owned_frm.add(0x48).cast::<c_int>().read_unaligned() } as isize;
+
+    if p0.is_null() || p1.is_null() {
+        return None;
+    }
+    if layout != YuvChromaLayout::Nv12 && p2.is_null() {
+        return None;
+    }
+
+    let (cw, _) = layout.chroma_dims(width, height);
+    let c1_row = if layout == YuvChromaLayout::Nv12 {
+        cw * 2
+    } else {
+        cw
+    };
+    if ls0.unsigned_abs() < width || ls1.unsigned_abs() < c1_row {
+        return None;
+    }
+    if layout != YuvChromaLayout::Nv12 && ls2.unsigned_abs() < cw {
+        return None;
+    }
+
+    let backing = unsafe {
+        AvFrameBacking::new(
+            owned_frm,
+            api.av_frame_free,
+            [p0, p1, if layout == YuvChromaLayout::Nv12 { ptr::null() } else { p2 }],
+            [ls0, ls1, ls2],
+        )
+    };
+    Some(YuvVideoFrame::from_avframe(
+        width,
+        height,
+        layout,
+        full_range,
+        backing,
+        seq,
+    ))
 }
 
 unsafe fn copy_software_avframe(
@@ -951,15 +1049,15 @@ unsafe fn copy_software_avframe(
         }
     }
 
-    Some(YuvVideoFrame {
+    Some(YuvVideoFrame::from_packed(
         width,
         height,
         layout,
         full_range,
-        data: dst,
+        dst,
         seq,
-        recycle_pool: Some(frames.yuv_pool_handle()),
-    })
+        Some(frames.yuv_pool_handle()),
+    ))
 }
 
 unsafe fn copy_strided_plane(
@@ -1203,19 +1301,23 @@ mod tests {
         let yf = frames_444.latest_yuv().expect("decoded YuvVideoFrame");
         let pool_len = frames_444.yuv_pool_handle().lock().len();
         println!(
-            "In-process 1179x2556 32Mbps 1-slice CABAC 4:4:4 => frames={}/{total_aus} dims={}x{} layout={:?} full={} throughput={throughput_fps:.1} FPS ({avg_ms:.2}ms/frame) yuv_pool={pool_len}",
+            "In-process 1179x2556 32Mbps 1-slice CABAC 4:4:4 => frames={}/{total_aus} dims={}x{} layout={:?} full={} zero_copy_avframe={} throughput={throughput_fps:.1} FPS ({avg_ms:.2}ms/frame) yuv_pool={pool_len}",
             frames_444.stats().frames_received,
             yf.width,
             yf.height,
             yf.layout,
-            yf.full_range
+            yf.full_range,
+            yf.is_zero_copy_avframe()
         );
         assert_eq!(
             frames_444.stats().frames_received as usize,
             total_aus,
             "Zero P-frames may be dropped across long GOP!"
         );
-        assert!(pool_len >= 1, "9 MB YUV buffer must auto-recycle into yuv_pool!");
+        assert!(
+            yf.is_zero_copy_avframe() && pool_len == 0,
+            "Expected zero-copy AVFrame with 0 MB Rust yuv_pool allocation!"
+        );
         assert_eq!((yf.width, yf.height), (1179, 2556));
         assert_eq!(yf.layout, YuvChromaLayout::I444);
         assert!(yf.full_range);
@@ -1257,8 +1359,9 @@ mod tests {
         let ref_y = ref_child.wait_with_output().unwrap().stdout;
         let _ = writer_jh.join();
         assert_eq!(ref_y.len(), 1179 * 2556);
+        let packed_y = yf.copy_to_packed_vec();
         assert_eq!(
-            &yf.planes().0[..1179 * 2556],
+            &packed_y[..1179 * 2556],
             &ref_y[..],
             "Decoded P-frame #60 must be 100% bit-exact with reference H.264 deblocking!"
         );

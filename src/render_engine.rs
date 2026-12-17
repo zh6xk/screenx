@@ -1004,7 +1004,7 @@ mod win32_stage {
         unsafe {
             let _ = SetThreadPriority(GetCurrentThread(), 1);
         }
-        let _mmcss_guard = MmcssAndTimerGuard::enter();
+        let mut mmcss_guard: Option<MmcssAndTimerGuard> = None;
         let qpc_freq = qpc_frequency();
         let hi_res_sleeper = HiResSleeper::new(qpc_freq);
         let mut vsync_pacer = NativeVSyncPacer::new(qpc_freq);
@@ -1027,6 +1027,14 @@ mod win32_stage {
             pump_messages();
 
             let mut cfg = *shared.config.lock();
+            // Only hold Windows MMCSS ("Games") & 1 ms timer resolution while actively mirroring!
+            if cfg.visible {
+                if mmcss_guard.is_none() {
+                    mmcss_guard = Some(MmcssAndTimerGuard::enter());
+                }
+            } else if mmcss_guard.is_some() {
+                mmcss_guard = None;
+            }
             if shared.parent_hwnd != 0 {
                 let mut pr = Rect::default();
                 if unsafe { GetClientRect(shared.parent_hwnd, &mut pr) != 0 }
@@ -1298,7 +1306,8 @@ mod win32_stage {
                 let (lock, cv) = &*wake;
                 let mut g = lock.lock();
                 if *g == seen_wake && !shared.stop.load(Ordering::Acquire) {
-                    let _ = cv.wait_for(&mut g, Duration::from_millis(15));
+                    let wait_ms = if cfg.visible { 15 } else { 250 };
+                    let _ = cv.wait_for(&mut g, Duration::from_millis(wait_ms));
                 }
                 seen_wake = *g;
             } else {
@@ -1847,7 +1856,8 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             self.create_rtv()
         }
 
-        fn upload_plane(
+        #[allow(clippy::too_many_arguments)]
+        fn upload_plane_strided(
             device: &ID3D11Device,
             context: &ID3D11DeviceContext,
             slot: &mut D3d11PlaneTex,
@@ -1855,8 +1865,12 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             h: u32,
             fmt: DXGI_FORMAT,
             row_bytes: usize,
-            src: &[u8],
+            src_ptr: *const u8,
+            src_stride: isize,
         ) -> Result<()> {
+            if src_ptr.is_null() {
+                bail!("D3D11 upload_plane_strided null source");
+            }
             if slot.tex.is_none() || slot.w != w || slot.h != h || slot.fmt != fmt {
                 slot.srv = None;
                 slot.tex = None;
@@ -1903,18 +1917,17 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 let dst_ptr = mapped.pData.cast::<u8>();
                 let rows = h as usize;
                 if !dst_ptr.is_null() {
-                    if dst_pitch == row_bytes && src.len() >= row_bytes * rows {
-                        ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, row_bytes * rows);
+                    // Ultra-fast single-memcpy path when FFmpeg's 64B-aligned AVFrame linesize
+                    // matches D3D11 RowPitch (e.g. 1216 == 1216 on 1179x2556 Retina)!
+                    if src_stride > 0 && src_stride as usize == dst_pitch {
+                        ptr::copy_nonoverlapping(src_ptr, dst_ptr, dst_pitch * rows);
                     } else {
                         for r in 0..rows {
-                            let src_off = r * row_bytes;
-                            if src_off + row_bytes <= src.len() {
-                                ptr::copy_nonoverlapping(
-                                    src.as_ptr().add(src_off),
-                                    dst_ptr.add(r * dst_pitch),
-                                    row_bytes,
-                                );
-                            }
+                            ptr::copy_nonoverlapping(
+                                src_ptr.offset((r as isize) * src_stride),
+                                dst_ptr.add(r * dst_pitch),
+                                row_bytes,
+                            );
                         }
                     }
                 }
@@ -2103,54 +2116,58 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
             let is_i444 = frame.layout == YuvChromaLayout::I444;
             {
-                let (y_plane, u_plane, v_plane) = frame.planes();
+                let [py, pu, pv] = frame.plane_views();
                 let (cw, ch) = frame.layout.chroma_dims(fw, fh);
 
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     &self.device,
                     &self.context,
                     &mut self.tex_y,
                     fw as u32,
                     fh as u32,
                     DXGI_FORMAT_R8_UNORM,
-                    fw,
-                    y_plane,
+                    py.row_bytes,
+                    py.ptr,
+                    py.stride,
                 )?;
                 if is_nv12 {
-                    Self::upload_plane(
+                    Self::upload_plane_strided(
                         &self.device,
                         &self.context,
                         &mut self.tex_u,
                         cw as u32,
                         ch as u32,
                         DXGI_FORMAT_R8G8_UNORM,
-                        cw * 2,
-                        u_plane,
+                        pu.row_bytes,
+                        pu.ptr,
+                        pu.stride,
                     )?;
                 } else {
-                    Self::upload_plane(
+                    Self::upload_plane_strided(
                         &self.device,
                         &self.context,
                         &mut self.tex_u,
                         cw as u32,
                         ch as u32,
                         DXGI_FORMAT_R8_UNORM,
-                        cw,
-                        u_plane,
+                        pu.row_bytes,
+                        pu.ptr,
+                        pu.stride,
                     )?;
-                    Self::upload_plane(
+                    Self::upload_plane_strided(
                         &self.device,
                         &self.context,
                         &mut self.tex_v,
                         cw as u32,
                         ch as u32,
                         DXGI_FORMAT_R8_UNORM,
-                        cw,
-                        v_plane,
+                        pv.row_bytes,
+                        pv.ptr,
+                        pv.stride,
                     )?;
                 }
             }
-            // Drop Arc<YuvVideoFrame> BEFORE Draw/Present so the 9 MB buffer recycles immediately!
+            // Drop Arc<YuvVideoFrame> BEFORE Draw/Present so AVFrame / buffer returns immediately!
             drop(frame);
 
             let consts = douwan_yuv_shader_constants(cfg.color_space, full_range, is_nv12);
@@ -2169,7 +2186,8 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
         pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
             self.wait_frame_latency();
             self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
-            Self::upload_plane(
+            let rgba = frame.rgba_bytes();
+            Self::upload_plane_strided(
                 &self.device,
                 &self.context,
                 &mut self.tex_rgba,
@@ -2177,7 +2195,8 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
                 frame.height as u32,
                 DXGI_FORMAT_R8G8B8A8_UNORM,
                 frame.width * 4,
-                frame.rgba_bytes(),
+                rgba.as_ptr(),
+                (frame.width * 4) as isize,
             )?;
             let srvs = [self.tex_rgba.srv.clone(), None, None];
             self.draw_quad(
@@ -2210,50 +2229,54 @@ float4 ps_rgba(VsOut inp) : SV_TARGET {
             let fh = frame.height;
             let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
             let is_i444 = frame.layout == YuvChromaLayout::I444;
-            let (y_plane, u_plane, v_plane) = frame.planes();
+            let [py, pu, pv] = frame.plane_views();
             let (cw, ch) = frame.layout.chroma_dims(fw, fh);
 
-            Self::upload_plane(
+            Self::upload_plane_strided(
                 &self.device,
                 &self.context,
                 &mut self.tex_y,
                 fw as u32,
                 fh as u32,
                 DXGI_FORMAT_R8_UNORM,
-                fw,
-                y_plane,
+                py.row_bytes,
+                py.ptr,
+                py.stride,
             )?;
             if is_nv12 {
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     &self.device,
                     &self.context,
                     &mut self.tex_u,
                     cw as u32,
                     ch as u32,
                     DXGI_FORMAT_R8G8_UNORM,
-                    cw * 2,
-                    u_plane,
+                    pu.row_bytes,
+                    pu.ptr,
+                    pu.stride,
                 )?;
             } else {
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     &self.device,
                     &self.context,
                     &mut self.tex_u,
                     cw as u32,
                     ch as u32,
                     DXGI_FORMAT_R8_UNORM,
-                    cw,
-                    u_plane,
+                    pu.row_bytes,
+                    pu.ptr,
+                    pu.stride,
                 )?;
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     &self.device,
                     &self.context,
                     &mut self.tex_v,
                     cw as u32,
                     ch as u32,
                     DXGI_FORMAT_R8_UNORM,
-                    cw,
-                    v_plane,
+                    pv.row_bytes,
+                    pv.ptr,
+                    pv.stride,
                 )?;
             }
 
@@ -2814,15 +2837,20 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             Ok(())
         }
 
-        fn upload_plane(
+        #[allow(clippy::too_many_arguments)]
+        fn upload_plane_strided(
             dev: *mut c_void,
             slot: &mut DynamicTex,
             w: u32,
             h: u32,
             fmt: u32,
             row_bytes: usize,
-            src: &[u8],
+            src_ptr: *const u8,
+            src_stride: isize,
         ) -> Result<()> {
+            if src_ptr.is_null() {
+                bail!("D3D9 upload_plane_strided null source");
+            }
             if slot.ptr.is_null() || slot.w != w || slot.h != h || slot.fmt != fmt {
                 slot.release();
                 type FnCreateTex = unsafe extern "system" fn(
@@ -2883,18 +2911,15 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
 
                 let dst_pitch = lr.pitch as usize;
                 let rows = h as usize;
-                if dst_pitch == row_bytes && src.len() >= row_bytes * rows {
-                    ptr::copy_nonoverlapping(src.as_ptr(), lr.p_bits, row_bytes * rows);
+                if src_stride > 0 && src_stride as usize == dst_pitch {
+                    ptr::copy_nonoverlapping(src_ptr, lr.p_bits, dst_pitch * rows);
                 } else {
                     for r in 0..rows {
-                        let src_off = r * row_bytes;
-                        if src_off + row_bytes <= src.len() {
-                            ptr::copy_nonoverlapping(
-                                src.as_ptr().add(src_off),
-                                lr.p_bits.add(r * dst_pitch),
-                                row_bytes,
-                            );
-                        }
+                        ptr::copy_nonoverlapping(
+                            src_ptr.offset((r as isize) * src_stride),
+                            lr.p_bits.add(r * dst_pitch),
+                            row_bytes,
+                        );
                     }
                 }
                 let _ = unlock_rect(slot.ptr, 0);
@@ -3058,52 +3083,55 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             let full_range = frame.full_range;
             let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
             {
-                let (y_plane, u_plane, v_plane) = frame.planes();
+                let [py, pu, pv] = frame.plane_views();
                 let (cw, ch) = frame.layout.chroma_dims(fw, fh);
 
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     self.dev,
                     &mut self.tex_y,
                     fw as u32,
                     fh as u32,
                     D3DFMT_L8,
-                    fw,
-                    y_plane,
+                    py.row_bytes,
+                    py.ptr,
+                    py.stride,
                 )?;
 
                 if is_nv12 {
-                    Self::upload_plane(
+                    Self::upload_plane_strided(
                         self.dev,
                         &mut self.tex_u,
                         cw as u32,
                         ch as u32,
                         D3DFMT_A8L8,
-                        cw * 2,
-                        u_plane,
+                        pu.row_bytes,
+                        pu.ptr,
+                        pu.stride,
                     )?;
                 } else {
-                    Self::upload_plane(
+                    Self::upload_plane_strided(
                         self.dev,
                         &mut self.tex_u,
                         cw as u32,
                         ch as u32,
                         D3DFMT_L8,
-                        cw,
-                        u_plane,
+                        pu.row_bytes,
+                        pu.ptr,
+                        pu.stride,
                     )?;
-                    Self::upload_plane(
+                    Self::upload_plane_strided(
                         self.dev,
                         &mut self.tex_v,
                         cw as u32,
                         ch as u32,
                         D3DFMT_L8,
-                        cw,
-                        v_plane,
+                        pv.row_bytes,
+                        pv.ptr,
+                        pv.stride,
                     )?;
                 }
             }
-            // Drop Arc<YuvVideoFrame> BEFORE blocking on VSync inside PresentEx so its 9 MB buffer
-            // returns immediately to `yuv_pool` with zero kernel VirtualAlloc / VirtualFree churn!
+            // Drop Arc<YuvVideoFrame> BEFORE blocking on VSync inside PresentEx so AVFrame / buffer returns immediately!
             drop(frame);
 
             let consts = douwan_yuv_shader_constants(cfg.color_space, full_range, is_nv12);
@@ -3128,48 +3156,52 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                 cfg.vsync_mode != VSyncMode::Off,
             )?;
 
-            let (y_plane, u_plane, v_plane) = frame.planes();
+            let [py, pu, pv] = frame.plane_views();
             let (cw, ch) = frame.layout.chroma_dims(frame.width, frame.height);
             let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
 
-            Self::upload_plane(
+            Self::upload_plane_strided(
                 self.dev,
                 &mut self.tex_y,
                 frame.width as u32,
                 frame.height as u32,
                 D3DFMT_L8,
-                frame.width,
-                y_plane,
+                py.row_bytes,
+                py.ptr,
+                py.stride,
             )?;
 
             if is_nv12 {
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     self.dev,
                     &mut self.tex_u,
                     cw as u32,
                     ch as u32,
                     D3DFMT_A8L8,
-                    cw * 2,
-                    u_plane,
+                    pu.row_bytes,
+                    pu.ptr,
+                    pu.stride,
                 )?;
             } else {
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     self.dev,
                     &mut self.tex_u,
                     cw as u32,
                     ch as u32,
                     D3DFMT_L8,
-                    cw,
-                    u_plane,
+                    pu.row_bytes,
+                    pu.ptr,
+                    pu.stride,
                 )?;
-                Self::upload_plane(
+                Self::upload_plane_strided(
                     self.dev,
                     &mut self.tex_v,
                     cw as u32,
                     ch as u32,
                     D3DFMT_L8,
-                    cw,
-                    v_plane,
+                    pv.row_bytes,
+                    pv.ptr,
+                    pv.stride,
                 )?;
             }
 
@@ -3201,14 +3233,16 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
                 cfg.color_space,
                 cfg.vsync_mode != VSyncMode::Off,
             )?;
-            Self::upload_plane(
+            let rgba = frame.rgba_bytes();
+            Self::upload_plane_strided(
                 self.dev,
                 &mut self.tex_rgba,
                 frame.width as u32,
                 frame.height as u32,
                 D3DFMT_A8R8G8B8,
                 frame.width * 4,
-                frame.rgba_bytes(),
+                rgba.as_ptr(),
+                (frame.width * 4) as isize,
             )?;
             let stages = [self.tex_rgba.ptr];
             self.draw_quad_and_present(
@@ -3801,7 +3835,8 @@ void main(void) {
             }
         }
 
-        unsafe fn upload_gl_tex(
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn upload_gl_tex_strided(
             &self,
             unit: u32,
             slot: &mut GlPlaneTex,
@@ -3809,8 +3844,14 @@ void main(void) {
             h: usize,
             fmt: u32,
             filter: c_int,
-            data: &[u8],
+            bpp: usize,
+            src_ptr: *const u8,
+            src_stride: isize,
         ) {
+            const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
+            if src_ptr.is_null() {
+                return;
+            }
             unsafe {
                 (self.gl_active_texture)(GL_TEXTURE0 + unit);
                 if slot.id == 0 {
@@ -3823,6 +3864,25 @@ void main(void) {
                 (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
                 (self.gl_pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
 
+                let row_bytes = w * bpp;
+                let mut fallback_packed: Vec<u8> = Vec::new();
+                let (upload_ptr, unpack_row_len) =
+                    if src_stride > 0 && (src_stride as usize) % bpp == 0 {
+                        let px_stride = (src_stride as usize) / bpp;
+                        (src_ptr, if px_stride == w { 0 } else { px_stride as c_int })
+                    } else {
+                        fallback_packed.resize(row_bytes * h, 0);
+                        for r in 0..h {
+                            ptr::copy_nonoverlapping(
+                                src_ptr.offset((r as isize) * src_stride),
+                                fallback_packed.as_mut_ptr().add(r * row_bytes),
+                                row_bytes,
+                            );
+                        }
+                        (fallback_packed.as_ptr(), 0)
+                    };
+                (self.gl_pixel_storei)(GL_UNPACK_ROW_LENGTH, unpack_row_len);
+
                 if slot.w != w || slot.h != h || slot.fmt != fmt {
                     (self.gl_tex_image_2d)(
                         GL_TEXTURE_2D,
@@ -3833,7 +3893,7 @@ void main(void) {
                         0,
                         fmt,
                         GL_UNSIGNED_BYTE,
-                        data.as_ptr().cast(),
+                        upload_ptr.cast(),
                     );
                     slot.w = w;
                     slot.h = h;
@@ -3848,8 +3908,11 @@ void main(void) {
                         h as c_int,
                         fmt,
                         GL_UNSIGNED_BYTE,
-                        data.as_ptr().cast(),
+                        upload_ptr.cast(),
                     );
+                }
+                if unpack_row_len != 0 {
+                    (self.gl_pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
                 }
             }
         }
@@ -3938,19 +4001,29 @@ void main(void) {
                 (self.gl_clear_color)(5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0);
                 (self.gl_clear)(GL_COLOR_BUFFER_BIT);
 
-                let (y_plane, u_plane, v_plane) = frame.planes();
+                let [py, pu, pv] = frame.plane_views();
                 let (cw, ch) = frame.layout.chroma_dims(fw, fh);
 
                 let mut ty = std::mem::take(&mut self.tex_y);
                 let mut tu = std::mem::take(&mut self.tex_u);
                 let mut tv = std::mem::take(&mut self.tex_v);
 
-                self.upload_gl_tex(0, &mut ty, fw, fh, GL_LUMINANCE, filter, y_plane);
+                self.upload_gl_tex_strided(0, &mut ty, fw, fh, GL_LUMINANCE, filter, 1, py.ptr, py.stride);
                 if is_nv12 {
-                    self.upload_gl_tex(1, &mut tu, cw, ch, GL_LUMINANCE_ALPHA, filter, u_plane);
+                    self.upload_gl_tex_strided(
+                        1,
+                        &mut tu,
+                        cw,
+                        ch,
+                        GL_LUMINANCE_ALPHA,
+                        filter,
+                        2,
+                        pu.ptr,
+                        pu.stride,
+                    );
                 } else {
-                    self.upload_gl_tex(1, &mut tu, cw, ch, GL_LUMINANCE, filter, u_plane);
-                    self.upload_gl_tex(2, &mut tv, cw, ch, GL_LUMINANCE, filter, v_plane);
+                    self.upload_gl_tex_strided(1, &mut tu, cw, ch, GL_LUMINANCE, filter, 1, pu.ptr, pu.stride);
+                    self.upload_gl_tex_strided(2, &mut tv, cw, ch, GL_LUMINANCE, filter, 1, pv.ptr, pv.stride);
                 }
 
                 self.tex_y = ty;
@@ -3989,7 +4062,7 @@ void main(void) {
             } else {
                 GL_NEAREST
             };
-            let (y_plane, u_plane, v_plane) = frame.planes();
+            let [py, pu, pv] = frame.plane_views();
             let (cw, ch) = frame.layout.chroma_dims(frame.width, frame.height);
             let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
 
@@ -4005,28 +4078,32 @@ void main(void) {
                 let mut tu = std::mem::take(&mut self.tex_u);
                 let mut tv = std::mem::take(&mut self.tex_v);
 
-                self.upload_gl_tex(
+                self.upload_gl_tex_strided(
                     0,
                     &mut ty,
                     frame.width,
                     frame.height,
                     GL_LUMINANCE,
                     filter,
-                    y_plane,
+                    1,
+                    py.ptr,
+                    py.stride,
                 );
                 if is_nv12 {
-                    self.upload_gl_tex(
+                    self.upload_gl_tex_strided(
                         1,
                         &mut tu,
                         cw,
                         ch,
                         GL_LUMINANCE_ALPHA,
                         filter,
-                        u_plane,
+                        2,
+                        pu.ptr,
+                        pu.stride,
                     );
                 } else {
-                    self.upload_gl_tex(1, &mut tu, cw, ch, GL_LUMINANCE, filter, u_plane);
-                    self.upload_gl_tex(2, &mut tv, cw, ch, GL_LUMINANCE, filter, v_plane);
+                    self.upload_gl_tex_strided(1, &mut tu, cw, ch, GL_LUMINANCE, filter, 1, pu.ptr, pu.stride);
+                    self.upload_gl_tex_strided(2, &mut tv, cw, ch, GL_LUMINANCE, filter, 1, pv.ptr, pv.stride);
                 }
 
                 self.tex_y = ty;
@@ -4072,14 +4149,17 @@ void main(void) {
                 (self.gl_clear)(GL_COLOR_BUFFER_BIT);
 
                 let mut trgba = std::mem::take(&mut self.tex_rgba);
-                self.upload_gl_tex(
+                let rgba = frame.rgba_bytes();
+                self.upload_gl_tex_strided(
                     0,
                     &mut trgba,
                     frame.width,
                     frame.height,
                     GL_RGBA,
                     filter,
-                    frame.rgba_bytes(),
+                    4,
+                    rgba.as_ptr(),
+                    (frame.width * 4) as isize,
                 );
                 self.tex_rgba = trgba;
 
@@ -4175,15 +4255,7 @@ mod tests {
                 data[y_len + c_len..y_len + c_len * 2].fill(v_val);
             }
         }
-        YuvVideoFrame {
-            width,
-            height,
-            layout,
-            full_range,
-            data,
-            seq: 1,
-            recycle_pool: None,
-        }
+        YuvVideoFrame::from_packed(width, height, layout, full_range, data, 1, None)
     }
 
     #[test]

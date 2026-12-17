@@ -9,7 +9,8 @@ use openh264::formats::YUVSource;
 use tracing::{debug, info};
 
 use crate::state::{
-    FrameStore, Rotation, VideoColorSpace, VideoFrame, YuvChromaLayout, YuvVideoFrame,
+    FrameStore, Rotation, VideoColorSpace, VideoFrame, YuvChromaLayout, YuvPlaneView,
+    YuvVideoFrame,
 };
 
 /// Maps an Apple `ProductType` (e.g. `"iPhone15,2"`, `"iPad13,4"`, `"iPad16,5"`) to its exact
@@ -301,15 +302,15 @@ impl DockMatteTrimmer {
             self.streak = 0;
         }
 
-        if self.is_passthrough_for(w, h) || yuv.data.len() < yuv.layout.total_bytes(w, h) {
+        if self.is_passthrough_for(w, h) || !yuv.has_valid_storage() {
             return yuv;
         }
 
         let known_r = self.cfg.short_over_long();
         let luma_thresh: u8 = if yuv.full_range { 12 } else { 26 };
-        let y_plane = &yuv.data[..w * h];
+        let [py, pu, pv] = yuv.plane_views();
 
-        if let Some(detected) = classify_dock_matte_luma(y_plane, w, h, known_r, luma_thresh) {
+        if let Some(detected) = classify_dock_matte_luma(py, w, h, known_r, luma_thresh) {
             if self.candidate == Some(detected) {
                 self.streak = self.streak.saturating_add(1);
             } else {
@@ -357,72 +358,72 @@ impl DockMatteTrimmer {
 
         let out_total = yuv.layout.total_bytes(cw_out, ch_out);
         let mut out_buf = frames.take_recycled_yuv_buf(out_total);
-        let (src_y, src_u, src_v) = yuv.planes();
 
         // 1. Copy cropped Y plane
         for r in 0..ch_out {
-            let s = (y0 + r) * w + x0;
+            let src_row = py.row(y0 + r);
             let d = r * cw_out;
-            out_buf[d..d + cw_out].copy_from_slice(&src_y[s..s + cw_out]);
+            out_buf[d..d + cw_out].copy_from_slice(&src_row[x0..x0 + cw_out]);
         }
 
         // 2. Copy cropped U/V or NV12 UV planes
         let y_out_len = cw_out * ch_out;
-        let (src_cw, _) = yuv.layout.chroma_dims(w, h);
         let (dst_cw, dst_ch) = yuv.layout.chroma_dims(cw_out, ch_out);
         match yuv.layout {
             YuvChromaLayout::I444 => {
                 for r in 0..dst_ch {
-                    let s = (y0 + r) * src_cw + x0;
+                    let u_row = pu.row(y0 + r);
+                    let v_row = pv.row(y0 + r);
                     let d = y_out_len + r * dst_cw;
-                    out_buf[d..d + dst_cw].copy_from_slice(&src_u[s..s + dst_cw]);
+                    out_buf[d..d + dst_cw].copy_from_slice(&u_row[x0..x0 + dst_cw]);
                     let dv = y_out_len + dst_cw * dst_ch + r * dst_cw;
-                    out_buf[dv..dv + dst_cw].copy_from_slice(&src_v[s..s + dst_cw]);
+                    out_buf[dv..dv + dst_cw].copy_from_slice(&v_row[x0..x0 + dst_cw]);
                 }
             }
             YuvChromaLayout::I422 => {
                 let cx0 = x0 / 2;
                 for r in 0..dst_ch {
-                    let s = (y0 + r) * src_cw + cx0;
+                    let u_row = pu.row(y0 + r);
+                    let v_row = pv.row(y0 + r);
                     let d = y_out_len + r * dst_cw;
-                    out_buf[d..d + dst_cw].copy_from_slice(&src_u[s..s + dst_cw]);
+                    out_buf[d..d + dst_cw].copy_from_slice(&u_row[cx0..cx0 + dst_cw]);
                     let dv = y_out_len + dst_cw * dst_ch + r * dst_cw;
-                    out_buf[dv..dv + dst_cw].copy_from_slice(&src_v[s..s + dst_cw]);
+                    out_buf[dv..dv + dst_cw].copy_from_slice(&v_row[cx0..cx0 + dst_cw]);
                 }
             }
             YuvChromaLayout::I420 => {
                 let cx0 = x0 / 2;
                 let cy0 = y0 / 2;
                 for r in 0..dst_ch {
-                    let s = (cy0 + r) * src_cw + cx0;
+                    let u_row = pu.row(cy0 + r);
+                    let v_row = pv.row(cy0 + r);
                     let d = y_out_len + r * dst_cw;
-                    out_buf[d..d + dst_cw].copy_from_slice(&src_u[s..s + dst_cw]);
+                    out_buf[d..d + dst_cw].copy_from_slice(&u_row[cx0..cx0 + dst_cw]);
                     let dv = y_out_len + dst_cw * dst_ch + r * dst_cw;
-                    out_buf[dv..dv + dst_cw].copy_from_slice(&src_v[s..s + dst_cw]);
+                    out_buf[dv..dv + dst_cw].copy_from_slice(&v_row[cx0..cx0 + dst_cw]);
                 }
             }
             YuvChromaLayout::Nv12 => {
                 let cx0_bytes = (x0 / 2) * 2;
                 let cy0 = y0 / 2;
-                let src_stride = src_cw * 2;
                 let dst_stride = dst_cw * 2;
                 for r in 0..dst_ch {
-                    let s = (cy0 + r) * src_stride + cx0_bytes;
+                    let uv_row = pu.row(cy0 + r);
                     let d = y_out_len + r * dst_stride;
-                    out_buf[d..d + dst_stride].copy_from_slice(&src_u[s..s + dst_stride]);
+                    out_buf[d..d + dst_stride].copy_from_slice(&uv_row[cx0_bytes..cx0_bytes + dst_stride]);
                 }
             }
         }
 
-        YuvVideoFrame {
-            width: cw_out,
-            height: ch_out,
-            layout: yuv.layout,
-            full_range: yuv.full_range,
-            data: out_buf,
-            seq: yuv.seq,
-            recycle_pool: Some(frames.yuv_pool_handle()),
-        }
+        YuvVideoFrame::from_packed(
+            cw_out,
+            ch_out,
+            yuv.layout,
+            yuv.full_range,
+            out_buf,
+            yuv.seq,
+            Some(frames.yuv_pool_handle()),
+        )
     }
 }
 
@@ -646,7 +647,7 @@ fn classify_dock_matte_frame(
     }
 }
 
-fn count_luma_inside(y_plane: &[u8], w: usize, rect: CropRect, thresh: u8) -> usize {
+fn count_luma_inside(y_plane: YuvPlaneView<'_>, rect: CropRect, thresh: u8) -> usize {
     if rect.w < 16 || rect.h < 16 {
         return 0;
     }
@@ -657,10 +658,10 @@ fn count_luma_inside(y_plane: &[u8], w: usize, rect: CropRect, thresh: u8) -> us
     let y_end = rect.y0 + rect.h;
     let x_end = rect.x0 + rect.w;
     while y < y_end {
-        let row_off = y * w;
+        let row = y_plane.row(y);
         let mut x = rect.x0 + (step_x / 2);
         while x < x_end {
-            if y_plane[row_off + x] > thresh {
+            if row[x] > thresh {
                 hits += 1;
             }
             x += step_x;
@@ -671,7 +672,7 @@ fn count_luma_inside(y_plane: &[u8], w: usize, rect: CropRect, thresh: u8) -> us
 }
 
 fn count_luma_outside(
-    y_plane: &[u8],
+    y_plane: YuvPlaneView<'_>,
     w: usize,
     h: usize,
     rect: CropRect,
@@ -689,10 +690,10 @@ fn count_luma_outside(
         let step_y = (h / 32).max(2);
         let mut y = step_y / 2;
         while y < h {
-            let row_off = y * w;
+            let row = y_plane.row(y);
             let mut x = step_x / 2;
             while x < gx0 {
-                if y_plane[row_off + x] > thresh {
+                if row[x] > thresh {
                     hits += 1;
                 }
                 x += step_x;
@@ -706,10 +707,10 @@ fn count_luma_outside(
         let step_y = (h / 32).max(2);
         let mut y = step_y / 2;
         while y < h {
-            let row_off = y * w;
+            let row = y_plane.row(y);
             let mut x = gx1 + (step_x / 2);
             while x < w {
-                if y_plane[row_off + x] > thresh {
+                if row[x] > thresh {
                     hits += 1;
                 }
                 x += step_x;
@@ -722,10 +723,10 @@ fn count_luma_outside(
         let step_y = (gy0 / 12).max(2);
         let mut y = step_y / 2;
         while y < gy0 {
-            let row_off = y * w;
+            let row = y_plane.row(y);
             let mut x = step_x / 2;
             while x < w {
-                if y_plane[row_off + x] > thresh {
+                if row[x] > thresh {
                     hits += 1;
                 }
                 x += step_x;
@@ -739,10 +740,10 @@ fn count_luma_outside(
         let step_y = (bh / 12).max(2);
         let mut y = gy1 + (step_y / 2);
         while y < h {
-            let row_off = y * w;
+            let row = y_plane.row(y);
             let mut x = step_x / 2;
             while x < w {
-                if y_plane[row_off + x] > thresh {
+                if row[x] > thresh {
                     hits += 1;
                 }
                 x += step_x;
@@ -754,7 +755,7 @@ fn count_luma_outside(
 }
 
 fn classify_dock_matte_luma(
-    y_plane: &[u8],
+    y_plane: YuvPlaneView<'_>,
     w: usize,
     h: usize,
     known_r: f32,
@@ -771,7 +772,7 @@ fn classify_dock_matte_luma(
     for &r in ratios {
         let prect = canonical_portrait_rect(w, h, r);
         let has_portrait_matte = (w - prect.w) >= 24 || (h - prect.h) >= 24;
-        let inner_hits = count_luma_inside(y_plane, w, prect, thresh);
+        let inner_hits = count_luma_inside(y_plane, prect, thresh);
         if inner_hits >= 5 {
             any_inner_signal = true;
         }
@@ -785,7 +786,7 @@ fn classify_dock_matte_luma(
     for &r in ratios {
         let lrect = canonical_landscape_rect(w, h, r);
         let has_landscape_matte = (h - lrect.h) >= 24 || (w - lrect.w) >= 24;
-        let inner_hits = count_luma_inside(y_plane, w, lrect, thresh);
+        let inner_hits = count_luma_inside(y_plane, lrect, thresh);
         if inner_hits >= 5 {
             any_inner_signal = true;
         }
@@ -803,7 +804,7 @@ fn classify_dock_matte_luma(
         h: h & !1,
         is_portrait: h > w,
     };
-    if any_inner_signal || count_luma_inside(y_plane, w, full_rect, thresh) >= 5 {
+    if any_inner_signal || count_luma_inside(y_plane, full_rect, thresh) >= 5 {
         Some(full_rect)
     } else {
         None
@@ -1297,15 +1298,15 @@ impl HevcPipeDecoder {
                             }
 
                             seq += 1;
-                            let raw_yuv = YuvVideoFrame {
-                                width: y4m_spec.width,
-                                height: y4m_spec.height,
+                            let raw_yuv = YuvVideoFrame::from_packed(
+                                y4m_spec.width,
+                                y4m_spec.height,
                                 layout,
-                                full_range: y4m_spec.full_range,
-                                data: yuv_buf,
+                                y4m_spec.full_range,
+                                yuv_buf,
                                 seq,
-                                recycle_pool: Some(frames.yuv_pool_handle()),
-                            };
+                                Some(frames.yuv_pool_handle()),
+                            );
                             let final_yuv = if let Some(ref mut trimmer) = matte_trimmer {
                                 trimmer.process_yuv(raw_yuv, &frames)
                             } else {
@@ -1983,7 +1984,12 @@ pub fn yuv_frame_to_rgba_video_frame(
         .unwrap_or_else(|| {
             egui::ColorImage::new([yf.width, yf.height], alloc_zeroed_pixels(yf.width * yf.height))
         });
-    yuv_planar_to_rgba_parallel(&yf.data, spec, img.pixels_mut());
+    if let Some(packed) = yf.packed_data() {
+        yuv_planar_to_rgba_parallel(packed, spec, img.pixels_mut());
+    } else {
+        let packed = yf.copy_to_packed_vec();
+        yuv_planar_to_rgba_parallel(&packed, spec, img.pixels_mut());
+    }
     VideoFrame::from_color_image(img, yf.seq)
 }
 

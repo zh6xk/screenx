@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tracing::{info, warn};
 
 use crate::airplay::run_airplay_receiver;
@@ -24,16 +25,17 @@ pub fn start_backend(
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
 ) -> BackendChannels {
-    let (cmd_tx, cmd_rx) = unbounded::<BackendCommand>();
+    let (cmd_tx, cmd_rx) = unbounded_channel::<BackendCommand>();
     let (event_tx, event_rx) = unbounded::<BackendEvent>();
 
     std::thread::Builder::new()
         .name("screenx-backend".into())
         .stack_size(512 * 1024)
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .max_blocking_threads(4)
+            // Single-threaded Tokio runtime + pure event-driven cmd_rx.recv().await:
+            // 0 idle polling wakeups and 2 fewer OS threads than multi_thread!
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(2)
                 .thread_stack_size(512 * 1024)
                 .enable_all()
                 .build()
@@ -161,7 +163,7 @@ async fn backend_loop(
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
-    cmd_rx: Receiver<BackendCommand>,
+    mut cmd_rx: UnboundedReceiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
     let usb_session_busy = Arc::new(AtomicBool::new(false));
@@ -291,84 +293,81 @@ async fn backend_loop(
     let mut active_usb_join: Option<std::thread::JoinHandle<()>> = None;
     let mut dock_auto_trim_bars: bool = initial_dock_auto_trim_bars;
 
-    loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                BackendCommand::ConnectUsb(udid) => {
-                    stop_active(
-                        &mut active_stop,
-                        &mut active_input_tx,
-                        &mut active_usb_join,
-                        &usb_session_busy,
-                        &frames,
-                    )
-                    .await;
-                    let dev_name = known_names
-                        .lock()
-                        .get(&udid)
-                        .cloned()
-                        .unwrap_or_else(|| "iPhone".to_string());
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let (in_tx, in_rx) = unbounded::<InputCommand>();
-                    active_stop = Some(Arc::clone(&stop));
-                    active_input_tx = Some(in_tx);
+    while let Some(cmd) = cmd_rx.recv().await {
+        match cmd {
+            BackendCommand::ConnectUsb(udid) => {
+                stop_active(
+                    &mut active_stop,
+                    &mut active_input_tx,
+                    &mut active_usb_join,
+                    &usb_session_busy,
+                    &frames,
+                )
+                .await;
+                let dev_name = known_names
+                    .lock()
+                    .get(&udid)
+                    .cloned()
+                    .unwrap_or_else(|| "iPhone".to_string());
+                let stop = Arc::new(AtomicBool::new(false));
+                let (in_tx, in_rx) = unbounded::<InputCommand>();
+                active_stop = Some(Arc::clone(&stop));
+                active_input_tx = Some(in_tx);
 
-                    active_usb_join = spawn_usb_dock_worker(
-                        udid,
-                        dev_name,
-                        dock_auto_trim_bars,
+                active_usb_join = spawn_usb_dock_worker(
+                    udid,
+                    dev_name,
+                    dock_auto_trim_bars,
+                    Arc::clone(&frames),
+                    Arc::clone(&audio),
+                    in_rx,
+                    event_tx.clone(),
+                    stop,
+                    Arc::clone(&usb_session_busy),
+                );
+            }
+            BackendCommand::InstallUsbDriver { pid, device_name } => {
+                let drv_busy = Arc::clone(&driver_install_busy);
+                let ev_tx = event_tx.clone();
+                let fr = Arc::clone(&frames);
+                tokio::spawn(async move {
+                    run_driver_install_flow(pid, device_name, drv_busy, ev_tx, fr).await;
+                });
+            }
+            BackendCommand::SetAutoTrimBars(enabled) => {
+                dock_auto_trim_bars = enabled;
+                if let Some(tx) = &active_input_tx {
+                    let _ = tx.send(InputCommand::SetAutoTrimBars(enabled));
+                }
+            }
+            BackendCommand::Disconnect => {
+                stop_active(
+                    &mut active_stop,
+                    &mut active_input_tx,
+                    &mut active_usb_join,
+                    &usb_session_busy,
+                    &frames,
+                )
+                .await;
+                audio.flush();
+                let _ = event_tx.send(BackendEvent::Disconnected);
+                frames.request_repaint();
+            }
+            BackendCommand::RestartAirPlay(new_name) => {
+                airplay_stop.store(true, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                airplay_stop = Arc::new(AtomicBool::new(false));
+                if !new_name.trim().is_empty() {
+                    spawn_airplay(
+                        new_name,
                         Arc::clone(&frames),
                         Arc::clone(&audio),
-                        in_rx,
                         event_tx.clone(),
-                        stop,
-                        Arc::clone(&usb_session_busy),
+                        Arc::clone(&airplay_stop),
                     );
-                }
-                BackendCommand::InstallUsbDriver { pid, device_name } => {
-                    let drv_busy = Arc::clone(&driver_install_busy);
-                    let ev_tx = event_tx.clone();
-                    let fr = Arc::clone(&frames);
-                    tokio::spawn(async move {
-                        run_driver_install_flow(pid, device_name, drv_busy, ev_tx, fr).await;
-                    });
-                }
-                BackendCommand::SetAutoTrimBars(enabled) => {
-                    dock_auto_trim_bars = enabled;
-                    if let Some(tx) = &active_input_tx {
-                        let _ = tx.send(InputCommand::SetAutoTrimBars(enabled));
-                    }
-                }
-                BackendCommand::Disconnect => {
-                    stop_active(
-                        &mut active_stop,
-                        &mut active_input_tx,
-                        &mut active_usb_join,
-                        &usb_session_busy,
-                        &frames,
-                    )
-                    .await;
-                    audio.flush();
-                    let _ = event_tx.send(BackendEvent::Disconnected);
-                    frames.request_repaint();
-                }
-                BackendCommand::RestartAirPlay(new_name) => {
-                    airplay_stop.store(true, Ordering::Relaxed);
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    airplay_stop = Arc::new(AtomicBool::new(false));
-                    if !new_name.trim().is_empty() {
-                        spawn_airplay(
-                            new_name,
-                            Arc::clone(&frames),
-                            Arc::clone(&audio),
-                            event_tx.clone(),
-                            Arc::clone(&airplay_stop),
-                        );
-                    }
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(16)).await;
     }
 }
 

@@ -182,7 +182,6 @@ pub(crate) struct LibUsb0 {
     pub(crate) usb_claim_interface: FnUsbClaimInterface,
     pub(crate) usb_release_interface: FnUsbReleaseInterface,
     pub(crate) usb_set_altinterface: FnUsbSetAltInterface,
-    #[allow(dead_code)]
     pub(crate) usb_clear_halt: FnUsbClearHalt,
     pub(crate) usb_resetep: FnUsbResetEp,
     pub(crate) usb_control_msg: FnUsbControlMsg,
@@ -2179,25 +2178,37 @@ fn mux_usb_write_packet(
     spec: MuxInterfaceSpec,
     pkt: &[u8],
 ) -> Result<()> {
-    let rc = unsafe {
-        (api.usb_bulk_write)(
-            h_mux,
-            spec.ep_out as c_int,
-            pkt.as_ptr(),
-            pkt.len() as c_int,
-            1500,
-        )
-    };
-    if rc < 0 {
-        bail!("USBMux bulk_write gagal ({rc}): {}", usb_err(api));
-    }
-    let mps = spec.max_packet_size.max(64) as usize;
-    if !pkt.is_empty() && (pkt.len() % mps) == 0 {
-        unsafe {
-            let _ = (api.usb_bulk_write)(h_mux, spec.ep_out as c_int, ptr::null(), 0, 300);
+    let mut last_rc: c_int = 0;
+    for attempt in 0..3 {
+        let rc = unsafe {
+            (api.usb_bulk_write)(
+                h_mux,
+                spec.ep_out as c_int,
+                pkt.as_ptr(),
+                pkt.len() as c_int,
+                1500,
+            )
+        };
+        if rc >= 0 {
+            let mps = spec.max_packet_size.max(64) as usize;
+            if !pkt.is_empty() && (pkt.len() % mps) == 0 {
+                unsafe {
+                    let _ = (api.usb_bulk_write)(h_mux, spec.ep_out as c_int, ptr::null(), 0, 300);
+                }
+            }
+            return Ok(());
+        }
+        last_rc = rc;
+        if attempt < 2 {
+            if rc != LIBUSB0_ETIMEDOUT {
+                unsafe {
+                    let _ = (api.usb_clear_halt)(h_mux, spec.ep_out as c_uint);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(12));
         }
     }
-    Ok(())
+    bail!("USBMux bulk_write gagal ({last_rc}): {}", usb_err(api));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2371,6 +2382,7 @@ impl EmbeddedUsbMuxDaemon {
                 let mut mux_ctxs = [ptr::null_mut(); MUX_URBS];
                 let mut mux_bufs: Vec<Vec<u8>> =
                     (0..MUX_URBS).map(|_| vec![0u8; MUX_URB_SZ]).collect();
+                let mut mux_submitted = [false; MUX_URBS];
                 let mut mux_slot = 0usize;
                 let mut use_async_mux = false;
 
@@ -2394,13 +2406,15 @@ impl EmbeddedUsbMuxDaemon {
                                 ok = false;
                                 break;
                             }
+                            mux_submitted[i] = true;
                         }
                         if !ok {
-                            for ctx in &mut mux_ctxs {
-                                if !ctx.is_null() {
-                                    let _ = cancel_fn(*ctx);
-                                    let _ = free_fn(ctx);
+                            for i in 0..MUX_URBS {
+                                if !mux_ctxs[i].is_null() {
+                                    let _ = cancel_fn(mux_ctxs[i]);
+                                    let _ = free_fn(&mut mux_ctxs[i]);
                                 }
+                                mux_submitted[i] = false;
                             }
                         }
                     }
@@ -2408,6 +2422,7 @@ impl EmbeddedUsbMuxDaemon {
                 }
 
                 let mut consecutive_mux_errs: u32 = 0;
+                let mut mux_err_since: Option<Instant> = None;
                 while !stop_bg.load(Ordering::Relaxed) {
                     // Process new OpenTcp / CloseTcp requests once mux version handshake finished
                     if ready_sent {
@@ -2507,7 +2522,8 @@ impl EmbeddedUsbMuxDaemon {
                         }
                     }
 
-                    // Poll incoming USB Mux packets (2 ms reap keeps 60fps RTP acks ultra-low-latency!)
+                    // Poll incoming USB Mux packets (10 ms reap cuts idle kernel syscalls 5x while keeping
+                    // Marco/Polo & SpringBoard latency <10ms; recovers cleanly from transient USB stalls!)
                     if use_async_mux
                         && let (Some(reap_fn), Some(submit_fn), Some(cancel_fn)) = (
                             api.usb_reap_async_nocancel,
@@ -2515,49 +2531,97 @@ impl EmbeddedUsbMuxDaemon {
                             api.usb_cancel_async,
                         )
                     {
-                        let n = unsafe { reap_fn(mux_ctxs[mux_slot], 2) };
-                        if n > 0 {
-                            consecutive_mux_errs = 0;
-                            acc.extend_from_slice(&mux_bufs[mux_slot][..n as usize]);
-                            unsafe {
-                                let _ = submit_fn(
+                        if !mux_submitted[mux_slot] {
+                            let s_rc = unsafe {
+                                submit_fn(
                                     mux_ctxs[mux_slot],
                                     mux_bufs[mux_slot].as_mut_ptr(),
                                     MUX_URB_SZ as c_int,
-                                );
+                                )
+                            };
+                            if s_rc >= 0 {
+                                mux_submitted[mux_slot] = true;
                             }
+                        }
+                        let n = if mux_submitted[mux_slot] {
+                            unsafe { reap_fn(mux_ctxs[mux_slot], 10) }
+                        } else {
+                            -5
+                        };
+                        if n > 0 {
+                            consecutive_mux_errs = 0;
+                            mux_err_since = None;
+                            mux_submitted[mux_slot] = false;
+                            acc.extend_from_slice(&mux_bufs[mux_slot][..n as usize]);
+                            let s_rc = unsafe {
+                                submit_fn(
+                                    mux_ctxs[mux_slot],
+                                    mux_bufs[mux_slot].as_mut_ptr(),
+                                    MUX_URB_SZ as c_int,
+                                )
+                            };
+                            mux_submitted[mux_slot] = s_rc >= 0;
                             mux_slot = (mux_slot + 1) % MUX_URBS;
                         } else if n == 0 {
                             consecutive_mux_errs = 0;
-                            unsafe {
-                                let _ = submit_fn(
+                            mux_err_since = None;
+                            mux_submitted[mux_slot] = false;
+                            let s_rc = unsafe {
+                                submit_fn(
                                     mux_ctxs[mux_slot],
                                     mux_bufs[mux_slot].as_mut_ptr(),
                                     MUX_URB_SZ as c_int,
-                                );
-                            }
+                                )
+                            };
+                            mux_submitted[mux_slot] = s_rc >= 0;
                             mux_slot = (mux_slot + 1) % MUX_URBS;
                             continue;
                         } else if n == LIBUSB0_ETIMEDOUT {
                             continue;
                         } else {
+                            // Full ring recovery instead of 4-URB cancel cascade disconnect:
+                            // cancel all queued URBs, clear endpoint halt, pause briefly, and re-arm!
                             consecutive_mux_errs = consecutive_mux_errs.saturating_add(1);
-                            if consecutive_mux_errs > 16 {
+                            let err_start = *mux_err_since.get_or_insert_with(Instant::now);
+                            if consecutive_mux_errs >= 6
+                                && err_start.elapsed() >= Duration::from_millis(2500)
+                            {
                                 warn!(
-                                    "Embedded USBMux terputus ({n}: {}); menghentikan daemon USBMux dengan bersih",
+                                    "Embedded USBMux terputus ({n}: {}, retries={consecutive_mux_errs}); menghentikan daemon USBMux dengan bersih",
                                     usb_err(api)
                                 );
                                 break;
                             }
+                            warn!(
+                                "Embedded USBMux transient error ({n}: {}, recovery #{consecutive_mux_errs}); clear_halt & re-arm ring...",
+                                usb_err(api)
+                            );
                             unsafe {
-                                let _ = cancel_fn(mux_ctxs[mux_slot]);
-                                let _ = submit_fn(
-                                    mux_ctxs[mux_slot],
-                                    mux_bufs[mux_slot].as_mut_ptr(),
-                                    MUX_URB_SZ as c_int,
-                                );
+                                for i in 0..MUX_URBS {
+                                    if !mux_ctxs[i].is_null() {
+                                        let _ = cancel_fn(mux_ctxs[i]);
+                                    }
+                                    mux_submitted[i] = false;
+                                }
+                                let _ = (api.usb_clear_halt)(h_mux, spec.ep_in as c_uint);
                             }
-                            mux_slot = (mux_slot + 1) % MUX_URBS;
+                            std::thread::sleep(Duration::from_millis(
+                                (35 * consecutive_mux_errs as u64).min(200),
+                            ));
+                            if stop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            unsafe {
+                                for i in 0..MUX_URBS {
+                                    let s_rc = submit_fn(
+                                        mux_ctxs[i],
+                                        mux_bufs[i].as_mut_ptr(),
+                                        MUX_URB_SZ as c_int,
+                                    );
+                                    mux_submitted[i] = s_rc >= 0;
+                                }
+                            }
+                            mux_slot = 0;
                             continue;
                         }
                     } else {
@@ -2567,7 +2631,7 @@ impl EmbeddedUsbMuxDaemon {
                                 spec.ep_in as c_int,
                                 read_buf.as_mut_ptr(),
                                 read_buf.len() as c_int,
-                                2,
+                                10,
                             )
                         };
                         if n == 0 || n == LIBUSB0_ETIMEDOUT {
@@ -2575,16 +2639,24 @@ impl EmbeddedUsbMuxDaemon {
                         }
                         if n < 0 {
                             consecutive_mux_errs = consecutive_mux_errs.saturating_add(1);
-                            if consecutive_mux_errs > 16 {
+                            let err_start = *mux_err_since.get_or_insert_with(Instant::now);
+                            if consecutive_mux_errs >= 8
+                                && err_start.elapsed() >= Duration::from_millis(2500)
+                            {
                                 warn!(
                                     "Embedded USBMux sync read terputus ({n}: {}); keluar bersih",
                                     usb_err(api)
                                 );
                                 break;
                             }
+                            unsafe {
+                                let _ = (api.usb_clear_halt)(h_mux, spec.ep_in as c_uint);
+                            }
+                            std::thread::sleep(Duration::from_millis(40));
                             continue;
                         }
                         consecutive_mux_errs = 0;
+                        mux_err_since = None;
                         acc.extend_from_slice(&read_buf[..n as usize]);
                     }
 
@@ -3363,15 +3435,15 @@ impl PersistentLockdownSession {
                         info!("Resolusi layar native terdeteksi untuk {product_type}: {sw}x{lh}");
                     }
 
-                    // 3. Best-effort Marco/Polo Heartbeat + live SpringBoard hardware orientation monitor
-                    //    (enables automatic Portrait <-> Landscape rotation for Native Stevenote streams)
+                    // 3. Self-healing Marco/Polo Heartbeat + live SpringBoard hardware orientation monitor
+                    //    (prevents iOS lockdownd / mediaserverd idle teardown after several minutes!)
                     let prov = LibusbMuxProvider {
                         cmd_tx: cmd_tx.clone(),
                         pairing_file: pf.clone(),
                         label: "iOSScreenCaptureAssistant".to_string(),
                     };
-                    let hb = tokio::time::timeout(
-                        Duration::from_millis(800),
+                    let initial_hb = tokio::time::timeout(
+                        Duration::from_millis(1200),
                         idevice::services::heartbeat::HeartbeatClient::connect(&prov),
                     )
                     .await
@@ -3452,29 +3524,104 @@ impl PersistentLockdownSession {
                         }
                     });
 
+                    // Self-healing Heartbeat supervisor: automatically connects if startup missed the
+                    // window AND reconnects cleanly if Marco/Polo ever drops during a long session!
                     let hb_stop = Arc::clone(&stop_bg);
+                    let hb_prov = LibusbMuxProvider {
+                        cmd_tx: cmd_tx.clone(),
+                        pairing_file: pf.clone(),
+                        label: "iOSScreenCaptureAssistant".to_string(),
+                    };
                     let hb_task = tokio::spawn(async move {
-                        if let Some(mut hb_client) = hb {
-                            while !hb_stop.load(Ordering::Relaxed) {
+                        let mut hb = initial_hb;
+                        while !hb_stop.load(Ordering::Relaxed) {
+                            if hb.is_none() {
+                                match tokio::time::timeout(
+                                    Duration::from_millis(3000),
+                                    idevice::services::heartbeat::HeartbeatClient::connect(&hb_prov),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(client)) => {
+                                        info!("com.apple.mobile.heartbeat tersambung (Marco/Polo keep-alive aktif)");
+                                        hb = Some(client);
+                                    }
+                                    _ => {
+                                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(ref mut hb_client) = hb {
                                 // Never cancel TLS read mid-record with a 250ms timeout; iOS sends Marco every ~10-15s.
                                 match hb_client.get_marco(25).await {
                                     Ok(_interval) => {
                                         if hb_client.send_polo().await.is_err() {
-                                            break;
+                                            warn!("Heartbeat send_polo gagal; menyambungkan ulang com.apple.mobile.heartbeat...");
+                                            hb = None;
                                         }
                                     }
-                                    Err(_) => break,
+                                    Err(e) => {
+                                        if !hb_stop.load(Ordering::Relaxed) {
+                                            warn!("Heartbeat get_marco terputus ({e}); menyambungkan ulang...");
+                                        }
+                                        hb = None;
+                                        tokio::time::sleep(Duration::from_millis(800)).await;
+                                    }
                                 }
                             }
                         }
                     });
 
+                    let pf_keepalive = pf.clone();
                     let _ = ready_tx.send(Ok((real_name, major_ios, product_type, native_dims, pf)));
 
+                    // Keep the persistent `"iOSScreenCaptureAssistant"` Lockdown SSL session actively
+                    // serviced every 20s so iOS lockdownd never closes it for idle timeout after 2-5 min!
+                    let mut last_ld_ping = Instant::now();
                     while !stop_bg.load(Ordering::Acquire) {
                         tokio::select! {
                             _ = stop_notify_bg.notified() => break,
-                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                        if stop_bg.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if last_ld_ping.elapsed() >= Duration::from_secs(20) {
+                            last_ld_ping = Instant::now();
+                            let ok = matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    ld_client.get_value(Some("DeviceName"), None),
+                                )
+                                .await,
+                                Ok(Ok(_))
+                            );
+                            if !ok && !stop_bg.load(Ordering::Acquire) {
+                                warn!("Persistent Lockdown SSL idle timeout; membuka ulang sesi 'iOSScreenCaptureAssistant'...");
+                                if let Ok(stream) = open_mux_tcp_stream(
+                                    cmd_tx.clone(),
+                                    LockdownClient::LOCKDOWND_PORT,
+                                )
+                                .await
+                                {
+                                    let mut fresh_ld = LockdownClient::new(idevice::Idevice::new(
+                                        Box::new(stream),
+                                        "iOSScreenCaptureAssistant",
+                                    ));
+                                    if matches!(
+                                        tokio::time::timeout(
+                                            Duration::from_secs(4),
+                                            fresh_ld.start_session(&pf_keepalive),
+                                        )
+                                        .await,
+                                        Ok(Ok(_))
+                                    ) {
+                                        ld_client = fresh_ld;
+                                        info!("Persistent Lockdown SSL berhasil disambungkan ulang!");
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -3566,26 +3713,47 @@ fn bulk_write_qt_timeout(
     if h.is_null() {
         bail!("USB Dock handle tidak aktif");
     }
-    let rc = unsafe {
-        (api.usb_bulk_write)(
-            h,
-            ep_out as c_int,
-            bytes.as_ptr(),
-            bytes.len() as c_int,
-            timeout_ms,
-        )
-    };
-    if rc < 0 {
-        bail!("USB Dock bulk_write gagal ({rc}): {}", usb_err(api));
-    }
-    // Replicate DouWan UsbRecorder::write (0x097B04): send ZLP when len % max_packet_size == 0
-    let mps = max_packet_size.max(64) as usize;
-    if !bytes.is_empty() && (bytes.len() % mps) == 0 {
-        unsafe {
-            let _ = (api.usb_bulk_write)(h, ep_out as c_int, ptr::null(), 0, timeout_ms.min(250));
+    // Normal streaming writes (>= 250ms budget) tolerate transient USB stalls / timeouts via
+    // clear_halt + bounded retry; fast teardown writes (<= 150ms) never delay shutdown.
+    let max_attempts = if timeout_ms >= 250 { 3 } else { 1 };
+    let mut last_rc: c_int = 0;
+    for attempt in 0..max_attempts {
+        let rc = unsafe {
+            (api.usb_bulk_write)(
+                h,
+                ep_out as c_int,
+                bytes.as_ptr(),
+                bytes.len() as c_int,
+                timeout_ms,
+            )
+        };
+        if rc >= 0 {
+            // Replicate DouWan UsbRecorder::write (0x097B04): send ZLP when len % max_packet_size == 0
+            let mps = max_packet_size.max(64) as usize;
+            if !bytes.is_empty() && (bytes.len() % mps) == 0 {
+                unsafe {
+                    let _ =
+                        (api.usb_bulk_write)(h, ep_out as c_int, ptr::null(), 0, timeout_ms.min(250));
+                }
+            }
+            return Ok(());
+        }
+        last_rc = rc;
+        if attempt + 1 < max_attempts {
+            warn!(
+                "USB Dock bulk_write transient error ({rc}: {}, attempt {}/{max_attempts}); retrying...",
+                usb_err(api),
+                attempt + 1
+            );
+            if rc != LIBUSB0_ETIMEDOUT {
+                unsafe {
+                    let _ = (api.usb_clear_halt)(h, ep_out as c_uint);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(12));
         }
     }
-    Ok(())
+    bail!("USB Dock bulk_write gagal ({last_rc}): {}", usb_err(api));
 }
 
 struct UsbDockHandleGuard {
@@ -4187,6 +4355,39 @@ fn run_dock_via_system_usbmuxd(
 /// - Device-native Retina resolution negotiation (auto-queried per plugged-in iPhone/iPad),
 /// - Lossless 48 kHz stereo LPCM audio (`EAT!`) + zero-cap 60/120fps low-latency decoder pipeline.
 #[allow(clippy::too_many_arguments)]
+struct UsbPowerKeepAwakeGuard;
+
+impl UsbPowerKeepAwakeGuard {
+    fn acquire() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+            const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            let _ = SetThreadExecutionState(
+                ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+            );
+        }
+        Self
+    }
+}
+
+impl Drop for UsbPowerKeepAwakeGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            const ES_CONTINUOUS: u32 = 0x8000_0000;
+            unsafe extern "system" {
+                fn SetThreadExecutionState(es_flags: u32) -> u32;
+            }
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
 pub fn run_usb_dock_session(
     udid: String,
     device_name: String,
@@ -4208,6 +4409,7 @@ pub fn run_usb_dock_session(
         }
     }
     let _active_guard = ActiveFlagReset;
+    let _power_guard = UsbPowerKeepAwakeGuard::acquire();
 
     let api = match libusb0() {
         Ok(a) if find_target_device(a, &udid).is_some() => a,
@@ -4445,6 +4647,9 @@ struct DockProtocolState {
     handshake_seen: bool,
     connected_emitted: bool,
     ping_sent: bool,
+    last_ping_sent_at: Option<Instant>,
+    last_any_rx: Instant,
+    last_video_rx: Instant,
     hpd1_sent: bool,
     proactive_ping_at: Option<Instant>,
     pending_hpd1_at: Option<Instant>,
@@ -4522,6 +4727,9 @@ impl DockProtocolState {
             handshake_seen: false,
             connected_emitted: false,
             ping_sent: false,
+            last_ping_sent_at: None,
+            last_any_rx: Instant::now(),
+            last_video_rx: Instant::now(),
             hpd1_sent: false,
             proactive_ping_at: None,
             pending_hpd1_at: None,
@@ -4651,6 +4859,7 @@ impl DockProtocolState {
         {
             self.proactive_ping_at = None;
             self.ping_sent = true;
+            self.last_ping_sent_at = Some(now);
             let ping = build_ping_packet();
             write_pkt(&ping)?;
             info!("Proactive PING (16B, +100ms) terkirim ke perangkat Apple");
@@ -4765,20 +4974,26 @@ fn handle_dock_frame(
     let top_magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     if matches!(top_magic, MAGIC_PING | MAGIC_SYNC | MAGIC_ASYN) {
         st.handshake_seen = true;
+        st.last_any_rx = Instant::now();
     }
 
     match top_magic {
         MAGIC_PING => {
-            // Replicate DouWan IRecorder::onPing (0x093A6A -> 0x094DC0):
-            // Reply with 16-byte PING once if not already sent by the +100ms timer.
-            if !st.ping_sent {
+            // Replicate DouWan IRecorder::onPing (0x093A6A -> 0x094DC0) & WiredCast QuickTimeSession:
+            // Deduplicate only within 1.5s of our initial +100ms proactive PING, and ALWAYS reply to
+            // any subsequent keepalive PING sent by iOS later in a long session!
+            let recently_replied = st
+                .last_ping_sent_at
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+            if !st.ping_sent || !recently_replied {
                 st.ping_sent = true;
                 st.proactive_ping_at = None;
+                st.last_ping_sent_at = Some(Instant::now());
                 let ping = build_ping_packet();
                 write_pkt(&ping)?;
                 info!("PING diterima dari iPhone (0x2A) -> membalas PING (16B)");
             } else {
-                debug!("PING diterima dari iPhone (0x2A) — PING host sudah terkirim");
+                debug!("PING diterima dari iPhone (0x2A) — PING host baru saja terkirim");
             }
         }
         MAGIC_SYNC => {
@@ -4966,6 +5181,7 @@ fn handle_dock_frame(
                     if st.stopping {
                         return Ok(());
                     }
+                    st.last_video_rx = Instant::now();
                     // Send ASYN_NEED immediately in <0.02ms on every ASYN_FEED (our >105 FPS multi-core
                     // Frame+Slice decoder outruns 60fps with zero backlog!), preventing iOS FigScreenCapture
                     // from ever triggering `ConsumedAtLeast16msLate` / `QualityOfServiceDegraded` or halving FPS!
@@ -5462,6 +5678,7 @@ fn run_dock_protocol_loop(
     ) {
         let mut contexts = [ptr::null_mut(); URB_COUNT];
         let mut buffers: Vec<Vec<u8>> = (0..URB_COUNT).map(|_| vec![0u8; URB_BUF_SIZE]).collect();
+        let mut slot_submitted = [false; URB_COUNT];
         let mut async_ok = true;
 
         unsafe {
@@ -5479,13 +5696,19 @@ fn run_dock_protocol_loop(
                     async_ok = false;
                     break;
                 }
+                slot_submitted[i] = true;
             }
         }
 
         if async_ok {
             info!("Menggunakan {URB_COUNT}-slot Async USB Bulk Ring untuk Dock Connector");
             let mut slot = 0usize;
-            let mut consecutive_errs = 0u32;
+            let mut ring_recoveries = 0u32;
+            let mut err_streak_start: Option<Instant> = None;
+            let mut last_need_nudge = Instant::now();
+            let mut need_nudges: u32 = 0;
+            let mut last_silence_nudge = Instant::now();
+            let mut silence_nudges: u32 = 0;
             let mut loop_res = Ok(());
 
             while !stop.load(Ordering::Relaxed) {
@@ -5500,49 +5723,79 @@ fn run_dock_protocol_loop(
                     }
                 }
 
-                // Hardware USB interrupts still wake `reap_fn` immediately (<0.05 ms) on packet
-                // arrival; 20 ms timeout cuts idle/inter-frame kernel syscalls 10x (500/s -> <=50/s).
-                let n = unsafe { reap_fn(contexts[slot], 20) };
-                if n > 0 {
-                    consecutive_errs = 0;
-                    rx_buf.extend_from_slice(&buffers[slot][..n as usize]);
-                    unsafe {
-                        let _ = submit_fn(
+                // Ensure the target slot is armed before reaping (prevents -22 EINVAL after partial error)
+                if !slot_submitted[slot] {
+                    let s_rc = unsafe {
+                        submit_fn(
                             contexts[slot],
                             buffers[slot].as_mut_ptr(),
                             URB_BUF_SIZE as c_int,
-                        );
+                        )
+                    };
+                    if s_rc >= 0 {
+                        slot_submitted[slot] = true;
                     }
+                }
+
+                // Hardware USB interrupts still wake `reap_fn` immediately (<0.05 ms) on packet
+                // arrival; 20 ms timeout cuts idle/inter-frame kernel syscalls 10x (500/s -> <=50/s).
+                let n = if slot_submitted[slot] {
+                    unsafe { reap_fn(contexts[slot], 20) }
+                } else {
+                    -5
+                };
+                if n > 0 {
+                    ring_recoveries = 0;
+                    err_streak_start = None;
+                    silence_nudges = 0;
+                    slot_submitted[slot] = false;
+                    rx_buf.extend_from_slice(&buffers[slot][..n as usize]);
+                    let s_rc = unsafe {
+                        submit_fn(
+                            contexts[slot],
+                            buffers[slot].as_mut_ptr(),
+                            URB_BUF_SIZE as c_int,
+                        )
+                    };
+                    slot_submitted[slot] = s_rc >= 0;
                     slot = (slot + 1) % URB_COUNT;
 
                     // Burst-reap any additional already-completed URBs (0ms poll) so large IDR keyframes
                     // spanning >256 KB assemble instantaneously in one pass.
                     for _ in 1..URB_COUNT {
+                        if !slot_submitted[slot] {
+                            break;
+                        }
                         let n_more = unsafe { reap_fn(contexts[slot], 0) };
                         if n_more > 0 {
+                            slot_submitted[slot] = false;
                             rx_buf.extend_from_slice(&buffers[slot][..n_more as usize]);
-                            unsafe {
-                                let _ = submit_fn(
+                            let s_rc = unsafe {
+                                submit_fn(
                                     contexts[slot],
                                     buffers[slot].as_mut_ptr(),
                                     URB_BUF_SIZE as c_int,
-                                );
-                            }
+                                )
+                            };
+                            slot_submitted[slot] = s_rc >= 0;
                             slot = (slot + 1) % URB_COUNT;
                         } else if n_more == 0 {
-                            unsafe {
-                                let _ = submit_fn(
+                            slot_submitted[slot] = false;
+                            let s_rc = unsafe {
+                                submit_fn(
                                     contexts[slot],
                                     buffers[slot].as_mut_ptr(),
                                     URB_BUF_SIZE as c_int,
-                                );
-                            }
+                                )
+                            };
+                            slot_submitted[slot] = s_rc >= 0;
                             slot = (slot + 1) % URB_COUNT;
                         } else {
                             break;
                         }
                     }
 
+                    let prev_video_rx = st.last_video_rx;
                     let mut write_fn = |pkt: &[u8]| {
                         bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)
                     };
@@ -5559,36 +5812,115 @@ fn run_dock_protocol_loop(
                         loop_res = Err(err);
                         break;
                     }
+                    if st.last_video_rx != prev_video_rx {
+                        need_nudges = 0;
+                    }
                     guard.device_audio_clock_ref = st.device_audio_clock_ref;
                 } else if n == 0 {
-                    unsafe {
-                        let _ = submit_fn(
+                    slot_submitted[slot] = false;
+                    let s_rc = unsafe {
+                        submit_fn(
                             contexts[slot],
                             buffers[slot].as_mut_ptr(),
                             URB_BUF_SIZE as c_int,
-                        );
-                    }
+                        )
+                    };
+                    slot_submitted[slot] = s_rc >= 0;
                     slot = (slot + 1) % URB_COUNT;
                 } else if n == LIBUSB0_ETIMEDOUT {
+                    // In-place QuickTime silence/stall recovery:
+                    // 1. If a single ASYN_NEED got lost during a bus hiccup, nudge NEED so iOS resumes video.
+                    if st.cvrp_active
+                        && !st.stopping
+                        && let Some(need) = st.need_msg
+                        && st.last_video_rx.elapsed() >= Duration::from_millis(2500)
+                        && last_need_nudge.elapsed() >= Duration::from_secs(2)
+                        && need_nudges < 3
+                    {
+                        need_nudges += 1;
+                        last_need_nudge = Instant::now();
+                        info!(
+                            "Video Dock diam {:.1}s -> mengirim ulang ASYN NEED (nudge #{need_nudges})",
+                            st.last_video_rx.elapsed().as_secs_f32()
+                        );
+                        let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &need);
+                    }
+                    // 2. If complete 0x2A USB silence persists >= 6s, probe with PING + clear_halt
+                    if !st.stopping
+                        && st.last_any_rx.elapsed() >= Duration::from_secs(6)
+                        && last_silence_nudge.elapsed() >= Duration::from_secs(4)
+                    {
+                        silence_nudges += 1;
+                        last_silence_nudge = Instant::now();
+                        warn!(
+                            "Pipa USB 0x2A diam {:.1}s -> mengirim keepalive PING pemulihan (#{silence_nudges})",
+                            st.last_any_rx.elapsed().as_secs_f32()
+                        );
+                        if silence_nudges >= 2 {
+                            unsafe {
+                                let _ = (api.usb_clear_halt)(h_raw, qt.ep_out as c_uint);
+                            }
+                        }
+                        let ping = build_ping_packet();
+                        st.last_ping_sent_at = Some(Instant::now());
+                        let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &ping);
+                        if let Some(need) = st.need_msg {
+                            let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &need);
+                        }
+                    }
                     continue;
                 } else {
-                    consecutive_errs += 1;
-                    if consecutive_errs > 6 {
+                    // Prevent 8-URB cancel cascade disconnect on a single transient xHCI CRC / bus glitch:
+                    // cancel the entire ring, clear_halt on ep_in (and ep_out on repeat), pause with
+                    // backoff, and re-arm all 8 slots cleanly. Real cable unplug still fails out in ~2.5s.
+                    ring_recoveries = ring_recoveries.saturating_add(1);
+                    let streak_start = *err_streak_start.get_or_insert_with(Instant::now);
+                    let err_str = usb_err(api);
+                    if ring_recoveries >= 6 && streak_start.elapsed() >= Duration::from_millis(2500)
+                    {
                         loop_res = Err(anyhow!(
-                            "Koneksi USB Dock Connector terputus ({n}): {}",
-                            usb_err(api)
+                            "Koneksi USB Dock Connector terputus ({n}, recoveries={ring_recoveries}): {err_str}"
                         ));
                         break;
                     }
+                    warn!(
+                        "USB 0x2A transient error ({n}: {err_str}, ring recovery #{ring_recoveries}); clear_halt & re-arm 8-URB ring..."
+                    );
                     unsafe {
-                        let _ = cancel_fn(contexts[slot]);
-                        let _ = submit_fn(
-                            contexts[slot],
-                            buffers[slot].as_mut_ptr(),
-                            URB_BUF_SIZE as c_int,
-                        );
+                        for i in 0..URB_COUNT {
+                            if !contexts[i].is_null() {
+                                let _ = cancel_fn(contexts[i]);
+                            }
+                            slot_submitted[i] = false;
+                        }
+                        let _ = (api.usb_clear_halt)(h_raw, qt.ep_in as c_uint);
+                        if ring_recoveries >= 2 {
+                            let _ = (api.usb_clear_halt)(h_raw, qt.ep_out as c_uint);
+                        }
                     }
-                    slot = (slot + 1) % URB_COUNT;
+                    let backoff_ms = match ring_recoveries {
+                        1 => 40,
+                        2 => 80,
+                        3 => 150,
+                        _ => 250,
+                    };
+                    if !sleep_interruptible(Duration::from_millis(backoff_ms), stop) {
+                        break;
+                    }
+                    unsafe {
+                        for i in 0..URB_COUNT {
+                            let s_rc = submit_fn(
+                                contexts[i],
+                                buffers[i].as_mut_ptr(),
+                                URB_BUF_SIZE as c_int,
+                            );
+                            slot_submitted[i] = s_rc >= 0;
+                        }
+                    }
+                    slot = 0;
+                    if let Some(need) = st.need_msg {
+                        let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &need);
+                    }
                 }
             }
 
@@ -5632,6 +5964,7 @@ fn run_dock_protocol_loop(
     // Synchronous Bulk IN fallback
     let mut read_buf = vec![0u8; URB_BUF_SIZE];
     let mut consecutive_errs = 0u32;
+    let mut err_streak_start: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         poll_dock_inputs(&mut st);
         {
@@ -5650,6 +5983,7 @@ fn run_dock_protocol_loop(
         };
         if n > 0 {
             consecutive_errs = 0;
+            err_streak_start = None;
             rx_buf.extend_from_slice(&read_buf[..n as usize]);
             let mut write_fn =
                 |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
@@ -5668,11 +6002,18 @@ fn run_dock_protocol_loop(
             continue;
         } else {
             consecutive_errs += 1;
-            if consecutive_errs > 6 {
+            let streak_start = *err_streak_start.get_or_insert_with(Instant::now);
+            if consecutive_errs >= 8 && streak_start.elapsed() >= Duration::from_millis(2500) {
                 bail!(
                     "Koneksi USB Dock Connector terputus ({n}): {}",
                     usb_err(api)
                 );
+            }
+            unsafe {
+                let _ = (api.usb_clear_halt)(h_raw, qt.ep_in as c_uint);
+            }
+            if !sleep_interruptible(Duration::from_millis(60), stop) {
+                break;
             }
         }
     }
@@ -5980,6 +6321,33 @@ mod tests {
                 .unwrap();
         }
         assert!(sent_pkts.is_empty());
+
+        // Step B2: Verify mid-session keepalive PING (>= 1.5s after startup PING) ALWAYS gets a 16B PING reply!
+        st.last_ping_sent_at = Instant::now().checked_sub(Duration::from_secs(5));
+        rx_buf.extend_from_slice(&build_ping_packet());
+        {
+            let mut w = |p: &[u8]| -> Result<()> {
+                sent_pkts.push(p.to_vec());
+                Ok(())
+            };
+            drain_framed_packets(
+                &mut rx_buf,
+                &mut rx_pos,
+                "iPhone 15 Pro",
+                &ev_tx,
+                &mut st,
+                &frames,
+                &audio,
+                &mut w,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            sent_pkts,
+            vec![build_ping_packet().to_vec()],
+            "mid-session keepalive PING from iOS must receive a 16B PING reply"
+        );
+        sent_pkts.clear();
 
         // Step C: Primary SYNC cvrp accepted (28B RPLY BEFORE 20B ASYN NEED!) + Secondary SYNC cvrp rejected with 0xFFFFCD92!
         let primary_vref = 0xBEEF_1111_2222_3333u64;

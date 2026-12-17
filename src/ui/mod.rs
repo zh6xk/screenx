@@ -52,6 +52,9 @@ pub struct ScreenXApp {
     connecting_udid: Option<String>,
     active_udid: Option<String>,
     blocked_auto_udid: Option<String>,
+    connected_at: Option<Instant>,
+    auto_reconnect_target: Option<(String, String, Instant)>,
+    auto_reconnect_attempts: u8,
     auto_connect_usb: bool,
     driver_installing: Option<String>,
     airplay_info: Option<(String, String, u16)>,
@@ -140,6 +143,9 @@ impl ScreenXApp {
             connecting_udid: None,
             active_udid: None,
             blocked_auto_udid: None,
+            connected_at: None,
+            auto_reconnect_target: None,
+            auto_reconnect_attempts: 0,
             auto_connect_usb: true,
             driver_installing: None,
             airplay_info: None,
@@ -186,6 +192,7 @@ impl ScreenXApp {
     }
 
     fn connect_usb_device(&mut self, udid: String, name: &str) {
+        self.auto_reconnect_target = None;
         self.connecting_udid = Some(udid.clone());
         self.active_udid = Some(udid.clone());
         self.status_line = format!("Menyambungkan ke {name}...");
@@ -193,6 +200,8 @@ impl ScreenXApp {
     }
 
     fn disconnect_session(&mut self) {
+        self.auto_reconnect_target = None;
+        self.auto_reconnect_attempts = 0;
         if self.recorder.is_some() {
             self.stop_recording();
         }
@@ -534,6 +543,16 @@ impl ScreenXApp {
                     if let Some(ref blocked) = self.blocked_auto_udid {
                         if !devs.iter().any(|d| &d.id == blocked) {
                             self.blocked_auto_udid = None;
+                            self.auto_reconnect_attempts = 0;
+                        }
+                    }
+                    if let Some((ref target_udid, _, _)) = self.auto_reconnect_target {
+                        if !devs.iter().any(|d| &d.id == target_udid) {
+                            // Cable was physically unplugged -> cancel auto-reconnect cleanly
+                            self.auto_reconnect_target = None;
+                            self.auto_reconnect_attempts = 0;
+                            self.pending_restore_home_size = true;
+                            self.status_line = "Terputus".to_string();
                         }
                     }
                     self.devices = devs;
@@ -542,6 +561,7 @@ impl ScreenXApp {
                         && self.connected_name.is_none()
                         && self.connecting_udid.is_none()
                         && self.driver_installing.is_none()
+                        && self.auto_reconnect_target.is_none()
                     {
                         if let Some(ready) = self
                             .devices
@@ -559,17 +579,45 @@ impl ScreenXApp {
                     self.status_line = msg;
                 }
                 BackendEvent::ErrorMessage(err) => {
-                    if let Some(udid) = self
+                    let was_streaming_usb = self.connected_name.is_some()
+                        && self.connected_transport == Some(ConnectionTransport::Usb);
+                    let udid_opt = self
                         .connecting_udid
                         .take()
-                        .or_else(|| self.active_udid.take())
-                        .or_else(|| self.devices.first().map(|d| d.id.clone()))
+                        .or_else(|| self.active_udid.clone())
+                        .or_else(|| self.devices.first().map(|d| d.id.clone()));
+
+                    if was_streaming_usb
+                        && self.auto_connect_usb
+                        && self.auto_reconnect_attempts < 3
+                        && let Some(udid) = udid_opt
                     {
-                        self.blocked_auto_udid = Some(udid);
+                        let dev_name = self
+                            .connected_name
+                            .clone()
+                            .unwrap_or_else(|| "iPhone".to_string());
+                        self.auto_reconnect_attempts =
+                            self.auto_reconnect_attempts.saturating_add(1);
+                        self.auto_reconnect_target = Some((
+                            udid,
+                            dev_name,
+                            Instant::now() + Duration::from_millis(850),
+                        ));
+                        let msg = format!(
+                            "Koneksi USB terganggu — menyambungkan ulang otomatis ({}/3)...",
+                            self.auto_reconnect_attempts
+                        );
+                        self.status_line = msg.clone();
+                        self.toast = Some((msg, Instant::now()));
+                    } else {
+                        self.auto_reconnect_target = None;
+                        if let Some(udid) = udid_opt {
+                            self.blocked_auto_udid = Some(udid);
+                        }
+                        let short = sanitize_toast_message(&err);
+                        self.status_line = short.clone();
+                        self.toast = Some((short, Instant::now()));
                     }
-                    let short = sanitize_toast_message(&err);
-                    self.status_line = short.clone();
-                    self.toast = Some((short, Instant::now()));
                 }
                 BackendEvent::DriverInstalling { device_name } => {
                     self.driver_installing = Some(device_name.clone());
@@ -590,6 +638,8 @@ impl ScreenXApp {
                 } => {
                     self.connected_name = Some(device_name.clone());
                     self.connected_transport = Some(transport);
+                    self.connected_at = Some(Instant::now());
+                    self.auto_reconnect_target = None;
                     self.connecting_udid = None;
                     self.driver_installing = None;
                     self.drawer = ActiveDrawer::None;
@@ -600,11 +650,34 @@ impl ScreenXApp {
                     self.status_line = format!("Menyiapkan layar {device_name}...");
                 }
                 BackendEvent::Disconnected => {
+                    let was_streaming_usb = self.connected_name.is_some()
+                        && self.connected_transport == Some(ConnectionTransport::Usb);
+                    if self.auto_reconnect_target.is_none()
+                        && was_streaming_usb
+                        && self.blocked_auto_udid.is_none()
+                        && self.auto_connect_usb
+                        && self.auto_reconnect_attempts < 3
+                        && let Some(udid) = self.active_udid.clone()
+                    {
+                        let dev_name = self
+                            .connected_name
+                            .clone()
+                            .unwrap_or_else(|| "iPhone".to_string());
+                        self.auto_reconnect_attempts =
+                            self.auto_reconnect_attempts.saturating_add(1);
+                        self.auto_reconnect_target = Some((
+                            udid,
+                            dev_name,
+                            Instant::now() + Duration::from_millis(850),
+                        ));
+                    }
+
                     if self.recorder.is_some() {
                         self.stop_recording();
                     }
                     self.connected_name = None;
                     self.connected_transport = None;
+                    self.connected_at = None;
                     self.connecting_udid = None;
                     self.active_udid = None;
                     self.texture = None;
@@ -616,12 +689,19 @@ impl ScreenXApp {
                     self.resize_settle_at = None;
                     self.resize_origin_size = None;
                     self.last_resize_dir = None;
-                    self.pending_restore_home_size = true;
+                    self.pending_restore_home_size = self.auto_reconnect_target.is_none();
                     self.apply_rotation(Rotation::Deg0);
                     if self.is_fullscreen {
                         self.is_fullscreen = false;
                     }
-                    self.status_line = "Terputus".to_string();
+                    if self.auto_reconnect_target.is_some() {
+                        self.status_line = format!(
+                            "Menyambungkan ulang USB otomatis ({}/3)...",
+                            self.auto_reconnect_attempts
+                        );
+                    } else if self.blocked_auto_udid.is_none() {
+                        self.status_line = "Terputus".to_string();
+                    }
                     window_fx::trim_working_set();
                 }
                 BackendEvent::AirPlayReady {
@@ -1788,6 +1868,33 @@ impl eframe::App for ScreenXApp {
 
         self.poll_backend_events();
         self.handle_shortcuts_and_pointer(&ctx);
+
+        // Reset auto-reconnect retry counter once a mirroring session runs stably for >= 15s
+        if self.auto_reconnect_attempts > 0
+            && self.connected_name.is_some()
+            && self.frames.has_any_frame()
+            && self
+                .connected_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+        {
+            self.auto_reconnect_attempts = 0;
+        }
+
+        // Execute scheduled mid-session USB auto-reconnect after brief 850ms bus settle window
+        if let Some((_, _, due)) = self.auto_reconnect_target {
+            if Instant::now() >= due {
+                if let Some((udid, name, _)) = self.auto_reconnect_target.take()
+                    && self.connected_name.is_none()
+                    && self.connecting_udid.is_none()
+                    && self.driver_installing.is_none()
+                    && self.blocked_auto_udid.as_deref() != Some(udid.as_str())
+                {
+                    self.connect_usb_device(udid, &name);
+                }
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+        }
 
         self.frames.set_hw_decoder_mode(self.settings.hw_decoder);
         self.frames.set_color_space(self.settings.color_space);

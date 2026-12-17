@@ -3,12 +3,14 @@
 mod airplay;
 mod ap_valeria;
 mod audio;
+mod avcodec_dec;
 mod backend;
 mod ncm_net;
 mod ocr;
 mod playfair;
 mod playfair_tables;
 mod recorder;
+mod render_engine;
 mod state;
 mod ui;
 mod usb_dock;
@@ -43,6 +45,8 @@ fn main() -> eframe::Result<()> {
 
     let settings = DisplaySettings::default();
     let frames = FrameStore::new();
+    frames.set_hw_decoder_mode(settings.hw_decoder);
+    frames.set_color_space(settings.color_space);
     let audio = Arc::new(AudioPlayer::new());
 
     let backend = backend::start_backend(
@@ -73,18 +77,18 @@ fn main() -> eframe::Result<()> {
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             wgpu_setup: default_setup,
             surface: eframe::egui_wgpu::SurfaceConfig {
-                // AutoNoVsync unlocks 120Hz/144Hz/240Hz presentation with zero frame-queue latency
-                present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+                // Hardware VSync (Fifo) + opaque window matches DouWan's DWM Independent Flip pacing
+                present_mode: eframe::wgpu::PresentMode::Fifo,
                 desired_maximum_frame_latency: Some(1),
             },
             ..Default::default()
         },
         viewport: ViewportBuilder::default()
             .with_title("ScreenX")
-            .with_inner_size([860.0, 580.0])
-            .with_min_inner_size([360.0, 460.0])
+            .with_inner_size([920.0, 580.0])
+            .with_min_inner_size([420.0, 460.0])
             .with_decorations(false)
-            .with_transparent(true),
+            .with_transparent(false),
         ..Default::default()
     };
 

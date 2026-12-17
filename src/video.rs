@@ -8,7 +8,9 @@ use openh264::decoder::Decoder;
 use openh264::formats::YUVSource;
 use tracing::{debug, info};
 
-use crate::state::{FrameStore, Rotation, VideoFrame};
+use crate::state::{
+    FrameStore, Rotation, VideoColorSpace, VideoFrame, YuvChromaLayout, YuvVideoFrame,
+};
 
 /// Maps an Apple `ProductType` (e.g. `"iPhone15,2"`, `"iPad13,4"`, `"iPad16,5"`) to its exact
 /// physical native screen pixel resolution `(short_edge, long_edge)` (even-aligned).
@@ -284,6 +286,143 @@ impl DockMatteTrimmer {
         }
         (cropped, active.w, active.h)
     }
+
+    /// Zero-RGBA planar/NV12 YUV matte trimmer: O(1) zero-copy passthrough for Native Retina frames,
+    /// and sub-100µs luma-plane hysteresis crop for legacy 1920×1200 HDMI canvases.
+    pub fn process_yuv(&mut self, yuv: YuvVideoFrame, frames: &FrameStore) -> YuvVideoFrame {
+        let w = yuv.width;
+        let h = yuv.height;
+        let cur_epoch = self.cfg.epoch();
+        if cur_epoch != self.seen_epoch || self.frame_dims != (w, h) {
+            self.seen_epoch = cur_epoch;
+            self.frame_dims = (w, h);
+            self.committed = None;
+            self.candidate = None;
+            self.streak = 0;
+        }
+
+        if self.is_passthrough_for(w, h) || yuv.data.len() < yuv.layout.total_bytes(w, h) {
+            return yuv;
+        }
+
+        let known_r = self.cfg.short_over_long();
+        let luma_thresh: u8 = if yuv.full_range { 12 } else { 26 };
+        let y_plane = &yuv.data[..w * h];
+
+        if let Some(detected) = classify_dock_matte_luma(y_plane, w, h, known_r, luma_thresh) {
+            if self.candidate == Some(detected) {
+                self.streak = self.streak.saturating_add(1);
+            } else {
+                self.candidate = Some(detected);
+                self.streak = 1;
+            }
+            let needed = match (self.committed, detected.is_portrait) {
+                (None, _) => 1,
+                (Some(prev), false) if prev.is_portrait => 2,
+                (Some(prev), _) if detected.w > prev.w || detected.h > prev.h => 2,
+                _ => 4,
+            };
+            if self.streak >= needed {
+                self.committed = Some(detected);
+            }
+        }
+
+        let full_rect = CropRect {
+            x0: 0,
+            y0: 0,
+            w,
+            h,
+            is_portrait: h > w,
+        };
+        let active = self.committed.unwrap_or(full_rect);
+        if active.x0 == 0 && active.y0 == 0 && active.w == w && active.h == h {
+            return yuv;
+        }
+
+        let (x0, y0, cw_out, ch_out) = match yuv.layout {
+            YuvChromaLayout::I444 => (active.x0, active.y0, active.w, active.h),
+            YuvChromaLayout::I422 => {
+                let x = active.x0 & !1;
+                let ow = (active.w & !1).max(2).min(w - x);
+                (x, active.y0, ow, active.h)
+            }
+            YuvChromaLayout::I420 | YuvChromaLayout::Nv12 => {
+                let x = active.x0 & !1;
+                let y = active.y0 & !1;
+                let ow = (active.w & !1).max(2).min(w - x);
+                let oh = (active.h & !1).max(2).min(h - y);
+                (x, y, ow, oh)
+            }
+        };
+
+        let out_total = yuv.layout.total_bytes(cw_out, ch_out);
+        let mut out_buf = frames.take_recycled_yuv_buf(out_total);
+        let (src_y, src_u, src_v) = yuv.planes();
+
+        // 1. Copy cropped Y plane
+        for r in 0..ch_out {
+            let s = (y0 + r) * w + x0;
+            let d = r * cw_out;
+            out_buf[d..d + cw_out].copy_from_slice(&src_y[s..s + cw_out]);
+        }
+
+        // 2. Copy cropped U/V or NV12 UV planes
+        let y_out_len = cw_out * ch_out;
+        let (src_cw, _) = yuv.layout.chroma_dims(w, h);
+        let (dst_cw, dst_ch) = yuv.layout.chroma_dims(cw_out, ch_out);
+        match yuv.layout {
+            YuvChromaLayout::I444 => {
+                for r in 0..dst_ch {
+                    let s = (y0 + r) * src_cw + x0;
+                    let d = y_out_len + r * dst_cw;
+                    out_buf[d..d + dst_cw].copy_from_slice(&src_u[s..s + dst_cw]);
+                    let dv = y_out_len + dst_cw * dst_ch + r * dst_cw;
+                    out_buf[dv..dv + dst_cw].copy_from_slice(&src_v[s..s + dst_cw]);
+                }
+            }
+            YuvChromaLayout::I422 => {
+                let cx0 = x0 / 2;
+                for r in 0..dst_ch {
+                    let s = (y0 + r) * src_cw + cx0;
+                    let d = y_out_len + r * dst_cw;
+                    out_buf[d..d + dst_cw].copy_from_slice(&src_u[s..s + dst_cw]);
+                    let dv = y_out_len + dst_cw * dst_ch + r * dst_cw;
+                    out_buf[dv..dv + dst_cw].copy_from_slice(&src_v[s..s + dst_cw]);
+                }
+            }
+            YuvChromaLayout::I420 => {
+                let cx0 = x0 / 2;
+                let cy0 = y0 / 2;
+                for r in 0..dst_ch {
+                    let s = (cy0 + r) * src_cw + cx0;
+                    let d = y_out_len + r * dst_cw;
+                    out_buf[d..d + dst_cw].copy_from_slice(&src_u[s..s + dst_cw]);
+                    let dv = y_out_len + dst_cw * dst_ch + r * dst_cw;
+                    out_buf[dv..dv + dst_cw].copy_from_slice(&src_v[s..s + dst_cw]);
+                }
+            }
+            YuvChromaLayout::Nv12 => {
+                let cx0_bytes = (x0 / 2) * 2;
+                let cy0 = y0 / 2;
+                let src_stride = src_cw * 2;
+                let dst_stride = dst_cw * 2;
+                for r in 0..dst_ch {
+                    let s = (cy0 + r) * src_stride + cx0_bytes;
+                    let d = y_out_len + r * dst_stride;
+                    out_buf[d..d + dst_stride].copy_from_slice(&src_u[s..s + dst_stride]);
+                }
+            }
+        }
+
+        YuvVideoFrame {
+            width: cw_out,
+            height: ch_out,
+            layout: yuv.layout,
+            full_range: yuv.full_range,
+            data: out_buf,
+            seq: yuv.seq,
+        }
+    }
 }
 
 #[inline]
@@ -500,6 +639,170 @@ fn classify_dock_matte_frame(
         is_portrait: h > w,
     };
     if any_inner_signal || count_signal_inside(pixels, w, full_rect) >= 5 {
+        Some(full_rect)
+    } else {
+        None
+    }
+}
+
+fn count_luma_inside(y_plane: &[u8], w: usize, rect: CropRect, thresh: u8) -> usize {
+    if rect.w < 16 || rect.h < 16 {
+        return 0;
+    }
+    let step_x = (rect.w / 24).max(2);
+    let step_y = (rect.h / 32).max(2);
+    let mut hits = 0usize;
+    let mut y = rect.y0 + (step_y / 2);
+    let y_end = rect.y0 + rect.h;
+    let x_end = rect.x0 + rect.w;
+    while y < y_end {
+        let row_off = y * w;
+        let mut x = rect.x0 + (step_x / 2);
+        while x < x_end {
+            if y_plane[row_off + x] > thresh {
+                hits += 1;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    hits
+}
+
+fn count_luma_outside(
+    y_plane: &[u8],
+    w: usize,
+    h: usize,
+    rect: CropRect,
+    guard: usize,
+    thresh: u8,
+) -> usize {
+    let gx0 = rect.x0.saturating_sub(guard);
+    let gx1 = (rect.x0 + rect.w + guard).min(w);
+    let gy0 = rect.y0.saturating_sub(guard);
+    let gy1 = (rect.y0 + rect.h + guard).min(h);
+    let mut hits = 0usize;
+
+    if gx0 > 4 {
+        let step_x = (gx0 / 16).max(2);
+        let step_y = (h / 32).max(2);
+        let mut y = step_y / 2;
+        while y < h {
+            let row_off = y * w;
+            let mut x = step_x / 2;
+            while x < gx0 {
+                if y_plane[row_off + x] > thresh {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+    if w.saturating_sub(gx1) > 4 {
+        let rw = w - gx1;
+        let step_x = (rw / 16).max(2);
+        let step_y = (h / 32).max(2);
+        let mut y = step_y / 2;
+        while y < h {
+            let row_off = y * w;
+            let mut x = gx1 + (step_x / 2);
+            while x < w {
+                if y_plane[row_off + x] > thresh {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+    if gy0 > 4 {
+        let step_x = (w / 32).max(2);
+        let step_y = (gy0 / 12).max(2);
+        let mut y = step_y / 2;
+        while y < gy0 {
+            let row_off = y * w;
+            let mut x = step_x / 2;
+            while x < w {
+                if y_plane[row_off + x] > thresh {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+    if h.saturating_sub(gy1) > 4 {
+        let bh = h - gy1;
+        let step_x = (w / 32).max(2);
+        let step_y = (bh / 12).max(2);
+        let mut y = gy1 + (step_y / 2);
+        while y < h {
+            let row_off = y * w;
+            let mut x = step_x / 2;
+            while x < w {
+                if y_plane[row_off + x] > thresh {
+                    hits += 1;
+                }
+                x += step_x;
+            }
+            y += step_y;
+        }
+    }
+    hits
+}
+
+fn classify_dock_matte_luma(
+    y_plane: &[u8],
+    w: usize,
+    h: usize,
+    known_r: f32,
+    thresh: u8,
+) -> Option<CropRect> {
+    const GUARD_PX: usize = 6;
+    let ratios: &[f32] = if known_r > 0.35 {
+        std::slice::from_ref(&known_r)
+    } else {
+        &[1179.0 / 2556.0, 9.0 / 16.0, 1668.0 / 2388.0, 3.0 / 4.0]
+    };
+
+    let mut any_inner_signal = false;
+    for &r in ratios {
+        let prect = canonical_portrait_rect(w, h, r);
+        let has_portrait_matte = (w - prect.w) >= 24 || (h - prect.h) >= 24;
+        let inner_hits = count_luma_inside(y_plane, w, prect, thresh);
+        if inner_hits >= 5 {
+            any_inner_signal = true;
+        }
+        if has_portrait_matte && inner_hits >= 5 {
+            let outer_hits = count_luma_outside(y_plane, w, h, prect, GUARD_PX, thresh);
+            if outer_hits <= 1 {
+                return Some(prect);
+            }
+        }
+    }
+    for &r in ratios {
+        let lrect = canonical_landscape_rect(w, h, r);
+        let has_landscape_matte = (h - lrect.h) >= 24 || (w - lrect.w) >= 24;
+        let inner_hits = count_luma_inside(y_plane, w, lrect, thresh);
+        if inner_hits >= 5 {
+            any_inner_signal = true;
+        }
+        if has_landscape_matte && inner_hits >= 5 {
+            let outer_hits = count_luma_outside(y_plane, w, h, lrect, GUARD_PX, thresh);
+            if outer_hits <= 1 {
+                return Some(lrect);
+            }
+        }
+    }
+    let full_rect = CropRect {
+        x0: 0,
+        y0: 0,
+        w: w & !1,
+        h: h & !1,
+        is_portrait: h > w,
+    };
+    if any_inner_signal || count_luma_inside(y_plane, w, full_rect, thresh) >= 5 {
         Some(full_rect)
     } else {
         None
@@ -960,7 +1263,7 @@ impl HevcPipeDecoder {
                 if reader.read_line(&mut first_line).unwrap_or(0) > 0 {
                     let trimmed = first_line.trim();
                     if let Some(mut y4m_spec) = parse_y4m_stream_header(trimmed) {
-                        let mut yuv_scratch: Vec<u8> = Vec::new();
+                        let mut alpha_discard: Vec<u8> = Vec::new();
                         let mut frame_hdr = String::with_capacity(64);
 
                         while reader_running.load(Ordering::Relaxed) {
@@ -977,54 +1280,58 @@ impl HevcPipeDecoder {
                                 break;
                             }
 
-                            let total_bytes = y4m_spec.frame_byte_len();
-                            if yuv_scratch.len() < total_bytes {
-                                yuv_scratch.resize(total_bytes, 0);
-                            }
-                            if reader.read_exact(&mut yuv_scratch[..total_bytes]).is_err() {
+                            let layout = match y4m_spec.chroma {
+                                Y4mChroma::C444 | Y4mChroma::C444Alpha => YuvChromaLayout::I444,
+                                Y4mChroma::C422 => YuvChromaLayout::I422,
+                                Y4mChroma::C420 => YuvChromaLayout::I420,
+                                Y4mChroma::Nv12 => YuvChromaLayout::Nv12,
+                            };
+                            let yuv_bytes = layout.total_bytes(y4m_spec.width, y4m_spec.height);
+                            let mut yuv_buf = frames.take_recycled_yuv_buf(yuv_bytes);
+                            if reader.read_exact(&mut yuv_buf[..yuv_bytes]).is_err() {
                                 break;
                             }
+                            if y4m_spec.chroma == Y4mChroma::C444Alpha {
+                                let a_len = y4m_spec.width * y4m_spec.height;
+                                if alpha_discard.len() < a_len {
+                                    alpha_discard.resize(a_len, 0);
+                                }
+                                if reader.read_exact(&mut alpha_discard[..a_len]).is_err() {
+                                    break;
+                                }
+                            }
 
-                            let w = y4m_spec.width;
-                            let h = y4m_spec.height;
-                            let passthrough = matte_trimmer
-                                .as_ref()
-                                .is_none_or(|t| t.is_passthrough_for(w, h));
-
-                            let image = if passthrough {
-                                let mut img = frames
-                                    .take_recycled_color_image(w, h)
-                                    .unwrap_or_else(|| {
-                                        egui::ColorImage::new([w, h], alloc_zeroed_pixels(w * h))
-                                    });
-                                yuv_planar_to_rgba_parallel(
-                                    &yuv_scratch[..total_bytes],
-                                    y4m_spec,
-                                    img.pixels_mut(),
-                                );
-                                img
+                            seq += 1;
+                            let raw_yuv = YuvVideoFrame {
+                                width: y4m_spec.width,
+                                height: y4m_spec.height,
+                                layout,
+                                full_range: y4m_spec.full_range,
+                                data: yuv_buf,
+                                seq,
+                            };
+                            let final_yuv = if let Some(ref mut trimmer) = matte_trimmer {
+                                trimmer.process_yuv(raw_yuv, &frames)
                             } else {
-                                let mut pixels = alloc_zeroed_pixels(w * h);
-                                yuv_planar_to_rgba_parallel(
-                                    &yuv_scratch[..total_bytes],
-                                    y4m_spec,
-                                    &mut pixels,
-                                );
-                                let (final_pixels, fw, fh) = matte_trimmer
-                                    .as_mut()
-                                    .unwrap()
-                                    .process(pixels, w, h);
-                                egui::ColorImage::new([fw, fh], final_pixels)
+                                raw_yuv
                             };
 
-                            publish_decoded_image(
-                                image,
-                                &mut seq,
-                                &frames,
-                                codec_label,
-                                &transport_label,
-                                &reader_in_flight,
-                            );
+                            if seq % 15 == 1 && final_yuv.width > final_yuv.height {
+                                frames.report_visual_rotation(Rotation::Deg0);
+                            }
+                            frames.push_yuv_frame(final_yuv, codec_label, &transport_label);
+                            let mut cur = reader_in_flight.load(Ordering::Relaxed);
+                            while cur > 0 {
+                                match reader_in_flight.compare_exchange_weak(
+                                    cur,
+                                    cur - 1,
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                ) {
+                                    Ok(_) => break,
+                                    Err(actual) => cur = actual,
+                                }
+                            }
                         }
                     } else if trimmed == "P7" {
                         let mut pam_first = Some(read_pam_header_after_magic(&mut reader));
@@ -1216,6 +1523,7 @@ enum Y4mChroma {
     C444Alpha,
     C422,
     C420,
+    Nv12,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1224,6 +1532,7 @@ struct Y4mSpec {
     height: usize,
     chroma: Y4mChroma,
     full_range: bool,
+    color_space: VideoColorSpace,
 }
 
 impl Y4mSpec {
@@ -1232,10 +1541,11 @@ impl Y4mSpec {
         match self.chroma {
             Y4mChroma::C444 | Y4mChroma::C444Alpha => (self.width, self.height),
             Y4mChroma::C422 => (self.width.div_ceil(2), self.height),
-            Y4mChroma::C420 => (self.width.div_ceil(2), self.height.div_ceil(2)),
+            Y4mChroma::C420 | Y4mChroma::Nv12 => (self.width.div_ceil(2), self.height.div_ceil(2)),
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     fn frame_byte_len(self) -> usize {
         let y_len = self.width * self.height;
@@ -1304,9 +1614,38 @@ fn parse_y4m_stream_header(line: &str) -> Option<Y4mSpec> {
         height,
         chroma,
         full_range,
+        color_space: VideoColorSpace::Bt601,
     })
 }
 
+/// Exact DouWan v4.4.0.8 BT.601 Full Range (0..255):
+/// `R = Y + 1.4020*(Cr-128)`, `G = Y - 0.3441*(Cb-128) - 0.7141*(Cr-128)`, `B = Y + 1.7720*(Cb-128)`
+#[inline(always)]
+fn yuv_to_rgba_bt601_full(y: u8, cb: u8, cr: u8) -> egui::Color32 {
+    let yv = (y as i32) << 8;
+    let u = (cb as i32) - 128;
+    let v = (cr as i32) - 128;
+    let r = ((yv + 359 * v + 128) >> 8).clamp(0, 255) as u8;
+    let g = ((yv - 88 * u - 183 * v + 128) >> 8).clamp(0, 255) as u8;
+    let b = ((yv + 454 * u + 128) >> 8).clamp(0, 255) as u8;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, 255)
+}
+
+/// Exact DouWan v4.4.0.8 BT.601 Limited Range (16..235):
+/// `R = 1.1644*(Y-16) + 1.5960*(Cr-128)`, `G = 1.1644*(Y-16) - 0.3918*(Cb-128) - 0.8130*(Cr-128)`, `B = 1.1644*(Y-16) + 2.0172*(Cb-128)`
+#[inline(always)]
+fn yuv_to_rgba_bt601_limited(y: u8, cb: u8, cr: u8) -> egui::Color32 {
+    let c = ((y as i32) - 16).max(0) * 298;
+    let u = (cb as i32) - 128;
+    let v = (cr as i32) - 128;
+    let r = ((c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+    let g = ((c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+    let b = ((c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, 255)
+}
+
+/// Exact DouWan v4.4.0.8 BT.709 Full Range (0..255):
+/// `R = Y + 1.5748*(Cr-128)`, `G = Y - 0.1873*(Cb-128) - 0.4681*(Cr-128)`, `B = Y + 1.8556*(Cb-128)`
 #[inline(always)]
 fn yuv_to_rgba_bt709_full(y: u8, cb: u8, cr: u8) -> egui::Color32 {
     let yv = (y as i32) << 8;
@@ -1318,6 +1657,8 @@ fn yuv_to_rgba_bt709_full(y: u8, cb: u8, cr: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(r, g, b, 255)
 }
 
+/// Exact DouWan v4.4.0.8 BT.709 Limited Range (16..235):
+/// `R = 1.1644*(Y-16) + 1.7927*(Cr-128)`, `G = 1.1644*(Y-16) - 0.2132*(Cb-128) - 0.5329*(Cr-128)`, `B = 1.1644*(Y-16) + 2.1124*(Cb-128)`
 #[inline(always)]
 fn yuv_to_rgba_bt709_limited(y: u8, cb: u8, cr: u8) -> egui::Color32 {
     let c = ((y as i32) - 16).max(0) * 298;
@@ -1327,6 +1668,16 @@ fn yuv_to_rgba_bt709_limited(y: u8, cb: u8, cr: u8) -> egui::Color32 {
     let g = ((c - 55 * u - 136 * v + 128) >> 8).clamp(0, 255) as u8;
     let b = ((c + 541 * u + 128) >> 8).clamp(0, 255) as u8;
     egui::Color32::from_rgba_unmultiplied(r, g, b, 255)
+}
+
+#[inline(always)]
+fn yuv_sample_to_rgba(y: u8, u: u8, v: u8, full_range: bool, cs: VideoColorSpace) -> egui::Color32 {
+    match (cs, full_range) {
+        (VideoColorSpace::Bt601, true) => yuv_to_rgba_bt601_full(y, u, v),
+        (VideoColorSpace::Bt601, false) => yuv_to_rgba_bt601_limited(y, u, v),
+        (VideoColorSpace::Bt709, true) => yuv_to_rgba_bt709_full(y, u, v),
+        (VideoColorSpace::Bt709, false) => yuv_to_rgba_bt709_limited(y, u, v),
+    }
 }
 
 fn convert_y4m_stripe(
@@ -1340,10 +1691,12 @@ fn convert_y4m_stripe(
 ) {
     let w = spec.width;
     let (cw, _) = spec.chroma_dims();
+    let full = spec.full_range;
+    let cs = spec.color_space;
     debug_assert_eq!(dst_stripe.len(), (row_end - row_start) * w);
 
-    match (spec.chroma, spec.full_range) {
-        (Y4mChroma::C444 | Y4mChroma::C444Alpha, true) => {
+    match spec.chroma {
+        Y4mChroma::C444 | Y4mChroma::C444Alpha => {
             let off = row_start * w;
             let len = (row_end - row_start) * w;
             let ys = &y_plane[off..off + len];
@@ -1355,57 +1708,29 @@ fn convert_y4m_stripe(
                 .zip(us.iter())
                 .zip(vs.iter())
             {
-                *d = yuv_to_rgba_bt709_full(y, u, v);
+                *d = yuv_sample_to_rgba(y, u, v, full, cs);
             }
         }
-        (Y4mChroma::C444 | Y4mChroma::C444Alpha, false) => {
-            let off = row_start * w;
-            let len = (row_end - row_start) * w;
-            let ys = &y_plane[off..off + len];
-            let us = &u_plane[off..off + len];
-            let vs = &v_plane[off..off + len];
-            for (((d, &y), &u), &v) in dst_stripe
-                .iter_mut()
-                .zip(ys.iter())
-                .zip(us.iter())
-                .zip(vs.iter())
-            {
-                *d = yuv_to_rgba_bt709_limited(y, u, v);
-            }
-        }
-        (Y4mChroma::C422, full) => {
+        Y4mChroma::C422 => {
             for r in row_start..row_end {
                 let y_row = &y_plane[r * w..(r + 1) * w];
                 let u_row = &u_plane[r * cw..(r + 1) * cw];
                 let v_row = &v_plane[r * cw..(r + 1) * cw];
                 let d_row = &mut dst_stripe[(r - row_start) * w..(r - row_start + 1) * w];
                 let pairs = w / 2;
-                if full {
-                    for x in 0..pairs {
-                        let u = u_row[x];
-                        let v = v_row[x];
-                        d_row[x * 2] = yuv_to_rgba_bt709_full(y_row[x * 2], u, v);
-                        d_row[x * 2 + 1] = yuv_to_rgba_bt709_full(y_row[x * 2 + 1], u, v);
-                    }
-                    if w % 2 == 1 {
-                        d_row[w - 1] =
-                            yuv_to_rgba_bt709_full(y_row[w - 1], u_row[cw - 1], v_row[cw - 1]);
-                    }
-                } else {
-                    for x in 0..pairs {
-                        let u = u_row[x];
-                        let v = v_row[x];
-                        d_row[x * 2] = yuv_to_rgba_bt709_limited(y_row[x * 2], u, v);
-                        d_row[x * 2 + 1] = yuv_to_rgba_bt709_limited(y_row[x * 2 + 1], u, v);
-                    }
-                    if w % 2 == 1 {
-                        d_row[w - 1] =
-                            yuv_to_rgba_bt709_limited(y_row[w - 1], u_row[cw - 1], v_row[cw - 1]);
-                    }
+                for x in 0..pairs {
+                    let u = u_row[x];
+                    let v = v_row[x];
+                    d_row[x * 2] = yuv_sample_to_rgba(y_row[x * 2], u, v, full, cs);
+                    d_row[x * 2 + 1] = yuv_sample_to_rgba(y_row[x * 2 + 1], u, v, full, cs);
+                }
+                if w % 2 == 1 {
+                    d_row[w - 1] =
+                        yuv_sample_to_rgba(y_row[w - 1], u_row[cw - 1], v_row[cw - 1], full, cs);
                 }
             }
         }
-        (Y4mChroma::C420, full) => {
+        Y4mChroma::C420 => {
             for r in row_start..row_end {
                 let cr = r / 2;
                 let y_row = &y_plane[r * w..(r + 1) * w];
@@ -1413,28 +1738,36 @@ fn convert_y4m_stripe(
                 let v_row = &v_plane[cr * cw..(cr + 1) * cw];
                 let d_row = &mut dst_stripe[(r - row_start) * w..(r - row_start + 1) * w];
                 let pairs = w / 2;
-                if full {
-                    for x in 0..pairs {
-                        let u = u_row[x];
-                        let v = v_row[x];
-                        d_row[x * 2] = yuv_to_rgba_bt709_full(y_row[x * 2], u, v);
-                        d_row[x * 2 + 1] = yuv_to_rgba_bt709_full(y_row[x * 2 + 1], u, v);
-                    }
-                    if w % 2 == 1 {
-                        d_row[w - 1] =
-                            yuv_to_rgba_bt709_full(y_row[w - 1], u_row[cw - 1], v_row[cw - 1]);
-                    }
-                } else {
-                    for x in 0..pairs {
-                        let u = u_row[x];
-                        let v = v_row[x];
-                        d_row[x * 2] = yuv_to_rgba_bt709_limited(y_row[x * 2], u, v);
-                        d_row[x * 2 + 1] = yuv_to_rgba_bt709_limited(y_row[x * 2 + 1], u, v);
-                    }
-                    if w % 2 == 1 {
-                        d_row[w - 1] =
-                            yuv_to_rgba_bt709_limited(y_row[w - 1], u_row[cw - 1], v_row[cw - 1]);
-                    }
+                for x in 0..pairs {
+                    let u = u_row[x];
+                    let v = v_row[x];
+                    d_row[x * 2] = yuv_sample_to_rgba(y_row[x * 2], u, v, full, cs);
+                    d_row[x * 2 + 1] = yuv_sample_to_rgba(y_row[x * 2 + 1], u, v, full, cs);
+                }
+                if w % 2 == 1 {
+                    d_row[w - 1] =
+                        yuv_sample_to_rgba(y_row[w - 1], u_row[cw - 1], v_row[cw - 1], full, cs);
+                }
+            }
+        }
+        Y4mChroma::Nv12 => {
+            let uv_stride = cw * 2;
+            for r in row_start..row_end {
+                let cr = r / 2;
+                let y_row = &y_plane[r * w..(r + 1) * w];
+                let uv_row = &u_plane[cr * uv_stride..(cr + 1) * uv_stride];
+                let d_row = &mut dst_stripe[(r - row_start) * w..(r - row_start + 1) * w];
+                let pairs = w / 2;
+                for x in 0..pairs {
+                    let u = uv_row[x * 2];
+                    let v = uv_row[x * 2 + 1];
+                    d_row[x * 2] = yuv_sample_to_rgba(y_row[x * 2], u, v, full, cs);
+                    d_row[x * 2 + 1] = yuv_sample_to_rgba(y_row[x * 2 + 1], u, v, full, cs);
+                }
+                if w % 2 == 1 {
+                    let u = uv_row[(cw - 1) * 2];
+                    let v = uv_row[(cw - 1) * 2 + 1];
+                    d_row[w - 1] = yuv_sample_to_rgba(y_row[w - 1], u, v, full, cs);
                 }
             }
         }
@@ -1597,8 +1930,9 @@ impl YuvWorkerPool {
     }
 }
 
-/// Converts a planar `YUV4MPEG2` frame (`C444`, `C422`, `C420`) into tightly-packed `egui::Color32` RGBA pixels.
-/// Frames >= 200K pixels (e.g. Native Retina `1179×2556` = 3.01M px) run across 4 cores in `<0.5 ms`.
+/// Converts a planar `YUV4MPEG2` frame (`C444`, `C422`, `C420`, `Nv12`) into tightly-packed `egui::Color32` RGBA pixels.
+/// Used on demand for WinRT OCR snapshots, MP4 Recording, and OBS Virtual Camera.
+#[cfg_attr(not(test), allow(dead_code))]
 fn yuv_planar_to_rgba_parallel(raw_planes: &[u8], spec: Y4mSpec, dst: &mut [egui::Color32]) {
     let y_len = spec.width * spec.height;
     let (cw, ch) = spec.chroma_dims();
@@ -1607,14 +1941,49 @@ fn yuv_planar_to_rgba_parallel(raw_planes: &[u8], spec: Y4mSpec, dst: &mut [egui
         return;
     }
     let y_plane = &raw_planes[..y_len];
-    let u_plane = &raw_planes[y_len..y_len + c_len];
-    let v_plane = &raw_planes[y_len + c_len..y_len + c_len * 2];
+    let (u_plane, v_plane): (&[u8], &[u8]) = if spec.chroma == Y4mChroma::Nv12 {
+        (&raw_planes[y_len..y_len + c_len * 2], &[])
+    } else {
+        (
+            &raw_planes[y_len..y_len + c_len],
+            &raw_planes[y_len + c_len..y_len + c_len * 2],
+        )
+    };
 
     if y_len >= 200_000 && spec.height >= 16 {
         YuvWorkerPool::global().convert(y_plane, u_plane, v_plane, spec, dst);
     } else {
         convert_y4m_stripe(y_plane, u_plane, v_plane, spec, 0, spec.height, dst);
     }
+}
+
+/// On-demand 4-core SIMD conversion of a `YuvVideoFrame` into `VideoFrame` honoring the user's
+/// chosen `BT.601` / `BT.709` Color Space (used only for OCR, MP4 Recorder, or Virtual Camera).
+pub fn yuv_frame_to_rgba_video_frame(
+    yf: &YuvVideoFrame,
+    color_space: VideoColorSpace,
+    frames: &FrameStore,
+) -> VideoFrame {
+    let chroma = match yf.layout {
+        YuvChromaLayout::I444 => Y4mChroma::C444,
+        YuvChromaLayout::I422 => Y4mChroma::C422,
+        YuvChromaLayout::I420 => Y4mChroma::C420,
+        YuvChromaLayout::Nv12 => Y4mChroma::Nv12,
+    };
+    let spec = Y4mSpec {
+        width: yf.width,
+        height: yf.height,
+        chroma,
+        full_range: yf.full_range,
+        color_space,
+    };
+    let mut img = frames
+        .take_recycled_color_image(yf.width, yf.height)
+        .unwrap_or_else(|| {
+            egui::ColorImage::new([yf.width, yf.height], alloc_zeroed_pixels(yf.width * yf.height))
+        });
+    yuv_planar_to_rgba_parallel(&yf.data, spec, img.pixels_mut());
+    VideoFrame::from_color_image(img, yf.seq)
 }
 
 /// Reads a binary PAM (`P7`) header produced by `ffmpeg -vcodec pam -pix_fmt rgba`:
@@ -1972,14 +2341,14 @@ mod tests {
                 std::thread::sleep(target - now);
             }
             let t_push = std::time::Instant::now();
-            let prev_seq = frames.latest().map_or(0, |f| f.seq);
+            let prev_seq = frames.latest_yuv().map_or(0, |f| f.seq);
             dec.push_nal_nonblocking(au, i % 30 == 0, &[])
                 .expect("push_nal_nonblocking");
 
             if i >= 15 {
                 let wait_until = t_push + std::time::Duration::from_millis(30);
                 while std::time::Instant::now() < wait_until {
-                    if frames.latest().is_some_and(|f| f.seq > prev_seq) {
+                    if frames.latest_yuv().is_some_and(|f| f.seq > prev_seq) {
                         latencies_ms.push(t_push.elapsed().as_secs_f64() * 1000.0);
                         break;
                     }

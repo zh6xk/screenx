@@ -1,8 +1,72 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
+
+/// Planar / Semi-Planar YUV chroma layout uploaded directly to the Direct3D 9 / OpenGL GPU shader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YuvChromaLayout {
+    /// Planar 4:4:4 (`Y`: `w*h`, `U`: `w*h`, `V`: `w*h`).
+    I444,
+    /// Planar 4:2:2 (`Y`: `w*h`, `U`: `ceil(w/2)*h`, `V`: `ceil(w/2)*h`).
+    I422,
+    /// Planar 4:2:0 (`Y`: `w*h`, `U`: `ceil(w/2)*ceil(h/2)`, `V`: `ceil(w/2)*ceil(h/2)`).
+    I420,
+    /// Semi-Planar 4:2:0 (`Y`: `w*h`, interleaved `UV`: `ceil(w/2)*2 * ceil(h/2)`).
+    Nv12,
+}
+
+impl YuvChromaLayout {
+    #[inline]
+    pub fn chroma_dims(self, width: usize, height: usize) -> (usize, usize) {
+        match self {
+            Self::I444 => (width, height),
+            Self::I422 => (width.div_ceil(2), height),
+            Self::I420 | Self::Nv12 => (width.div_ceil(2), height.div_ceil(2)),
+        }
+    }
+
+    #[inline]
+    pub fn total_bytes(self, width: usize, height: usize) -> usize {
+        let y_len = width * height;
+        let (cw, ch) = self.chroma_dims(width, height);
+        y_len + cw * ch * 2
+    }
+}
+
+/// Zero-RGBA planar YUV video frame sent directly from decoder (`avcodec` / `Y4M`) to `Direct3D 9` or `OpenGL`.
+pub struct YuvVideoFrame {
+    pub width: usize,
+    pub height: usize,
+    pub layout: YuvChromaLayout,
+    pub full_range: bool,
+    pub data: Vec<u8>,
+    pub seq: u64,
+}
+
+impl YuvVideoFrame {
+    #[inline]
+    pub fn planes(&self) -> (&[u8], &[u8], &[u8]) {
+        let y_len = self.width * self.height;
+        let (cw, ch) = self.layout.chroma_dims(self.width, self.height);
+        match self.layout {
+            YuvChromaLayout::Nv12 => {
+                let uv_len = cw * ch * 2;
+                (&self.data[..y_len], &self.data[y_len..y_len + uv_len], &[])
+            }
+            _ => {
+                let c_len = cw * ch;
+                (
+                    &self.data[..y_len],
+                    &self.data[y_len..y_len + c_len],
+                    &self.data[y_len + c_len..y_len + c_len * 2],
+                )
+            }
+        }
+    }
+}
 
 /// A decoded RGBA8888 video frame ready for zero-copy GPU upload.
 #[derive(Clone)]
@@ -53,12 +117,17 @@ struct AutoRotationState {
     cvo_seen: bool,
 }
 
-/// Shared latest-frame slot so the UI always renders the freshest frame with zero queueing lag.
-/// Recycles `egui::ColorImage` buffers across frames so 60/120fps native Retina decoding performs
-/// zero steady-state `VirtualAlloc`/page-fault allocations.
+/// Shared latest-frame slot so the dedicated Direct3D 9 / OpenGL render engine always presents
+/// the freshest YUV frame at hardware VSync with zero CPU RGBA conversion and zero queueing lag.
 pub struct FrameStore {
     latest: Mutex<Option<Arc<VideoFrame>>>,
+    latest_yuv: Mutex<Option<Arc<YuvVideoFrame>>>,
     image_pool: Mutex<Vec<egui::ColorImage>>,
+    yuv_pool: Mutex<Vec<Vec<u8>>>,
+    render_wake: Arc<(Mutex<u64>, Condvar)>,
+    native_stage_active: AtomicBool,
+    hw_decoder_mode: AtomicU8,
+    color_space_mode: AtomicU8,
     stats: Mutex<StreamStats>,
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
@@ -78,6 +147,7 @@ pub struct StreamStats {
     pub height: usize,
     pub codec: String,
     pub transport: String,
+    pub hw_decoder_active: String,
     pub frames_received: u64,
     pub last_frame_time: Option<Instant>,
     pub audio_active: bool,
@@ -88,13 +158,79 @@ impl FrameStore {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             latest: Mutex::new(None),
+            latest_yuv: Mutex::new(None),
             image_pool: Mutex::new(Vec::with_capacity(4)),
+            yuv_pool: Mutex::new(Vec::with_capacity(4)),
+            render_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
+            native_stage_active: AtomicBool::new(false),
+            hw_decoder_mode: AtomicU8::new(HwDecoderMode::Auto as u8),
+            color_space_mode: AtomicU8::new(VideoColorSpace::Bt601 as u8),
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
             recorder_tap: Mutex::new(None),
             auto_rot: Mutex::new(AutoRotationState::default()),
         })
+    }
+
+    pub fn render_wake_handle(&self) -> Arc<(Mutex<u64>, Condvar)> {
+        Arc::clone(&self.render_wake)
+    }
+
+    pub fn notify_render_engine(&self) {
+        let (lock, cv) = &*self.render_wake;
+        let mut g = lock.lock();
+        *g = g.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    pub fn set_native_stage_active(&self, active: bool) {
+        self.native_stage_active.store(active, Ordering::Relaxed);
+    }
+
+    pub fn is_native_stage_active(&self) -> bool {
+        self.native_stage_active.load(Ordering::Relaxed)
+    }
+
+    pub fn hw_decoder_mode(&self) -> HwDecoderMode {
+        HwDecoderMode::from_u8(self.hw_decoder_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_hw_decoder_mode(&self, mode: HwDecoderMode) {
+        self.hw_decoder_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    pub fn color_space(&self) -> VideoColorSpace {
+        VideoColorSpace::from_u8(self.color_space_mode.load(Ordering::Relaxed))
+    }
+
+    pub fn set_color_space(&self, cs: VideoColorSpace) {
+        self.color_space_mode.store(cs as u8, Ordering::Relaxed);
+        self.notify_render_engine();
+    }
+
+    pub fn set_hw_decoder_label(&self, label: impl Into<String>) {
+        self.stats.lock().hw_decoder_active = label.into();
+    }
+
+    /// Reuses a pre-faulted planar YUV byte buffer of at least `needed_len` bytes.
+    pub fn take_recycled_yuv_buf(&self, needed_len: usize) -> Vec<u8> {
+        let mut pool = self.yuv_pool.lock();
+        if let Some(pos) = pool.iter().position(|b| b.capacity() >= needed_len) {
+            let mut buf = pool.swap_remove(pos);
+            buf.resize(needed_len, 0);
+            return buf;
+        }
+        vec![0u8; needed_len]
+    }
+
+    fn recycle_yuv_frame(&self, old: Arc<YuvVideoFrame>) {
+        if let Ok(yf) = Arc::try_unwrap(old) {
+            let mut pool = self.yuv_pool.lock();
+            if pool.len() < 4 {
+                pool.push(yf.data);
+            }
+        }
     }
 
     /// Reuses a hot, already page-faulted `egui::ColorImage` of exact `[width, height]` if available,
@@ -136,49 +272,96 @@ impl FrameStore {
         }
     }
 
-    pub fn push_frame(&self, frame: VideoFrame, codec: &str, transport: &str) {
+    fn record_frame_arrival_stats(&self, width: usize, height: usize, codec: &str, transport: &str) -> u64 {
         let now = Instant::now();
-        {
-            let mut stats = self.stats.lock();
-            match stats.fps_window_start {
-                Some(win_start) => {
-                    let dt = now.duration_since(win_start).as_secs_f32();
-                    if dt > 2.0 {
-                        stats.fps_window_start = Some(now);
-                        stats.fps_frames_window = 0;
-                    } else {
-                        stats.fps_frames_window += 1;
-                        if stats.fps == 0.0 && stats.fps_frames_window >= 4 && dt > 0.01 {
-                            stats.fps = (stats.fps_frames_window as f32) / dt;
-                        }
-                        if dt >= 0.4 {
-                            let win_fps = (stats.fps_frames_window as f32) / dt;
-                            stats.fps = if stats.fps == 0.0 {
-                                win_fps
-                            } else {
-                                stats.fps * 0.35 + win_fps * 0.65
-                            };
-                            stats.fps_frames_window = 0;
-                            stats.fps_window_start = Some(now);
-                        }
-                    }
-                }
-                None => {
+        let mut stats = self.stats.lock();
+        match stats.fps_window_start {
+            Some(win_start) => {
+                let dt = now.duration_since(win_start).as_secs_f32();
+                if dt > 2.0 {
                     stats.fps_window_start = Some(now);
                     stats.fps_frames_window = 0;
+                } else {
+                    stats.fps_frames_window += 1;
+                    if stats.fps == 0.0 && stats.fps_frames_window >= 4 && dt > 0.01 {
+                        stats.fps = (stats.fps_frames_window as f32) / dt;
+                    }
+                    if dt >= 0.4 {
+                        let win_fps = (stats.fps_frames_window as f32) / dt;
+                        stats.fps = if stats.fps == 0.0 {
+                            win_fps
+                        } else {
+                            stats.fps * 0.35 + win_fps * 0.65
+                        };
+                        stats.fps_frames_window = 0;
+                        stats.fps_window_start = Some(now);
+                    }
                 }
             }
-            stats.width = frame.width;
-            stats.height = frame.height;
-            if stats.codec != codec {
-                stats.codec = codec.to_string();
+            None => {
+                stats.fps_window_start = Some(now);
+                stats.fps_frames_window = 0;
             }
-            if stats.transport != transport {
-                stats.transport = transport.to_string();
-            }
-            stats.frames_received += 1;
-            stats.last_frame_time = Some(now);
         }
+        stats.width = width;
+        stats.height = height;
+        if stats.codec != codec {
+            stats.codec = codec.to_string();
+        }
+        if stats.transport != transport {
+            stats.transport = transport.to_string();
+        }
+        stats.frames_received += 1;
+        stats.last_frame_time = Some(now);
+        stats.frames_received
+    }
+
+    /// Zero-RGBA fast path: publishes a planar/NV12 YUV frame directly to the Direct3D 9 / OpenGL
+    /// render engine thread without touching `egui` textures or doing CPU color conversion.
+    pub fn push_yuv_frame(&self, yuv: YuvVideoFrame, codec: &str, transport: &str) {
+        let count = self.record_frame_arrival_stats(yuv.width, yuv.height, codec, transport);
+        let arc_yuv = Arc::new(yuv);
+
+        let need_rgba_tap =
+            self.vcam_tap.lock().is_some() || self.recorder_tap.lock().is_some();
+        if need_rgba_tap {
+            let cs = self.color_space();
+            let vf = Arc::new(crate::video::yuv_frame_to_rgba_video_frame(
+                &arc_yuv,
+                cs,
+                self,
+            ));
+            if let Some(tx) = self.vcam_tap.lock().as_ref() {
+                let _ = tx.try_send(Arc::clone(&vf));
+            }
+            if let Some(tx) = self.recorder_tap.lock().as_ref() {
+                let _ = tx.try_send(Arc::clone(&vf));
+            }
+            let prev_rgba = self.latest.lock().replace(vf);
+            if let Some(old_rgba) = prev_rgba {
+                self.recycle_frame(old_rgba);
+            }
+        }
+
+        let prev_yuv = self.latest_yuv.lock().replace(arc_yuv);
+        if let Some(old_yuv) = prev_yuv {
+            self.recycle_yuv_frame(old_yuv);
+        }
+
+        // Wake the dedicated Direct3D 9 / OpenGL render thread immediately!
+        self.notify_render_engine();
+
+        // Keep `egui` UI thread at 0% CPU when native D3D9/OpenGL stage is active:
+        // only wake `egui` on frame #1 (to dismiss loading state) or every 30 frames (~0.5s HUD stats refresh).
+        if !self.is_native_stage_active() || count <= 2 || count % 30 == 0 {
+            if let Some(cb) = self.repaint_cb.lock().as_ref() {
+                cb();
+            }
+        }
+    }
+
+    pub fn push_frame(&self, frame: VideoFrame, codec: &str, transport: &str) {
+        let _ = self.record_frame_arrival_stats(frame.width, frame.height, codec, transport);
 
         let arc_frame = Arc::new(frame);
         if let Some(tx) = self.vcam_tap.lock().as_ref() {
@@ -192,18 +375,43 @@ impl FrameStore {
             self.recycle_frame(old_frame);
         }
 
+        self.notify_render_engine();
         if let Some(cb) = self.repaint_cb.lock().as_ref() {
             cb();
         }
     }
 
+    pub fn latest_yuv(&self) -> Option<Arc<YuvVideoFrame>> {
+        self.latest_yuv.lock().clone()
+    }
+
+    pub fn has_any_frame(&self) -> bool {
+        self.latest_yuv.lock().is_some() || self.latest.lock().is_some()
+    }
+
     pub fn latest(&self) -> Option<Arc<VideoFrame>> {
-        self.latest.lock().clone()
+        let yuv_opt = self.latest_yuv.lock().clone();
+        let rgba_opt = self.latest.lock().clone();
+        match (yuv_opt, rgba_opt) {
+            (Some(yf), Some(rf)) if rf.seq >= yf.seq => Some(rf),
+            (Some(yf), _) => {
+                let cs = self.color_space();
+                let converted = Arc::new(crate::video::yuv_frame_to_rgba_video_frame(&yf, cs, self));
+                let prev = self.latest.lock().replace(Arc::clone(&converted));
+                if let Some(old) = prev {
+                    self.recycle_frame(old);
+                }
+                Some(converted)
+            }
+            (None, rgba) => rgba,
+        }
     }
 
     pub fn clear(&self) {
         *self.latest.lock() = None;
+        *self.latest_yuv.lock() = None;
         self.image_pool.lock().clear();
+        self.yuv_pool.lock().clear();
         *self.auto_rot.lock() = AutoRotationState::default();
         let mut stats = self.stats.lock();
         stats.fps = 0.0;
@@ -214,7 +422,10 @@ impl FrameStore {
         stats.bitrate_window_start = None;
         stats.width = 0;
         stats.height = 0;
+        stats.hw_decoder_active.clear();
         stats.last_frame_time = None;
+        drop(stats);
+        self.notify_render_engine();
     }
 
     /// Report hardware orientation (highest priority, immediate commit).
@@ -386,6 +597,106 @@ impl RecordMicMode {
     }
 }
 
+/// Hardware video decoder preference matching DouWan's `Video -> Hardware decoder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[repr(u8)]
+pub enum HwDecoderMode {
+    /// Automatic GPU priority (`DXVA2 -> D3D11VA -> QSV -> CUDA`), falling back cleanly to multi-core CPU for 4:4:4.
+    #[default]
+    Auto = 0,
+    Dxva2 = 1,
+    D3d11va = 2,
+    Qsv = 3,
+    Cuda = 4,
+    Software = 5,
+}
+
+impl HwDecoderMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Dxva2,
+            2 => Self::D3d11va,
+            3 => Self::Qsv,
+            4 => Self::Cuda,
+            5 => Self::Software,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Dxva2 => "DXVA2 (Direct3D 9)",
+            Self::D3d11va => "D3D11VA",
+            Self::Qsv => "Intel QuickSync",
+            Self::Cuda => "NVIDIA CUDA",
+            Self::Software => "Disable (Software CPU)",
+        }
+    }
+
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Dxva2,
+        Self::D3d11va,
+        Self::Qsv,
+        Self::Cuda,
+        Self::Software,
+    ];
+}
+
+/// GPU Video Render Engine matching DouWan's `Video -> Render Engine` (`Direct3D 9` / `OpenGL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VideoRenderEngine {
+    #[default]
+    Direct3D9,
+    OpenGL,
+}
+
+impl VideoRenderEngine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct3D9 => "Direct3D 9",
+            Self::OpenGL => "OpenGL",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Direct3D9 => "D3D9",
+            Self::OpenGL => "OpenGL",
+        }
+    }
+
+    pub const ALL: [Self; 2] = [Self::Direct3D9, Self::OpenGL];
+}
+
+/// YUV -> RGB Color Space matrix matching DouWan's `Video -> Color Space` (`BT.601` / `BT.709`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[repr(u8)]
+pub enum VideoColorSpace {
+    #[default]
+    Bt601 = 0,
+    Bt709 = 1,
+}
+
+impl VideoColorSpace {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Bt709,
+            _ => Self::Bt601,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bt601 => "BT.601",
+            Self::Bt709 => "BT.709",
+        }
+    }
+
+    pub const ALL: [Self; 2] = [Self::Bt601, Self::Bt709];
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplaySettings {
     pub dark_mode: bool,
@@ -401,14 +712,22 @@ pub struct DisplaySettings {
     pub dock_auto_trim_bars: bool,
     #[serde(default)]
     pub record_mic_mode: RecordMicMode,
+    #[serde(default)]
+    pub hw_decoder: HwDecoderMode,
+    #[serde(default)]
+    pub render_engine: VideoRenderEngine,
+    #[serde(default)]
+    pub color_space: VideoColorSpace,
+    #[serde(default)]
+    pub anti_aliasing: bool,
 }
 
 impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
-            glass_style: GlassStyle::FrostedMica,
-            glass_opacity: 0.94,
+            glass_style: GlassStyle::Solid,
+            glass_opacity: 0.96,
             always_on_top: false,
             rotation: Rotation::Deg0,
             audio_muted: false,
@@ -417,6 +736,10 @@ impl Default for DisplaySettings {
             airplay_enabled: true,
             dock_auto_trim_bars: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
+            hw_decoder: HwDecoderMode::Auto,
+            render_engine: VideoRenderEngine::Direct3D9,
+            color_space: VideoColorSpace::Bt601,
+            anti_aliasing: false,
         }
     }
 }

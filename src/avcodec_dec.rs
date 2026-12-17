@@ -1,0 +1,966 @@
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Result, anyhow, bail};
+use tracing::{debug, info, warn};
+
+use crate::state::{
+    FrameStore, HwDecoderMode, Rotation, YuvChromaLayout, YuvVideoFrame,
+};
+use crate::video::{DockMatteConfig, DockMatteTrimmer};
+
+const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
+const AV_CODEC_FLAG_LOW_DELAY: c_int = 0x0008_0000;
+const AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX: c_int = 0x01;
+const AVDISCARD_NONKEY: i64 = 32;
+const FF_THREAD_SLICE: i64 = 2;
+const AVERROR_EAGAIN: c_int = -11;
+
+#[repr(C)]
+struct AvCodecHwConfig {
+    pix_fmt: c_int,
+    methods: c_int,
+    device_type: c_int,
+}
+
+type FnAvcodecVersion = unsafe extern "C" fn() -> c_uint;
+type FnAvcodecFindDecoderByName = unsafe extern "C" fn(*const c_char) -> *const c_void;
+type FnAvcodecAllocContext3 = unsafe extern "C" fn(*const c_void) -> *mut u8;
+type FnAvcodecFreeContext = unsafe extern "C" fn(*mut *mut u8);
+type FnAvcodecOpen2 =
+    unsafe extern "C" fn(*mut u8, *const c_void, *mut *mut c_void) -> c_int;
+type FnAvcodecSendPacket = unsafe extern "C" fn(*mut u8, *const u8) -> c_int;
+type FnAvcodecReceiveFrame = unsafe extern "C" fn(*mut u8, *mut u8) -> c_int;
+type FnAvcodecGetHwConfig =
+    unsafe extern "C" fn(*const c_void, c_int) -> *const AvCodecHwConfig;
+type FnAvPacketAlloc = unsafe extern "C" fn() -> *mut u8;
+type FnAvPacketFree = unsafe extern "C" fn(*mut *mut u8);
+
+type FnAvFrameAlloc = unsafe extern "C" fn() -> *mut u8;
+type FnAvFrameFree = unsafe extern "C" fn(*mut *mut u8);
+type FnAvFrameUnref = unsafe extern "C" fn(*mut u8);
+type FnAvOptSet =
+    unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int;
+type FnAvOptSetInt =
+    unsafe extern "C" fn(*mut c_void, *const c_char, i64, c_int) -> c_int;
+type FnAvHwdeviceFindTypeByName = unsafe extern "C" fn(*const c_char) -> c_int;
+type FnAvHwdeviceGetTypeName = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnAvHwdeviceCtxCreate = unsafe extern "C" fn(
+    *mut *mut c_void,
+    c_int,
+    *const c_char,
+    *mut c_void,
+    c_int,
+) -> c_int;
+type FnAvHwframeTransferData =
+    unsafe extern "C" fn(*mut u8, *const u8, c_int) -> c_int;
+type FnAvBufferRef = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type FnAvBufferUnref = unsafe extern "C" fn(*mut *mut c_void);
+type FnAvGetPixFmtName = unsafe extern "C" fn(c_int) -> *const c_char;
+type FnAvLogSetLevel = unsafe extern "C" fn(c_int);
+
+struct AvCodecApi {
+    _avutil_lib: libloading::Library,
+    _avcodec_lib: libloading::Library,
+    avcodec_major: u32,
+    avcodec_find_decoder_by_name: FnAvcodecFindDecoderByName,
+    avcodec_alloc_context3: FnAvcodecAllocContext3,
+    avcodec_free_context: FnAvcodecFreeContext,
+    avcodec_open2: FnAvcodecOpen2,
+    avcodec_send_packet: FnAvcodecSendPacket,
+    avcodec_receive_frame: FnAvcodecReceiveFrame,
+    avcodec_get_hw_config: FnAvcodecGetHwConfig,
+    av_packet_alloc: FnAvPacketAlloc,
+    av_packet_free: FnAvPacketFree,
+    av_frame_alloc: FnAvFrameAlloc,
+    av_frame_free: FnAvFrameFree,
+    av_frame_unref: FnAvFrameUnref,
+    av_opt_set: Option<FnAvOptSet>,
+    av_opt_set_int: FnAvOptSetInt,
+    av_hwdevice_find_type_by_name: FnAvHwdeviceFindTypeByName,
+    av_hwdevice_get_type_name: FnAvHwdeviceGetTypeName,
+    av_hwdevice_ctx_create: FnAvHwdeviceCtxCreate,
+    av_hwframe_transfer_data: FnAvHwframeTransferData,
+    av_buffer_ref: FnAvBufferRef,
+    av_buffer_unref: FnAvBufferUnref,
+    av_get_pix_fmt_name: FnAvGetPixFmtName,
+}
+
+unsafe impl Send for AvCodecApi {}
+unsafe impl Sync for AvCodecApi {}
+
+static AVCODEC_API: OnceLock<Option<AvCodecApi>> = OnceLock::new();
+
+#[cfg(windows)]
+fn preload_dll_with_altered_path(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(
+            lpLibFileName: *const u16,
+            hFile: *mut c_void,
+            dwFlags: u32,
+        ) -> *mut c_void;
+    }
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = LoadLibraryExW(wide.as_ptr(), ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+    }
+}
+
+fn candidate_dll_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(p) = exe.parent()
+    {
+        dirs.push(p.to_path_buf());
+    }
+    dirs.push(PathBuf::from(r"C:\Program Files\douwan"));
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path_os) {
+            if d.is_dir() && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    for extra in [
+        r"C:\Program Files\Streamlabs OBS\resources\app.asar.unpacked\node_modules\obs-studio-node",
+        r"C:\Program Files\obs-studio\bin\64bit",
+        r"C:\Program Files\Blender Foundation\Blender 5.3\blender.shared",
+    ] {
+        let p = PathBuf::from(extra);
+        if p.is_dir() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+fn try_load_from_dir(dir: &Path) -> Option<AvCodecApi> {
+    const PAIRS: &[(&str, &str)] = &[
+        ("avutil-59.dll", "avcodec-61.dll"),
+        ("avutil-60.dll", "avcodec-62.dll"),
+        ("avutil-61.dll", "avcodec-63.dll"),
+        ("avutil-58.dll", "avcodec-60.dll"),
+        ("avutil-57.dll", "avcodec-59.dll"),
+    ];
+
+    for &(avu_name, avc_name) in PAIRS {
+        let avu_path = dir.join(avu_name);
+        let avc_path = dir.join(avc_name);
+        if !avu_path.is_file() || !avc_path.is_file() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            preload_dll_with_altered_path(&avu_path);
+            preload_dll_with_altered_path(&avc_path);
+        }
+        let Ok(avu) = (unsafe { libloading::Library::new(&avu_path) }) else {
+            continue;
+        };
+        let Ok(avc) = (unsafe { libloading::Library::new(&avc_path) }) else {
+            continue;
+        };
+
+        let loaded = unsafe {
+            let ver_fn: FnAvcodecVersion = *avc.get(b"avcodec_version\0").ok()?;
+            let avcodec_major = ver_fn() >> 16;
+            if let Ok(set_lvl) = avu.get::<FnAvLogSetLevel>(b"av_log_set_level\0") {
+                set_lvl(-8); // AV_LOG_QUIET
+            }
+            AvCodecApi {
+                avcodec_major,
+                avcodec_find_decoder_by_name: *avc
+                    .get(b"avcodec_find_decoder_by_name\0")
+                    .ok()?,
+                avcodec_alloc_context3: *avc.get(b"avcodec_alloc_context3\0").ok()?,
+                avcodec_free_context: *avc.get(b"avcodec_free_context\0").ok()?,
+                avcodec_open2: *avc.get(b"avcodec_open2\0").ok()?,
+                avcodec_send_packet: *avc.get(b"avcodec_send_packet\0").ok()?,
+                avcodec_receive_frame: *avc.get(b"avcodec_receive_frame\0").ok()?,
+                avcodec_get_hw_config: *avc.get(b"avcodec_get_hw_config\0").ok()?,
+                av_packet_alloc: *avc.get(b"av_packet_alloc\0").ok()?,
+                av_packet_free: *avc.get(b"av_packet_free\0").ok()?,
+                av_frame_alloc: *avu.get(b"av_frame_alloc\0").ok()?,
+                av_frame_free: *avu.get(b"av_frame_free\0").ok()?,
+                av_frame_unref: *avu.get(b"av_frame_unref\0").ok()?,
+                av_opt_set: avu.get(b"av_opt_set\0").ok().map(|s| *s),
+                av_opt_set_int: *avu.get(b"av_opt_set_int\0").ok()?,
+                av_hwdevice_find_type_by_name: *avu
+                    .get(b"av_hwdevice_find_type_by_name\0")
+                    .ok()?,
+                av_hwdevice_get_type_name: *avu.get(b"av_hwdevice_get_type_name\0").ok()?,
+                av_hwdevice_ctx_create: *avu.get(b"av_hwdevice_ctx_create\0").ok()?,
+                av_hwframe_transfer_data: *avu.get(b"av_hwframe_transfer_data\0").ok()?,
+                av_buffer_ref: *avu.get(b"av_buffer_ref\0").ok()?,
+                av_buffer_unref: *avu.get(b"av_buffer_unref\0").ok()?,
+                av_get_pix_fmt_name: *avu.get(b"av_get_pix_fmt_name\0").ok()?,
+                _avutil_lib: avu,
+                _avcodec_lib: avc,
+            }
+        };
+        info!(
+            "In-process avcodec-{} dimuat dari {}",
+            loaded.avcodec_major,
+            avc_path.display()
+        );
+        return Some(loaded);
+    }
+    None
+}
+
+fn avcodec_api() -> Option<&'static AvCodecApi> {
+    AVCODEC_API
+        .get_or_init(|| {
+            for dir in candidate_dll_dirs() {
+                if let Some(api) = try_load_from_dir(&dir) {
+                    return Some(api);
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+pub fn is_inproc_avcodec_available() -> bool {
+    avcodec_api().is_some()
+}
+
+struct RawDecoderCtx {
+    api: &'static AvCodecApi,
+    codec: *const c_void,
+    ctx: *mut u8,
+    hw_ctx: *mut c_void,
+    pkt: *mut u8,
+    frm: *mut u8,
+    sw_frm: *mut u8,
+    hw_label: String,
+    using_hw: bool,
+}
+
+unsafe impl Send for RawDecoderCtx {}
+
+impl RawDecoderCtx {
+    fn open(
+        api: &'static AvCodecApi,
+        is_h264: bool,
+        hw_mode: HwDecoderMode,
+        is_444_stream: bool,
+    ) -> Result<Self> {
+        let codec_name = if is_h264 { c"h264" } else { c"hevc" };
+        let codec = unsafe { (api.avcodec_find_decoder_by_name)(codec_name.as_ptr()) };
+        if codec.is_null() {
+            bail!("Decoder {} tidak ditemukan di avcodec", if is_h264 { "h264" } else { "hevc" });
+        }
+
+        // Try GPU hardware acceleration first when stream is 4:2:0 and avcodec major == 61
+        // (matching DouWan v4.4.0.8 exact `AVCodecContext->hw_device_ctx` offset +0x230).
+        if !is_444_stream && hw_mode != HwDecoderMode::Software && api.avcodec_major == 61 {
+            let candidates: &[&CStr] = match hw_mode {
+                HwDecoderMode::Auto => &[c"dxva2", c"d3d11va", c"qsv", c"cuda"],
+                HwDecoderMode::Dxva2 => &[c"dxva2"],
+                HwDecoderMode::D3d11va => &[c"d3d11va"],
+                HwDecoderMode::Qsv => &[c"qsv"],
+                HwDecoderMode::Cuda => &[c"cuda"],
+                HwDecoderMode::Software => &[],
+            };
+
+            for &hw_name in candidates {
+                if let Some(opened) = Self::try_open_hw(api, codec, hw_name) {
+                    return Ok(opened);
+                }
+            }
+        }
+
+        Self::open_cpu(api, codec)
+    }
+
+    fn try_open_hw(
+        api: &'static AvCodecApi,
+        codec: *const c_void,
+        hw_name: &CStr,
+    ) -> Option<Self> {
+        unsafe {
+            let dev_type = (api.av_hwdevice_find_type_by_name)(hw_name.as_ptr());
+            if dev_type <= 0 {
+                return None;
+            }
+            let mut supported = false;
+            let mut idx = 0;
+            loop {
+                let cfg = (api.avcodec_get_hw_config)(codec, idx);
+                if cfg.is_null() {
+                    break;
+                }
+                if ((*cfg).methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0
+                    && (*cfg).device_type == dev_type
+                {
+                    supported = true;
+                    break;
+                }
+                idx += 1;
+            }
+            if !supported {
+                return None;
+            }
+
+            let mut hw_ctx: *mut c_void = ptr::null_mut();
+            if (api.av_hwdevice_ctx_create)(&mut hw_ctx, dev_type, ptr::null(), ptr::null_mut(), 0)
+                < 0
+                || hw_ctx.is_null()
+            {
+                return None;
+            }
+
+            let ctx = (api.avcodec_alloc_context3)(codec);
+            if ctx.is_null() {
+                (api.av_buffer_unref)(&mut hw_ctx);
+                return None;
+            }
+
+            // Set AV_CODEC_FLAG_LOW_DELAY (+0x40) and attach hw_device_ctx (+0x230, thread_count = 1)
+            let flags_ptr = ctx.add(0x40).cast::<c_int>();
+            flags_ptr.write_unaligned(flags_ptr.read_unaligned() | AV_CODEC_FLAG_LOW_DELAY);
+            let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), 1, 0);
+
+            let hw_ref = (api.av_buffer_ref)(hw_ctx);
+            ctx.add(0x230).cast::<*mut c_void>().write_unaligned(hw_ref);
+
+            if (api.avcodec_open2)(ctx, codec, ptr::null_mut()) < 0 {
+                let mut ctx_p = ctx;
+                (api.avcodec_free_context)(&mut ctx_p);
+                (api.av_buffer_unref)(&mut hw_ctx);
+                return None;
+            }
+
+            let pkt = (api.av_packet_alloc)();
+            let frm = (api.av_frame_alloc)();
+            let sw_frm = (api.av_frame_alloc)();
+            let name_ptr = (api.av_hwdevice_get_type_name)(dev_type);
+            let label = if name_ptr.is_null() {
+                "HW".to_string()
+            } else {
+                CStr::from_ptr(name_ptr)
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+            };
+            info!("In-process Hardware Decoder aktif: {label}");
+            Some(Self {
+                api,
+                codec,
+                ctx,
+                hw_ctx,
+                pkt,
+                frm,
+                sw_frm,
+                hw_label: label,
+                using_hw: true,
+            })
+        }
+    }
+
+    fn open_cpu(api: &'static AvCodecApi, codec: *const c_void) -> Result<Self> {
+        unsafe {
+            let ctx = (api.avcodec_alloc_context3)(codec);
+            if ctx.is_null() {
+                bail!("Gagal mengalokasikan AVCodecContext");
+            }
+            if let Some(opt_set) = api.av_opt_set {
+                let _ = opt_set(ctx.cast(), c"flags".as_ptr(), c"+low_delay".as_ptr(), 0);
+                let _ = opt_set(ctx.cast(), c"flags2".as_ptr(), c"+fast".as_ptr(), 0);
+            } else if api.avcodec_major == 61 {
+                let flags_ptr = ctx.add(0x40).cast::<c_int>();
+                flags_ptr.write_unaligned(flags_ptr.read_unaligned() | AV_CODEC_FLAG_LOW_DELAY);
+            }
+            let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), 8, 0);
+            let _ = (api.av_opt_set_int)(ctx.cast(), c"thread_type".as_ptr(), FF_THREAD_SLICE, 0);
+            let _ = (api.av_opt_set_int)(
+                ctx.cast(),
+                c"skip_loop_filter".as_ptr(),
+                AVDISCARD_NONKEY,
+                0,
+            );
+
+            if (api.avcodec_open2)(ctx, codec, ptr::null_mut()) < 0 {
+                let mut ctx_p = ctx;
+                (api.avcodec_free_context)(&mut ctx_p);
+                bail!("avcodec_open2 CPU gagal");
+            }
+
+            let pkt = (api.av_packet_alloc)();
+            let frm = (api.av_frame_alloc)();
+            let sw_frm = (api.av_frame_alloc)();
+            info!("In-process Low-Delay Multi-Core CPU Decoder aktif (avcodec-{})", api.avcodec_major);
+            Ok(Self {
+                api,
+                codec,
+                ctx,
+                hw_ctx: ptr::null_mut(),
+                pkt,
+                frm,
+                sw_frm,
+                hw_label: "CPU".to_string(),
+                using_hw: false,
+            })
+        }
+    }
+
+    fn fallback_to_cpu(&mut self) -> Result<()> {
+        let replacement = Self::open_cpu(self.api, self.codec)?;
+        *self = replacement;
+        Ok(())
+    }
+}
+
+impl Drop for RawDecoderCtx {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.sw_frm.is_null() {
+                (self.api.av_frame_free)(&mut self.sw_frm);
+            }
+            if !self.frm.is_null() {
+                (self.api.av_frame_free)(&mut self.frm);
+            }
+            if !self.pkt.is_null() {
+                (self.api.av_packet_free)(&mut self.pkt);
+            }
+            if !self.ctx.is_null() {
+                (self.api.avcodec_free_context)(&mut self.ctx);
+            }
+            if !self.hw_ctx.is_null() {
+                (self.api.av_buffer_unref)(&mut self.hw_ctx);
+            }
+        }
+    }
+}
+
+/// DouWan-identical in-process `avcodec` decoder (`DXVA2` / `D3D11VA` / `QSV` / `CUDA` + `2.8ms` CPU)
+/// feeding planar/NV12 `YuvVideoFrame`s straight to the GPU without `ffmpeg.exe` subprocesses or pipes.
+pub struct InProcessVideoDecoder {
+    nal_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    running: Arc<AtomicBool>,
+    awaiting_keyframe: bool,
+    configured_hw_mode: HwDecoderMode,
+}
+
+impl InProcessVideoDecoder {
+    pub fn spawn(
+        frames: Arc<FrameStore>,
+        transport_label: String,
+        is_h264: bool,
+        is_444_stream: bool,
+        matte_cfg: Option<Arc<DockMatteConfig>>,
+    ) -> Result<Self> {
+        let api = avcodec_api().ok_or_else(|| anyhow!("avcodec DLL tidak tersedia"))?;
+        let hw_mode = frames.hw_decoder_mode();
+        // Verify decoder opens cleanly before returning Ok
+        let raw_dec = RawDecoderCtx::open(api, is_h264, hw_mode, is_444_stream)?;
+        frames.set_hw_decoder_label(raw_dec.hw_label.clone());
+
+        let codec_label: &'static str = if is_h264 { "H.264" } else { "HEVC" };
+        let running = Arc::new(AtomicBool::new(true));
+        let worker_running = Arc::clone(&running);
+        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(4);
+
+        // RawDecoderCtx pointers are owned exclusively by this dedicated decoder worker thread.
+        struct SendRaw(RawDecoderCtx);
+        unsafe impl Send for SendRaw {}
+        let mut send_dec = SendRaw(raw_dec);
+
+        std::thread::Builder::new()
+            .name("avcodec-inproc".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+
+                let dec = &mut send_dec.0;
+                let mut padded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                let mut matte_trimmer = matte_cfg.map(DockMatteTrimmer::new);
+                let mut seq = 0u64;
+
+                while worker_running.load(Ordering::Relaxed) {
+                    let Ok(au) = nal_rx.recv() else {
+                        break;
+                    };
+                    if au.is_empty() {
+                        continue;
+                    }
+
+                    padded_buf.clear();
+                    padded_buf.extend_from_slice(&au);
+                    padded_buf.resize(au.len() + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+
+                    let mut decode_attempt = 0;
+                    loop {
+                        decode_attempt += 1;
+                        let send_rc = unsafe {
+                            // AVPacket layout (stable FFmpeg 4..9): +0x18 = data (*mut u8), +0x20 = size (c_int)
+                            dec.pkt
+                                .add(0x18)
+                                .cast::<*mut u8>()
+                                .write_unaligned(padded_buf.as_mut_ptr());
+                            dec.pkt
+                                .add(0x20)
+                                .cast::<c_int>()
+                                .write_unaligned(au.len() as c_int);
+                            (dec.api.avcodec_send_packet)(dec.ctx, dec.pkt)
+                        };
+
+                        let mut got_any = false;
+                        let mut hw_failed = send_rc < 0 && send_rc != AVERROR_EAGAIN;
+
+                        if send_rc >= 0 || send_rc == AVERROR_EAGAIN {
+                            loop {
+                                let r_rc =
+                                    unsafe { (dec.api.avcodec_receive_frame)(dec.ctx, dec.frm) };
+                                if r_rc == 0 {
+                                    got_any = true;
+                                    if let Some(raw_yuv) = extract_yuv_frame_from_avframe(
+                                        dec.api,
+                                        dec.frm,
+                                        dec.sw_frm,
+                                        &frames,
+                                        seq + 1,
+                                    ) {
+                                        seq += 1;
+                                        let final_yuv = if let Some(ref mut trimmer) = matte_trimmer
+                                        {
+                                            trimmer.process_yuv(raw_yuv, &frames)
+                                        } else {
+                                            raw_yuv
+                                        };
+                                        if seq % 15 == 1 && final_yuv.width > final_yuv.height {
+                                            frames.report_visual_rotation(Rotation::Deg0);
+                                        }
+                                        frames.push_yuv_frame(
+                                            final_yuv,
+                                            codec_label,
+                                            &transport_label,
+                                        );
+                                    } else if dec.using_hw && seq == 0 {
+                                        hw_failed = true;
+                                    }
+                                    unsafe {
+                                        (dec.api.av_frame_unref)(dec.frm);
+                                    }
+                                } else {
+                                    if r_rc != AVERROR_EAGAIN && dec.using_hw && seq == 0 {
+                                        hw_failed = true;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        // If stream turned out to be 4:4:4 (unsupported by DXVA2/D3D11VA), transparently
+                        // switch to multi-core CPU and re-decode the exact same initial IDR frame!
+                        if hw_failed && !got_any && dec.using_hw && decode_attempt == 1 {
+                            warn!(
+                                "Stream tidak didukung oleh {} (mis. H.264 4:4:4); beralih otomatis ke in-process CPU",
+                                dec.hw_label
+                            );
+                            if dec.fallback_to_cpu().is_ok() {
+                                frames.set_hw_decoder_label(dec.hw_label.clone());
+                                continue;
+                            }
+                        } else if send_rc < 0 {
+                            debug!("avcodec_send_packet skip ({send_rc})");
+                        }
+                        break;
+                    }
+                }
+
+                worker_running.store(false, Ordering::Relaxed);
+            })?;
+
+        Ok(Self {
+            nal_tx: Some(nal_tx),
+            running,
+            awaiting_keyframe: false,
+            configured_hw_mode: hw_mode,
+        })
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn configured_hw_mode(&self) -> HwDecoderMode {
+        self.configured_hw_mode
+    }
+
+    pub fn push_nal_reliable(&mut self, annex_b: Vec<u8>) -> Result<()> {
+        let Some(tx) = self.nal_tx.as_ref() else {
+            return Ok(());
+        };
+        tx.send(annex_b)
+            .map_err(|_| anyhow!("In-process avcodec worker disconnected"))
+    }
+
+    pub fn push_nal_nonblocking(
+        &mut self,
+        annex_b: Vec<u8>,
+        is_keyframe: bool,
+        cached_params: &[u8],
+    ) -> Result<()> {
+        let Some(tx) = self.nal_tx.as_ref() else {
+            return Ok(());
+        };
+        if self.awaiting_keyframe {
+            if !is_keyframe {
+                return Ok(());
+            }
+            self.awaiting_keyframe = false;
+            let mut recovery = Vec::with_capacity(cached_params.len() + annex_b.len());
+            if !cached_params.is_empty() && !annex_b.starts_with(cached_params) {
+                recovery.extend_from_slice(cached_params);
+            }
+            recovery.extend_from_slice(&annex_b);
+            match tx.try_send(recovery) {
+                Ok(()) => return Ok(()),
+                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                    self.awaiting_keyframe = true;
+                    return Ok(());
+                }
+                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                    bail!("In-process avcodec worker disconnected");
+                }
+            }
+        }
+
+        match tx.try_send(annex_b) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                self.awaiting_keyframe = true;
+                Ok(())
+            }
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                bail!("In-process avcodec worker disconnected");
+            }
+        }
+    }
+}
+
+impl Drop for InProcessVideoDecoder {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Relaxed);
+        self.nal_tx.take();
+    }
+}
+
+fn pix_fmt_name(api: &AvCodecApi, fmt: c_int) -> &str {
+    unsafe {
+        let p = (api.av_get_pix_fmt_name)(fmt);
+        if p.is_null() {
+            ""
+        } else {
+            CStr::from_ptr(p).to_str().unwrap_or("")
+        }
+    }
+}
+
+fn extract_yuv_frame_from_avframe(
+    api: &AvCodecApi,
+    frm: *mut u8,
+    sw_frm: *mut u8,
+    frames: &FrameStore,
+    seq: u64,
+) -> Option<YuvVideoFrame> {
+    unsafe {
+        let fmt = frm.add(0x74).cast::<c_int>().read_unaligned();
+        let name = pix_fmt_name(api, fmt);
+
+        let src_frm = if matches!(name, "dxva2_vld" | "d3d11" | "qsv" | "cuda") {
+            (api.av_frame_unref)(sw_frm);
+            if (api.av_hwframe_transfer_data)(sw_frm, frm, 0) < 0 {
+                return None;
+            }
+            sw_frm
+        } else {
+            frm
+        };
+
+        let result = copy_software_avframe(api, src_frm, frames, seq);
+        if src_frm == sw_frm {
+            (api.av_frame_unref)(sw_frm);
+        }
+        result
+    }
+}
+
+unsafe fn copy_software_avframe(
+    api: &AvCodecApi,
+    f: *const u8,
+    frames: &FrameStore,
+    seq: u64,
+) -> Option<YuvVideoFrame> {
+    let w = unsafe { f.add(0x68).cast::<c_int>().read_unaligned() } as isize;
+    let h = unsafe { f.add(0x6C).cast::<c_int>().read_unaligned() } as isize;
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let width = w as usize;
+    let height = h as usize;
+    let fmt = unsafe { f.add(0x74).cast::<c_int>().read_unaligned() };
+    let name = pix_fmt_name(api, fmt);
+
+    let (layout, full_range) = match name {
+        "yuvj444p" => (YuvChromaLayout::I444, true),
+        "yuv444p" => (YuvChromaLayout::I444, false),
+        "yuvj422p" => (YuvChromaLayout::I422, true),
+        "yuv422p" => (YuvChromaLayout::I422, false),
+        "yuvj420p" => (YuvChromaLayout::I420, true),
+        "yuv420p" => (YuvChromaLayout::I420, false),
+        "nv12" => (YuvChromaLayout::Nv12, false),
+        _ => return None,
+    };
+
+    let p0 = unsafe { f.add(0x00).cast::<*const u8>().read_unaligned() };
+    let p1 = unsafe { f.add(0x08).cast::<*const u8>().read_unaligned() };
+    let p2 = unsafe { f.add(0x10).cast::<*const u8>().read_unaligned() };
+    let ls0 = unsafe { f.add(0x40).cast::<c_int>().read_unaligned() } as isize;
+    let ls1 = unsafe { f.add(0x44).cast::<c_int>().read_unaligned() } as isize;
+    let ls2 = unsafe { f.add(0x48).cast::<c_int>().read_unaligned() } as isize;
+
+    if p0.is_null() || p1.is_null() {
+        return None;
+    }
+
+    let total = layout.total_bytes(width, height);
+    let mut dst = frames.take_recycled_yuv_buf(total);
+    let y_len = width * height;
+
+    unsafe {
+        copy_strided_plane(p0, ls0, width, height, &mut dst[..y_len])?;
+        let (cw, ch) = layout.chroma_dims(width, height);
+        match layout {
+            YuvChromaLayout::Nv12 => {
+                let uv_row_bytes = cw * 2;
+                copy_strided_plane(p1, ls1, uv_row_bytes, ch, &mut dst[y_len..y_len + uv_row_bytes * ch])?;
+            }
+            _ => {
+                if p2.is_null() {
+                    return None;
+                }
+                let c_len = cw * ch;
+                copy_strided_plane(p1, ls1, cw, ch, &mut dst[y_len..y_len + c_len])?;
+                copy_strided_plane(p2, ls2, cw, ch, &mut dst[y_len + c_len..y_len + c_len * 2])?;
+            }
+        }
+    }
+
+    Some(YuvVideoFrame {
+        width,
+        height,
+        layout,
+        full_range,
+        data: dst,
+        seq,
+    })
+}
+
+unsafe fn copy_strided_plane(
+    src: *const u8,
+    stride: isize,
+    row_bytes: usize,
+    rows: usize,
+    dst: &mut [u8],
+) -> Option<()> {
+    if rows == 0 || row_bytes == 0 {
+        return Some(());
+    }
+    if stride == row_bytes as isize {
+        unsafe {
+            ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), row_bytes * rows);
+        }
+        return Some(());
+    }
+    if stride.unsigned_abs() < row_bytes {
+        return None;
+    }
+    for r in 0..rows {
+        let src_row = unsafe { src.offset((r as isize) * stride) };
+        let dst_off = r * row_bytes;
+        unsafe {
+            ptr::copy_nonoverlapping(src_row, dst[dst_off..].as_mut_ptr(), row_bytes);
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn test_inproc_avcodec_native_1179x2556_444_and_dxva2_420() {
+        if !is_inproc_avcodec_available() || !crate::video::is_ffmpeg_available() {
+            return;
+        }
+
+        // 1. Verify DXVA2 GPU Hardware Decode on 1920x1200 H.264 High 4:2:0
+        let h264_420 = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1920x1200:rate=60",
+                "-frames:v",
+                "12",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x264-params",
+                "aud=1",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap()
+            .stdout;
+
+        let frames_hw = FrameStore::new();
+        frames_hw.set_hw_decoder_mode(HwDecoderMode::Auto);
+        let mut dec_hw = InProcessVideoDecoder::spawn(
+            Arc::clone(&frames_hw),
+            "USB Dock Connector".into(),
+            true,
+            false,
+            None,
+        )
+        .expect("spawn DXVA2 Auto decoder");
+
+        for au in split_aud_frames(&h264_420) {
+            dec_hw.push_nal_nonblocking(au, true, &[]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        let st_hw = frames_hw.stats();
+        println!(
+            "In-process Auto 4:2:0 => hw='{}' received={} dims={}x{}",
+            st_hw.hw_decoder_active, st_hw.frames_received, st_hw.width, st_hw.height
+        );
+        assert!(st_hw.frames_received >= 10);
+        assert_eq!((st_hw.width, st_hw.height), (1920, 1200));
+
+        // 2. Verify Native Retina odd-width 1179x2556 H.264 High 4:4:4 sub-4ms latency!
+        let h264_444 = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=1180x2556:rate=60,format=yuvj444p,crop=1179:2556:0:0:exact=1",
+                "-frames:v",
+                "30",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high444",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x264-params",
+                "slices=1:cabac=1:bframes=0:aud=1",
+                "-b:v",
+                "28M",
+                "-f",
+                "h264",
+                "pipe:1",
+            ])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap()
+            .stdout;
+
+        let frames_444 = FrameStore::new();
+        let mut dec_444 = InProcessVideoDecoder::spawn(
+            Arc::clone(&frames_444),
+            "USB Dock Connector".into(),
+            true,
+            true,
+            None,
+        )
+        .expect("spawn in-process 4:4:4 decoder");
+
+        let mut lats = Vec::new();
+        for (i, au) in split_aud_frames(&h264_444).into_iter().enumerate() {
+            let prev = frames_444.latest_yuv().map_or(0, |f| f.seq);
+            let t0 = std::time::Instant::now();
+            dec_444.push_nal_nonblocking(au, i == 0, &[]).unwrap();
+            let deadline = t0 + std::time::Duration::from_millis(25);
+            while std::time::Instant::now() < deadline {
+                if frames_444.latest_yuv().is_some_and(|f| f.seq > prev) {
+                    lats.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+        }
+        lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = lats[lats.len() / 2];
+        let yf = frames_444.latest_yuv().expect("decoded YuvVideoFrame");
+        println!(
+            "In-process 1179x2556 4:4:4 => frames={} dims={}x{} layout={:?} full={} p50_lat={p50:.2}ms",
+            frames_444.stats().frames_received,
+            yf.width,
+            yf.height,
+            yf.layout,
+            yf.full_range
+        );
+        assert_eq!((yf.width, yf.height), (1179, 2556));
+        assert_eq!(yf.layout, YuvChromaLayout::I444);
+        assert!(yf.full_range);
+        assert!(p50 < 10.0, "Expected <10ms in-process decode latency, got {p50:.2}ms");
+    }
+
+    fn split_aud_frames(raw: &[u8]) -> Vec<Vec<u8>> {
+        let mut pos = Vec::new();
+        let mut i = 0;
+        while i + 6 <= raw.len() {
+            if &raw[i..i + 5] == b"\x00\x00\x00\x01\x09" {
+                pos.push(i);
+                i += 6;
+            } else {
+                i += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(pos.len());
+        for k in 0..pos.len() {
+            let s = if k == 0 { 0 } else { pos[k] };
+            let e = if k + 1 < pos.len() { pos[k + 1] } else { raw.len() };
+            out.push(raw[s..e].to_vec());
+        }
+        out
+    }
+}

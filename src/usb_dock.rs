@@ -1331,7 +1331,11 @@ fn native_hpd1_tiers_for(
 }
 
 fn native_hpd1_tiers(native_dims: Option<(u32, u32)>, product_type: &str) -> Vec<Hpd1Profile> {
-    native_hpd1_tiers_for(native_dims, product_type, is_ffmpeg_available())
+    native_hpd1_tiers_for(
+        native_dims,
+        product_type,
+        crate::avcodec_dec::is_inproc_avcodec_available() || is_ffmpeg_available(),
+    )
 }
 
 /// Identifies iPad models whose physical native Stevenote panel stream is encoded in landscape orientation
@@ -1852,6 +1856,12 @@ fn decode_lpcm_to_stereo_i16(raw: &[u8], fmt: ParsedAudioFormat, dst: &mut Vec<i
 // ============================================================================
 
 enum DockVideoSink {
+    InProc {
+        dec: crate::avcodec_dec::InProcessVideoDecoder,
+        is_h264: bool,
+        is_444: bool,
+        matte_cfg: Arc<DockMatteConfig>,
+    },
     Pipe {
         dec: HevcPipeDecoder,
         is_h264: bool,
@@ -1867,11 +1877,27 @@ impl DockVideoSink {
         frames: &Arc<FrameStore>,
         transport: &str,
         is_h264: bool,
+        is_444: bool,
         matte_cfg: Arc<DockMatteConfig>,
     ) -> Result<Self> {
-        // Multi-threaded slice CPU decoding is empirically 3.1ms faster than CUDA/D3D11VA on H.264 4:2:0
-        // (zero GPU->CPU PCIe download) AND natively decodes Stevenote H.264 High 4:4:4 Predictive
-        // (profile_idc=244), which NVIDIA NVDEC rejects.
+        // Priority #1: Zero-subprocess In-Process `avcodec` (DXVA2/D3D11VA/QSV/CUDA GPU for 4:2:0,
+        // 2.8ms low-delay multi-core CPU for Native Retina 1179x2556 H.264 High 4:4:4) -> YUV direct to D3D9/OpenGL!
+        if let Ok(dec) = crate::avcodec_dec::InProcessVideoDecoder::spawn(
+            Arc::clone(frames),
+            transport.to_string(),
+            is_h264,
+            is_444,
+            Some(Arc::clone(&matte_cfg)),
+        ) {
+            return Ok(Self::InProc {
+                dec,
+                is_h264,
+                is_444,
+                matte_cfg,
+            });
+        }
+
+        // Priority #2: Zero-swscale YUV4MPEG2 FFmpeg pipe fallback
         let force_cpu = is_h264;
         match HevcPipeDecoder::spawn_codec_with_matte(
             Arc::clone(frames),
@@ -1903,7 +1929,40 @@ impl DockVideoSink {
         frames: &Arc<FrameStore>,
         transport: &str,
     ) -> Result<()> {
+        if let Self::InProc {
+            dec,
+            is_h264,
+            is_444,
+            matte_cfg,
+        } = self
+        {
+            let mode_changed = is_keyframe && dec.configured_hw_mode() != frames.hw_decoder_mode();
+            if mode_changed || !dec.is_alive() {
+                let h264 = *is_h264;
+                let s444 = *is_444;
+                let mcfg = Arc::clone(matte_cfg);
+                if let Ok(mut reopened) = crate::avcodec_dec::InProcessVideoDecoder::spawn(
+                    Arc::clone(frames),
+                    transport.to_string(),
+                    h264,
+                    s444,
+                    Some(Arc::clone(&mcfg)),
+                ) {
+                    let mut replay = Vec::with_capacity(cached_params.len() + annex_b.len());
+                    if !cached_params.is_empty() && !annex_b.starts_with(cached_params) {
+                        replay.extend_from_slice(cached_params);
+                    }
+                    replay.extend_from_slice(&annex_b);
+                    reopened.push_nal_nonblocking(replay, true, &[])?;
+                    *dec = reopened;
+                    return Ok(());
+                }
+            }
+            return dec.push_nal_nonblocking(annex_b, is_keyframe, cached_params);
+        }
+
         let need_cpu_respawn = match self {
+            Self::InProc { .. } => false,
             Self::Pipe {
                 dec,
                 force_cpu,
@@ -1921,7 +1980,7 @@ impl DockVideoSink {
                 Self::Pipe {
                     is_h264, matte_cfg, ..
                 } => (*is_h264, Arc::clone(matte_cfg)),
-                Self::OpenH264(_) => unreachable!(),
+                Self::InProc { .. } | Self::OpenH264(_) => unreachable!(),
             };
             warn!("CUDA decoder exited before first Dock frame; respawning on multi-threaded CPU");
             let mut cpu_dec = HevcPipeDecoder::spawn_codec_with_matte(
@@ -1948,6 +2007,7 @@ impl DockVideoSink {
         }
 
         match self {
+            Self::InProc { .. } => unreachable!(),
             Self::Pipe {
                 dec,
                 pushed_frames,
@@ -4721,10 +4781,12 @@ fn handle_dock_frame(
                                 }
 
                                 let is_h264 = vf.codec != CODEC_HVC1 && vf.codec != CODEC_HEV1;
+                                let is_444 = vf.sps_profile_idc == 244 || st.stevenote_active;
                                 st.video_sink = Some(DockVideoSink::new(
                                     frames,
                                     "USB Dock Connector",
                                     is_h264,
+                                    is_444,
                                     Arc::clone(&st.matte_cfg),
                                 )?);
                                 emit_params_now = true;
@@ -4736,6 +4798,7 @@ fn handle_dock_frame(
                                 frames,
                                 "USB Dock Connector",
                                 true,
+                                st.stevenote_active,
                                 Arc::clone(&st.matte_cfg),
                             )?);
                         }

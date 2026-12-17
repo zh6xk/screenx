@@ -3,7 +3,9 @@ use std::time::Instant;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
 
 use crate::ocr;
-use crate::state::{DisplaySettings, GlassStyle, OcrResult};
+use crate::state::{
+    DisplaySettings, GlassStyle, HwDecoderMode, OcrResult, VideoColorSpace, VideoRenderEngine,
+};
 use crate::ui::theme::{
     MacPalette, drawer_header, ink_pill_button, section_card, segment_button, semibold,
     tactile_pill_slider, tokens,
@@ -195,7 +197,7 @@ pub fn draw_display_drawer(
         ui,
         palette,
         "Pengaturan",
-        "Tampilan jendela, layar Dock & audio",
+        "Video Render Engine, Color Space, Tampilan & Audio",
         show_close,
         on_close,
     );
@@ -203,6 +205,93 @@ pub fn draw_display_drawer(
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            section_card(ui, palette, Some("VIDEO"), |ui| {
+                let row_combo_w = (ui.available_width() - 118.0).max(120.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [110.0, 26.0],
+                        egui::Label::new(
+                            RichText::new("Hardware decoder")
+                                .size(tokens::text::CAPTION)
+                                .color(palette.text_secondary),
+                        ),
+                    );
+                    egui::ComboBox::from_id_salt("video-hw-decoder")
+                        .width(row_combo_w)
+                        .selected_text(settings.hw_decoder.label())
+                        .show_ui(ui, |ui| {
+                            for mode in HwDecoderMode::ALL {
+                                ui.selectable_value(&mut settings.hw_decoder, mode, mode.label());
+                            }
+                        });
+                });
+
+                ui.add_space(tokens::space::XS);
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [110.0, 26.0],
+                        egui::Label::new(
+                            RichText::new("Render Engine")
+                                .size(tokens::text::CAPTION)
+                                .color(palette.text_secondary),
+                        ),
+                    );
+                    egui::ComboBox::from_id_salt("video-render-engine")
+                        .width(row_combo_w)
+                        .selected_text(settings.render_engine.label())
+                        .show_ui(ui, |ui| {
+                            for eng in VideoRenderEngine::ALL {
+                                ui.selectable_value(&mut settings.render_engine, eng, eng.label());
+                            }
+                        });
+                });
+
+                ui.add_space(tokens::space::XS);
+
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [110.0, 26.0],
+                        egui::Label::new(
+                            RichText::new("Color Space")
+                                .size(tokens::text::CAPTION)
+                                .color(palette.text_secondary),
+                        ),
+                    );
+                    egui::ComboBox::from_id_salt("video-color-space")
+                        .width(row_combo_w)
+                        .selected_text(settings.color_space.label())
+                        .show_ui(ui, |ui| {
+                            for cs in VideoColorSpace::ALL {
+                                ui.selectable_value(&mut settings.color_space, cs, cs.label());
+                            }
+                        });
+                });
+
+                ui.add_space(tokens::space::SM);
+                ui.label(
+                    RichText::new("Anti-Aliasing")
+                        .size(tokens::text::CAPTION)
+                        .color(palette.text_secondary),
+                );
+                ui.horizontal(|ui| {
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(80.0);
+                    if segment_button(ui, "Enable", settings.anti_aliasing, palette, half_w)
+                        .clicked()
+                    {
+                        settings.anti_aliasing = true;
+                    }
+                    if segment_button(ui, "Disable", !settings.anti_aliasing, palette, half_w)
+                        .clicked()
+                    {
+                        settings.anti_aliasing = false;
+                    }
+                });
+            });
+
+            ui.add_space(tokens::space::SM);
+
             section_card(ui, palette, Some("TAMPILAN"), |ui| {
                 ui.label(
                     RichText::new("Tema")

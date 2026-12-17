@@ -1,0 +1,2561 @@
+use std::ffi::{c_char, c_int, c_void};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow, bail};
+use parking_lot::Mutex;
+use tracing::{debug, info, warn};
+
+use crate::state::{
+    FrameStore, Rotation, VideoColorSpace, VideoFrame, VideoRenderEngine, YuvChromaLayout,
+    YuvVideoFrame,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageConfig {
+    pub visible: bool,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub parent_maximized_or_fullscreen: bool,
+    pub engine: VideoRenderEngine,
+    pub color_space: VideoColorSpace,
+    pub anti_aliasing: bool,
+    pub rotation: Rotation,
+}
+
+impl Default for StageConfig {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+            parent_maximized_or_fullscreen: false,
+            engine: VideoRenderEngine::Direct3D9,
+            color_space: VideoColorSpace::Bt601,
+            anti_aliasing: false,
+            rotation: Rotation::Deg0,
+        }
+    }
+}
+
+/// DouWan's exact YUV -> RGB shader constants extracted verbatim from `DouWan.exe` v4.4.0.8 (`0xE0C240`).
+/// Returns `[cOffset, cR, cG, cB]` where `cOffset.w = 1.0` for `NV12` and `0.0` for planar `I444/I422/I420`.
+#[inline]
+pub fn douwan_yuv_shader_constants(
+    color_space: VideoColorSpace,
+    full_range: bool,
+    is_nv12: bool,
+) -> [[f32; 4]; 4] {
+    let nv12_flag = if is_nv12 { 1.0 } else { 0.0 };
+    match (full_range, color_space) {
+        (true, VideoColorSpace::Bt601) => [
+            [0.0, -0.501_960_8, -0.501_960_8, nv12_flag],
+            [1.0, 0.0, 1.4020, 0.0],
+            [1.0, -0.3441, -0.7141, 0.0],
+            [1.0, 1.7720, 0.0, 0.0],
+        ],
+        (true, VideoColorSpace::Bt709) => [
+            [0.0, -0.501_960_8, -0.501_960_8, nv12_flag],
+            [1.0, 0.0, 1.5748, 0.0],
+            [1.0, -0.1873, -0.4681, 0.0],
+            [1.0, 1.8556, 0.0, 0.0],
+        ],
+        (false, VideoColorSpace::Bt601) => [
+            [-0.062_745_1, -0.501_960_8, -0.501_960_8, nv12_flag],
+            [1.1644, 0.0, 1.5960, 0.0],
+            [1.1644, -0.3918, -0.8130, 0.0],
+            [1.1644, 2.0172, 0.0, 0.0],
+        ],
+        (false, VideoColorSpace::Bt709) => [
+            [-0.062_745_1, -0.501_960_8, -0.501_960_8, nv12_flag],
+            [1.1644, 0.0, 1.7927, 0.0],
+            [1.1644, -0.2132, -0.5329, 0.0],
+            [1.1644, 2.1124, 0.0, 0.0],
+        ],
+    }
+}
+
+/// Computes `(dst_x0, dst_y0, dst_x1, dst_y1)` aspect-fitted inside `(vp_w, vp_h)`.
+#[inline]
+fn compute_aspect_fit_rect(
+    src_w: usize,
+    src_h: usize,
+    rotation: Rotation,
+    vp_w: u32,
+    vp_h: u32,
+) -> (f32, f32, f32, f32) {
+    let (disp_w, disp_h) = match rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (src_w.max(1) as f32, src_h.max(1) as f32),
+        Rotation::Deg90 | Rotation::Deg270 => (src_h.max(1) as f32, src_w.max(1) as f32),
+    };
+    let vw = vp_w.max(1) as f32;
+    let vh = vp_h.max(1) as f32;
+    let scale = (vw / disp_w).min(vh / disp_h);
+    let dst_w = (disp_w * scale).round().clamp(1.0, vw);
+    let dst_h = (disp_h * scale).round().clamp(1.0, vh);
+    let x0 = ((vw - dst_w) * 0.5).floor();
+    let y0 = ((vh - dst_h) * 0.5).floor();
+    (x0, y0, x0 + dst_w, y0 + dst_h)
+}
+
+/// Returns `[uv_tl, uv_tr, uv_br, uv_bl]` matching `draw_rotated_texture` 1:1.
+#[inline]
+fn rotated_uvs(rot: Rotation) -> [[f32; 2]; 4] {
+    match rot {
+        Rotation::Deg0 => [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        Rotation::Deg90 => [[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+        Rotation::Deg180 => [[1.0, 1.0], [0.0, 1.0], [0.0, 0.0], [1.0, 0.0]],
+        Rotation::Deg270 => [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]],
+    }
+}
+
+struct StageShared {
+    config: Mutex<StageConfig>,
+    stop: AtomicBool,
+    fullscreen_toggle_req: AtomicBool,
+    parent_max_or_fs: AtomicBool,
+    pointer_epoch_ms: AtomicU64,
+    start_instant: Instant,
+    child_hwnd: AtomicIsize,
+    parent_hwnd: isize,
+    frames: Arc<FrameStore>,
+}
+
+/// Controller held by `ScreenXApp` to drive the dedicated native `Direct3D 9` / `OpenGL` child-HWND thread.
+pub struct VideoStageController {
+    shared: Arc<StageShared>,
+    last_sent: StageConfig,
+    last_seen_pointer_ms: u64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl VideoStageController {
+    #[cfg(windows)]
+    pub fn new(parent_hwnd: isize, frames: Arc<FrameStore>) -> Self {
+        win32_stage::ensure_parent_clip_children(parent_hwnd);
+
+        let shared = Arc::new(StageShared {
+            config: Mutex::new(StageConfig::default()),
+            stop: AtomicBool::new(false),
+            fullscreen_toggle_req: AtomicBool::new(false),
+            parent_max_or_fs: AtomicBool::new(false),
+            pointer_epoch_ms: AtomicU64::new(0),
+            start_instant: Instant::now(),
+            child_hwnd: AtomicIsize::new(0),
+            parent_hwnd,
+            frames: Arc::clone(&frames),
+        });
+
+        let thread_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("screenx-video-stage".into())
+            .spawn(move || {
+                win32_stage::run_stage_thread(thread_shared);
+            })
+            .ok();
+
+        Self {
+            shared,
+            last_sent: StageConfig::default(),
+            last_seen_pointer_ms: 0,
+            thread,
+        }
+    }
+
+    pub fn sync(&mut self, mut cfg: StageConfig) {
+        cfg.w = cfg.w.max(1);
+        cfg.h = cfg.h.max(1);
+        self.shared
+            .parent_max_or_fs
+            .store(cfg.parent_maximized_or_fullscreen, Ordering::Relaxed);
+        self.shared
+            .frames
+            .set_native_stage_active(cfg.visible);
+
+        if cfg != self.last_sent {
+            self.last_sent = cfg;
+            *self.shared.config.lock() = cfg;
+            self.shared.frames.notify_render_engine();
+            #[cfg(windows)]
+            {
+                let chwnd = self.shared.child_hwnd.load(Ordering::Relaxed);
+                if chwnd != 0 {
+                    win32_stage::wake_hwnd_queue(chwnd);
+                }
+            }
+        }
+    }
+
+    pub fn take_fullscreen_toggle_request(&self) -> bool {
+        self.shared
+            .fullscreen_toggle_req
+            .swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns `true` if the user moved the mouse over the native video child `HWND` since the last check.
+    pub fn poll_child_pointer_moved(&mut self) -> bool {
+        let cur = self.shared.pointer_epoch_ms.load(Ordering::Relaxed);
+        if cur != 0 && cur != self.last_seen_pointer_ms {
+            self.last_seen_pointer_ms = cur;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for VideoStageController {
+    fn drop(&mut self) {
+        self.shared.frames.set_native_stage_active(false);
+        self.shared.stop.store(true, Ordering::Release);
+        self.shared.frames.notify_render_engine();
+        #[cfg(windows)]
+        {
+            let chwnd = self.shared.child_hwnd.load(Ordering::Relaxed);
+            if chwnd != 0 {
+                win32_stage::wake_hwnd_queue(chwnd);
+            }
+        }
+        if let Some(jh) = self.thread.take() {
+            let _ = jh.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win32_stage {
+    use super::*;
+    use std::sync::Once;
+
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
+    #[cfg(test)]
+    const WS_POPUP: u32 = 0x8000_0000;
+
+    const CS_VREDRAW: u32 = 0x0001;
+    const CS_HREDRAW: u32 = 0x0002;
+    const CS_DBLCLKS: u32 = 0x0008;
+    const CS_OWNDC: u32 = 0x0020;
+
+    const GWL_STYLE: c_int = -16;
+    const GWLP_USERDATA: c_int = -21;
+
+    const SW_HIDE: c_int = 0;
+    const SW_SHOWNOACTIVATE: c_int = 4;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SWP_ASYNCWINDOWPOS: u32 = 0x4000;
+
+    const PM_REMOVE: u32 = 0x0001;
+
+    const WM_NULL: u32 = 0x0000;
+    const WM_SETFOCUS: u32 = 0x0007;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_SYSKEYDOWN: u32 = 0x0104;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+
+    const HTTRANSPARENT: isize = -1;
+    const HTCLIENT: isize = 1;
+    const IDC_ARROW: usize = 32512;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+        cb_cls_extra: c_int,
+        cb_wnd_extra: c_int,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: isize,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: Point,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(h_thread: isize, n_priority: c_int) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn LoadCursorW(h_instance: isize, lp_cursor_name: *const u16) -> isize;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: c_int,
+            y: c_int,
+            n_width: c_int,
+            n_height: c_int,
+            h_wnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: *const c_void,
+        ) -> isize;
+        fn DestroyWindow(h_wnd: isize) -> i32;
+        fn ShowWindow(h_wnd: isize, n_cmd_show: c_int) -> i32;
+        fn SetWindowPos(
+            h_wnd: isize,
+            h_wnd_insert_after: isize,
+            x: c_int,
+            y: c_int,
+            cx: c_int,
+            cy: c_int,
+            u_flags: u32,
+        ) -> i32;
+        fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn PeekMessageW(
+            lp_msg: *mut Msg,
+            h_wnd: isize,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+        fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn GetWindowLongPtrW(h_wnd: isize, n_index: c_int) -> isize;
+        fn SetWindowLongPtrW(h_wnd: isize, n_index: c_int, dw_new_long: isize) -> isize;
+        fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
+        fn ScreenToClient(h_wnd: isize, lp_point: *mut Point) -> i32;
+        fn SetFocus(h_wnd: isize) -> isize;
+        fn IsWindow(h_wnd: isize) -> i32;
+        pub(super) fn GetDC(h_wnd: isize) -> isize;
+        pub(super) fn ReleaseDC(h_wnd: isize, h_dc: isize) -> c_int;
+    }
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn ensure_parent_clip_children(parent_hwnd: isize) {
+        if parent_hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let style = GetWindowLongPtrW(parent_hwnd, GWL_STYLE) as u32;
+            if (style & WS_CLIPCHILDREN) == 0 {
+                SetWindowLongPtrW(
+                    parent_hwnd,
+                    GWL_STYLE,
+                    (style | WS_CLIPCHILDREN) as isize,
+                );
+                SetWindowPos(
+                    parent_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+
+    pub fn wake_hwnd_queue(hwnd: isize) {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
+    }
+
+    static REGISTER_STAGE_CLASS: Once = Once::new();
+    const STAGE_CLASS_NAME: &str = "ScreenXVideoStage";
+
+    fn ensure_stage_window_class() {
+        REGISTER_STAGE_CLASS.call_once(|| unsafe {
+            let class_w = wide_nul(STAGE_CLASS_NAME);
+            let h_inst = GetModuleHandleW(ptr::null());
+            let h_cursor = LoadCursorW(0, IDC_ARROW as *const u16);
+            let wc = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS | CS_OWNDC,
+                lpfn_wnd_proc: stage_wnd_proc,
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: h_inst,
+                h_icon: 0,
+                h_cursor,
+                hbr_background: 0,
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_w.as_ptr(),
+                h_icon_sm: 0,
+            };
+            let _ = RegisterClassExW(&wc);
+        });
+    }
+
+    unsafe extern "system" fn stage_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        let ptr_val = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+        let shared_opt = if ptr_val != 0 {
+            Some(unsafe { &*(ptr_val as *const StageShared) })
+        } else {
+            None
+        };
+
+        match msg {
+            WM_ERASEBKGND => 1,
+            WM_NCHITTEST => {
+                if let Some(shared) = shared_opt
+                    && !shared.parent_max_or_fs.load(Ordering::Relaxed)
+                    && shared.parent_hwnd != 0
+                {
+                    let sx = (l_param as i16) as i32;
+                    let sy = ((l_param >> 16) as i16) as i32;
+                    let mut pt = Point { x: sx, y: sy };
+                    let mut pr = Rect::default();
+                    unsafe {
+                        if ScreenToClient(shared.parent_hwnd, &mut pt) != 0
+                            && GetClientRect(shared.parent_hwnd, &mut pr) != 0
+                        {
+                            let grip = 6;
+                            if pt.x <= grip
+                                || pt.x >= pr.right - grip
+                                || pt.y >= pr.bottom - grip
+                            {
+                                return HTTRANSPARENT;
+                            }
+                        }
+                    }
+                }
+                HTCLIENT
+            }
+            WM_SETFOCUS => {
+                // Keep keyboard focus on the parent eframe window so F11 / Esc / Ctrl+R always fire.
+                if let Some(shared) = shared_opt
+                    && shared.parent_hwnd != 0
+                {
+                    unsafe {
+                        let _ = SetFocus(shared.parent_hwnd);
+                    }
+                }
+                0
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN => {
+                if let Some(shared) = shared_opt
+                    && shared.parent_hwnd != 0
+                {
+                    unsafe {
+                        let _ = PostMessageW(shared.parent_hwnd, msg, w_param, l_param);
+                    }
+                    return 0;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            WM_MOUSEMOVE => {
+                if let Some(shared) = shared_opt {
+                    let ms = shared.start_instant.elapsed().as_millis() as u64 + 1;
+                    let prev = shared.pointer_epoch_ms.swap(ms, Ordering::Relaxed);
+                    let y_in_child = ((l_param >> 16) as i16) as i32;
+                    // Wake egui if user reaches top edge in fullscreen or after >120ms idle
+                    if y_in_child <= 20 || ms.saturating_sub(prev) >= 120 {
+                        shared.frames.request_repaint();
+                    }
+                }
+                0
+            }
+            WM_LBUTTONDBLCLK => {
+                if let Some(shared) = shared_opt {
+                    shared.fullscreen_toggle_req.store(true, Ordering::Release);
+                    shared.frames.request_repaint();
+                }
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) },
+        }
+    }
+
+    fn pump_messages() {
+        unsafe {
+            let mut msg = Msg::default();
+            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    fn create_child_stage_hwnd(shared: &Arc<StageShared>, cfg: &StageConfig) -> Result<isize> {
+        ensure_stage_window_class();
+        let class_w = wide_nul(STAGE_CLASS_NAME);
+        let title_w = wide_nul("ScreenXStage");
+        let style = WS_CHILD
+            | WS_CLIPSIBLINGS
+            | WS_CLIPCHILDREN
+            | if cfg.visible { WS_VISIBLE } else { 0 };
+        let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_w.as_ptr(),
+                title_w.as_ptr(),
+                style,
+                cfg.x,
+                cfg.y,
+                cfg.w.max(1),
+                cfg.h.max(1),
+                shared.parent_hwnd,
+                0,
+                h_inst,
+                ptr::null(),
+            )
+        };
+        if hwnd == 0 {
+            bail!("CreateWindowExW for ScreenXVideoStage failed");
+        }
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                Arc::as_ptr(shared) as *const c_void as isize,
+            );
+        }
+        shared.child_hwnd.store(hwnd, Ordering::Release);
+        Ok(hwnd)
+    }
+
+    #[cfg(test)]
+    pub(super) fn create_offscreen_test_hwnd(w: i32, h: i32) -> Result<isize> {
+        ensure_stage_window_class();
+        let class_w = wide_nul(STAGE_CLASS_NAME);
+        let title_w = wide_nul("ScreenXStageTest");
+        let h_inst = unsafe { GetModuleHandleW(ptr::null()) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_w.as_ptr(),
+                title_w.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                w.max(1),
+                h.max(1),
+                0,
+                0,
+                h_inst,
+                ptr::null(),
+            )
+        };
+        if hwnd == 0 {
+            bail!("CreateWindowExW test popup failed");
+        }
+        Ok(hwnd)
+    }
+
+    #[cfg(test)]
+    pub(super) fn destroy_test_hwnd(hwnd: isize) {
+        if hwnd != 0 {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    enum ActiveBackend {
+        D3d9(d3d9_backend::D3d9Renderer),
+        OpenGl(gl_backend::OpenGlRenderer),
+    }
+
+    impl ActiveBackend {
+        fn engine(&self) -> VideoRenderEngine {
+            match self {
+                Self::D3d9(_) => VideoRenderEngine::Direct3D9,
+                Self::OpenGl(_) => VideoRenderEngine::OpenGL,
+            }
+        }
+
+        fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
+            match self {
+                Self::D3d9(r) => r.render_yuv(frame, cfg),
+                Self::OpenGl(r) => r.render_yuv(frame, cfg),
+            }
+        }
+
+        fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
+            match self {
+                Self::D3d9(r) => r.render_rgba(frame, cfg),
+                Self::OpenGl(r) => r.render_rgba(frame, cfg),
+            }
+        }
+    }
+
+    pub fn run_stage_thread(shared: Arc<StageShared>) {
+        // THREAD_PRIORITY_ABOVE_NORMAL (1) for rock-steady 60fps VSync pacing.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), 1);
+        }
+
+        let wake = shared.frames.render_wake_handle();
+        let mut seen_wake: u64 = 0;
+
+        let mut child_hwnd: isize = 0;
+        let mut backend: Option<ActiveBackend> = None;
+        let mut applied_rect: (i32, i32, i32, i32) = (0, 0, 0, 0);
+        let mut applied_vis = false;
+        let mut last_rendered_seq: u64 = 0;
+        let mut last_rendered_cfg: Option<StageConfig> = None;
+
+        while !shared.stop.load(Ordering::Acquire) {
+            if shared.parent_hwnd != 0 && unsafe { IsWindow(shared.parent_hwnd) == 0 } {
+                break;
+            }
+            pump_messages();
+
+            let cfg = *shared.config.lock();
+
+            // If Render Engine changed (Direct3D 9 <-> OpenGL), recreate a clean child HWND
+            // because Win32 SetPixelFormat can only be set once per HWND lifecycle.
+            let need_recreate = backend
+                .as_ref()
+                .is_some_and(|b| b.engine() != cfg.engine)
+                || (cfg.visible && (child_hwnd == 0 || backend.is_none()));
+
+            if need_recreate {
+                backend = None;
+                if child_hwnd != 0 {
+                    shared.child_hwnd.store(0, Ordering::Release);
+                    unsafe {
+                        let _ = DestroyWindow(child_hwnd);
+                    }
+                    child_hwnd = 0;
+                    applied_vis = false;
+                }
+
+                if cfg.visible {
+                    match create_child_stage_hwnd(&shared, &cfg) {
+                        Ok(hwnd) => {
+                            child_hwnd = hwnd;
+                            applied_rect = (cfg.x, cfg.y, cfg.w, cfg.h);
+                            applied_vis = cfg.visible;
+
+                            let created = match cfg.engine {
+                                VideoRenderEngine::Direct3D9 => d3d9_backend::D3d9Renderer::new(
+                                    hwnd,
+                                    cfg.w as u32,
+                                    cfg.h as u32,
+                                    cfg.color_space,
+                                )
+                                .map(ActiveBackend::D3d9)
+                                .or_else(|e| {
+                                    warn!("Direct3D 9 init failed ({e:#}), falling back to OpenGL");
+                                    gl_backend::OpenGlRenderer::new(hwnd).map(ActiveBackend::OpenGl)
+                                }),
+                                VideoRenderEngine::OpenGL => gl_backend::OpenGlRenderer::new(hwnd)
+                                    .map(ActiveBackend::OpenGl)
+                                    .or_else(|e| {
+                                        warn!(
+                                            "OpenGL init failed ({e:#}), falling back to Direct3D 9"
+                                        );
+                                        d3d9_backend::D3d9Renderer::new(
+                                            hwnd,
+                                            cfg.w as u32,
+                                            cfg.h as u32,
+                                            cfg.color_space,
+                                        )
+                                        .map(ActiveBackend::D3d9)
+                                    }),
+                            };
+
+                            match created {
+                                Ok(b) => {
+                                    info!(
+                                        "ScreenX native video stage active: {} ({}x{}, {})",
+                                        b.engine().label(),
+                                        cfg.w,
+                                        cfg.h,
+                                        cfg.color_space.label()
+                                    );
+                                    backend = Some(b);
+                                    last_rendered_seq = 0;
+                                    last_rendered_cfg = None;
+                                }
+                                Err(e) => {
+                                    warn!("Failed to create native video stage renderer: {e:#}");
+                                    shared.frames.set_native_stage_active(false);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Failed to create video stage child HWND: {e:#}");
+                        }
+                    }
+                }
+            }
+
+            if child_hwnd != 0 {
+                let target_rect = (cfg.x, cfg.y, cfg.w, cfg.h);
+                if target_rect != applied_rect {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            child_hwnd,
+                            0,
+                            cfg.x,
+                            cfg.y,
+                            cfg.w,
+                            cfg.h,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                    applied_rect = target_rect;
+                }
+                if cfg.visible != applied_vis {
+                    unsafe {
+                        let _ = ShowWindow(
+                            child_hwnd,
+                            if cfg.visible {
+                                SW_SHOWNOACTIVATE
+                            } else {
+                                SW_HIDE
+                            },
+                        );
+                    }
+                    applied_vis = cfg.visible;
+                }
+            }
+
+            let mut presented = false;
+            if cfg.visible
+                && let Some(ref mut b) = backend
+            {
+                let cfg_changed = last_rendered_cfg != Some(cfg);
+                if let Some(yf) = shared.frames.latest_yuv() {
+                    if yf.seq != last_rendered_seq || cfg_changed {
+                        match b.render_yuv(&yf, &cfg) {
+                            Ok(()) => {
+                                last_rendered_seq = yf.seq;
+                                last_rendered_cfg = Some(cfg);
+                                presented = true;
+                            }
+                            Err(e) => {
+                                debug!("Video stage YUV render transient error: {e:#}");
+                            }
+                        }
+                    }
+                } else if let Some(rf) = shared.frames.latest()
+                    && (rf.seq != last_rendered_seq || cfg_changed)
+                {
+                    match b.render_rgba(&rf, &cfg) {
+                        Ok(()) => {
+                            last_rendered_seq = rf.seq;
+                            last_rendered_cfg = Some(cfg);
+                            presented = true;
+                        }
+                        Err(e) => {
+                            debug!("Video stage RGBA render transient error: {e:#}");
+                        }
+                    }
+                }
+            }
+
+            pump_messages();
+
+            if !presented {
+                let (lock, cv) = &*wake;
+                let mut g = lock.lock();
+                if *g == seen_wake && !shared.stop.load(Ordering::Acquire) {
+                    let _ = cv.wait_for(&mut g, Duration::from_millis(15));
+                }
+                seen_wake = *g;
+            } else {
+                seen_wake = *wake.0.lock();
+            }
+        }
+
+        drop(backend);
+        if child_hwnd != 0 {
+            shared.child_hwnd.store(0, Ordering::Release);
+            unsafe {
+                let _ = DestroyWindow(child_hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub mod d3d9_backend {
+    use super::*;
+
+    const D3D_SDK_VERSION: u32 = 32;
+    const D3DADAPTER_DEFAULT: u32 = 0;
+    const D3DDEVTYPE_HAL: u32 = 1;
+    const D3DCREATE_FPU_PRESERVE: u32 = 0x0000_0002;
+    const D3DCREATE_MULTITHREADED: u32 = 0x0000_0004;
+    const D3DCREATE_SOFTWARE_VERTEXPROCESSING: u32 = 0x0000_0020;
+    const D3DCREATE_HARDWARE_VERTEXPROCESSING: u32 = 0x0000_0040;
+
+    const D3DFMT_A8R8G8B8: u32 = 21;
+    const D3DFMT_X8R8G8B8: u32 = 22;
+    const D3DFMT_L8: u32 = 50;
+    const D3DFMT_A8L8: u32 = 51;
+
+    const D3DSWAPEFFECT_DISCARD: u32 = 1;
+    const D3DPOOL_DEFAULT: u32 = 0;
+    #[cfg(test)]
+    const D3DPOOL_SYSTEMMEM: u32 = 2;
+    const D3DUSAGE_DYNAMIC: u32 = 0x0000_0200;
+    const D3DLOCK_DISCARD: u32 = 0x0000_2000;
+    #[cfg(test)]
+    const D3DLOCK_READONLY: u32 = 0x0000_0010;
+
+    // Exact DouWan D3DPRESENTFLAGs (`0x10` VIDEO | `0x80` BT.601 / `0x100` BT.709)
+    const D3DPRESENTFLAG_VIDEO: u32 = 0x0000_0010;
+    const D3DPRESENTFLAG_YUV_BT601: u32 = 0x0000_0080;
+    const D3DPRESENTFLAG_YUV_BT709: u32 = 0x0000_0100;
+    const D3DPRESENT_INTERVAL_ONE: u32 = 1;
+
+    const D3DCLEAR_TARGET: u32 = 1;
+    const D3DPT_TRIANGLESTRIP: u32 = 5;
+    const D3DFVF_XYZRHW_TEX1: u32 = 0x004 | 0x100;
+
+    const D3DRS_ZENABLE: u32 = 7;
+    const D3DRS_CULLMODE: u32 = 22;
+    const D3DRS_ALPHABLENDENABLE: u32 = 27;
+    const D3DRS_LIGHTING: u32 = 137;
+    const D3DRS_SRGBWRITEENABLE: u32 = 194;
+
+    const D3DSAMP_ADDRESSU: u32 = 1;
+    const D3DSAMP_ADDRESSV: u32 = 2;
+    const D3DSAMP_MAGFILTER: u32 = 5;
+    const D3DSAMP_MINFILTER: u32 = 6;
+    const D3DTADDRESS_CLAMP: u32 = 3;
+    const D3DTEXF_POINT: u32 = 1;
+    const D3DTEXF_LINEAR: u32 = 2;
+
+    const HLSL_YUV_PS: &[u8] = b"
+sampler2D texY : register(s0);
+sampler2D texU : register(s1);
+sampler2D texV : register(s2);
+float4 cOffset : register(c0);
+float4 cR      : register(c1);
+float4 cG      : register(c2);
+float4 cB      : register(c3);
+float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+    float y = tex2D(texY, uv).r;
+    float4 us = tex2D(texU, uv);
+    float u = us.r;
+    float v = (cOffset.w > 0.5) ? us.a : tex2D(texV, uv).r;
+    float3 yuv = float3(y, u, v) + cOffset.xyz;
+    float3 rgb = float3(dot(yuv, cR.xyz), dot(yuv, cG.xyz), dot(yuv, cB.xyz));
+    return float4(saturate(rgb), 1.0);
+}
+";
+
+    const HLSL_RGBA_PS: &[u8] = b"
+sampler2D texRgba : register(s0);
+float4 main(float2 uv : TEXCOORD0) : COLOR0 {
+    float4 c = tex2D(texRgba, uv);
+    return float4(c.b, c.g, c.r, 1.0);
+}
+";
+
+    #[repr(C)]
+    struct D3dPresentParameters {
+        back_buffer_width: u32,
+        back_buffer_height: u32,
+        back_buffer_format: u32,
+        back_buffer_count: u32,
+        multi_sample_type: u32,
+        multi_sample_quality: u32,
+        swap_effect: u32,
+        h_device_window: isize,
+        windowed: i32,
+        enable_auto_depth_stencil: i32,
+        auto_depth_stencil_format: u32,
+        flags: u32,
+        full_screen_refresh_rate_in_hz: u32,
+        presentation_interval: u32,
+    }
+
+    #[repr(C)]
+    struct D3dViewport9 {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        min_z: f32,
+        max_z: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct D3dLockedRect {
+        pitch: c_int,
+        p_bits: *mut u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct StageVertex {
+        x: f32,
+        y: f32,
+        z: f32,
+        rhw: f32,
+        u: f32,
+        v: f32,
+    }
+
+    type FnDirect3DCreate9Ex = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
+    type FnD3DCompile = unsafe extern "system" fn(
+        *const c_void,
+        usize,
+        *const u8,
+        *const c_void,
+        *const c_void,
+        *const u8,
+        *const u8,
+        u32,
+        u32,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+
+    #[inline]
+    unsafe fn vtable_slot(obj: *mut c_void, slot: usize) -> *const c_void {
+        let vtbl = unsafe { *(obj as *const *const *const c_void) };
+        unsafe { *vtbl.add(slot) }
+    }
+
+    #[inline]
+    unsafe fn com_release(obj: &mut *mut c_void) {
+        if !obj.is_null() {
+            type FnRelease = unsafe extern "system" fn(*mut c_void) -> u32;
+            let f: FnRelease = unsafe { std::mem::transmute(vtable_slot(*obj, 2)) };
+            unsafe {
+                let _ = f(*obj);
+            }
+            *obj = ptr::null_mut();
+        }
+    }
+
+    struct DynamicTex {
+        ptr: *mut c_void,
+        w: u32,
+        h: u32,
+        fmt: u32,
+    }
+
+    impl Default for DynamicTex {
+        fn default() -> Self {
+            Self {
+                ptr: ptr::null_mut(),
+                w: 0,
+                h: 0,
+                fmt: 0,
+            }
+        }
+    }
+
+    impl DynamicTex {
+        fn release(&mut self) {
+            unsafe {
+                com_release(&mut self.ptr);
+            }
+            self.w = 0;
+            self.h = 0;
+            self.fmt = 0;
+        }
+    }
+
+    pub struct D3d9Renderer {
+        _d3d9_lib: libloading::Library,
+        _d3dc_lib: libloading::Library,
+        d3d9: *mut c_void,
+        dev: *mut c_void,
+        ps_yuv: *mut c_void,
+        ps_rgba: *mut c_void,
+        hwnd: isize,
+        bb_w: u32,
+        bb_h: u32,
+        bb_cs: VideoColorSpace,
+        tex_y: DynamicTex,
+        tex_u: DynamicTex,
+        tex_v: DynamicTex,
+        tex_rgba: DynamicTex,
+    }
+
+    impl D3d9Renderer {
+        fn make_present_params(
+            hwnd: isize,
+            w: u32,
+            h: u32,
+            cs: VideoColorSpace,
+        ) -> D3dPresentParameters {
+            let cs_flag = match cs {
+                VideoColorSpace::Bt601 => D3DPRESENTFLAG_YUV_BT601,
+                VideoColorSpace::Bt709 => D3DPRESENTFLAG_YUV_BT709,
+            };
+            D3dPresentParameters {
+                back_buffer_width: w.max(1),
+                back_buffer_height: h.max(1),
+                back_buffer_format: D3DFMT_X8R8G8B8,
+                back_buffer_count: 1,
+                multi_sample_type: 0,
+                multi_sample_quality: 0,
+                swap_effect: D3DSWAPEFFECT_DISCARD,
+                h_device_window: hwnd,
+                windowed: 1,
+                enable_auto_depth_stencil: 0,
+                auto_depth_stencil_format: 0,
+                flags: D3DPRESENTFLAG_VIDEO | cs_flag,
+                full_screen_refresh_rate_in_hz: 0,
+                presentation_interval: D3DPRESENT_INTERVAL_ONE,
+            }
+        }
+
+        pub fn new(hwnd: isize, w: u32, h: u32, cs: VideoColorSpace) -> Result<Self> {
+            unsafe {
+                let d3d9_lib = libloading::Library::new("d3d9.dll")
+                    .map_err(|e| anyhow!("load d3d9.dll failed: {e}"))?;
+                let d3dc_lib = libloading::Library::new("d3dcompiler_47.dll")
+                    .map_err(|e| anyhow!("load d3dcompiler_47.dll failed: {e}"))?;
+
+                let create9ex: FnDirect3DCreate9Ex = *d3d9_lib
+                    .get(b"Direct3DCreate9Ex\0")
+                    .map_err(|e| anyhow!("Direct3DCreate9Ex missing: {e}"))?;
+                let d3d_compile: FnD3DCompile = *d3dc_lib
+                    .get(b"D3DCompile\0")
+                    .map_err(|e| anyhow!("D3DCompile missing: {e}"))?;
+
+                let mut d3d9: *mut c_void = ptr::null_mut();
+                let hr = create9ex(D3D_SDK_VERSION, &mut d3d9);
+                if hr < 0 || d3d9.is_null() {
+                    bail!("Direct3DCreate9Ex failed: 0x{:08X}", hr as u32);
+                }
+
+                type FnCreateDeviceEx = unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    isize,
+                    u32,
+                    *mut D3dPresentParameters,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> i32;
+                let create_dev: FnCreateDeviceEx = std::mem::transmute(vtable_slot(d3d9, 20));
+
+                let mut pp = Self::make_present_params(hwnd, w, h, cs);
+                let mut dev: *mut c_void = ptr::null_mut();
+                let mut hr_dev = create_dev(
+                    d3d9,
+                    D3DADAPTER_DEFAULT,
+                    D3DDEVTYPE_HAL,
+                    hwnd,
+                    D3DCREATE_HARDWARE_VERTEXPROCESSING
+                        | D3DCREATE_MULTITHREADED
+                        | D3DCREATE_FPU_PRESERVE,
+                    &mut pp,
+                    ptr::null_mut(),
+                    &mut dev,
+                );
+                if hr_dev < 0 || dev.is_null() {
+                    pp = Self::make_present_params(hwnd, w, h, cs);
+                    hr_dev = create_dev(
+                        d3d9,
+                        D3DADAPTER_DEFAULT,
+                        D3DDEVTYPE_HAL,
+                        hwnd,
+                        D3DCREATE_SOFTWARE_VERTEXPROCESSING
+                            | D3DCREATE_MULTITHREADED
+                            | D3DCREATE_FPU_PRESERVE,
+                        &mut pp,
+                        ptr::null_mut(),
+                        &mut dev,
+                    );
+                }
+                if hr_dev < 0 || dev.is_null() {
+                    com_release(&mut d3d9);
+                    bail!("CreateDeviceEx failed: 0x{:08X}", hr_dev as u32);
+                }
+
+                let ps_yuv = match Self::compile_ps(dev, d3d_compile, HLSL_YUV_PS) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        com_release(&mut dev);
+                        com_release(&mut d3d9);
+                        return Err(e);
+                    }
+                };
+                let ps_rgba = match Self::compile_ps(dev, d3d_compile, HLSL_RGBA_PS) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let mut psy = ps_yuv;
+                        com_release(&mut psy);
+                        com_release(&mut dev);
+                        com_release(&mut d3d9);
+                        return Err(e);
+                    }
+                };
+
+                let mut renderer = Self {
+                    _d3d9_lib: d3d9_lib,
+                    _d3dc_lib: d3dc_lib,
+                    d3d9,
+                    dev,
+                    ps_yuv,
+                    ps_rgba,
+                    hwnd,
+                    bb_w: w.max(1),
+                    bb_h: h.max(1),
+                    bb_cs: cs,
+                    tex_y: DynamicTex::default(),
+                    tex_u: DynamicTex::default(),
+                    tex_v: DynamicTex::default(),
+                    tex_rgba: DynamicTex::default(),
+                };
+                renderer.apply_fixed_render_states();
+                Ok(renderer)
+            }
+        }
+
+        unsafe fn compile_ps(
+            dev: *mut c_void,
+            d3d_compile: FnD3DCompile,
+            hlsl: &[u8],
+        ) -> Result<*mut c_void> {
+            let mut blob: *mut c_void = ptr::null_mut();
+            let mut err_blob: *mut c_void = ptr::null_mut();
+            let hr = unsafe {
+                d3d_compile(
+                    hlsl.as_ptr().cast(),
+                    hlsl.len(),
+                    c"screenx_ps".as_ptr().cast(),
+                    ptr::null(),
+                    ptr::null(),
+                    c"main".as_ptr().cast(),
+                    c"ps_2_0".as_ptr().cast(),
+                    0,
+                    0,
+                    &mut blob,
+                    &mut err_blob,
+                )
+            };
+            unsafe {
+                com_release(&mut err_blob);
+            }
+            if hr < 0 || blob.is_null() {
+                bail!("D3DCompile ps_2_0 failed: 0x{:08X}", hr as u32);
+            }
+
+            type FnGetBufferPtr = unsafe extern "system" fn(*mut c_void) -> *const c_void;
+            type FnCreatePs =
+                unsafe extern "system" fn(*mut c_void, *const c_void, *mut *mut c_void) -> i32;
+            let get_ptr: FnGetBufferPtr = unsafe { std::mem::transmute(vtable_slot(blob, 3)) };
+            let create_ps: FnCreatePs = unsafe { std::mem::transmute(vtable_slot(dev, 106)) };
+
+            let code_ptr = unsafe { get_ptr(blob) };
+            let mut ps: *mut c_void = ptr::null_mut();
+            let hr_ps = unsafe { create_ps(dev, code_ptr, &mut ps) };
+            unsafe {
+                com_release(&mut blob);
+            }
+            if hr_ps < 0 || ps.is_null() {
+                bail!("CreatePixelShader failed: 0x{:08X}", hr_ps as u32);
+            }
+            Ok(ps)
+        }
+
+        fn apply_fixed_render_states(&mut self) {
+            type FnSetRs = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+            unsafe {
+                let set_rs: FnSetRs = std::mem::transmute(vtable_slot(self.dev, 57));
+                let _ = set_rs(self.dev, D3DRS_ZENABLE, 0);
+                let _ = set_rs(self.dev, D3DRS_CULLMODE, 1);
+                let _ = set_rs(self.dev, D3DRS_LIGHTING, 0);
+                let _ = set_rs(self.dev, D3DRS_ALPHABLENDENABLE, 0);
+                let _ = set_rs(self.dev, D3DRS_SRGBWRITEENABLE, 0);
+            }
+        }
+
+        fn release_dynamic_textures(&mut self) {
+            self.tex_y.release();
+            self.tex_u.release();
+            self.tex_v.release();
+            self.tex_rgba.release();
+        }
+
+        fn ensure_backbuffer(&mut self, w: u32, h: u32, cs: VideoColorSpace) -> Result<()> {
+            let tw = w.max(1);
+            let th = h.max(1);
+            if self.bb_w == tw && self.bb_h == th && self.bb_cs == cs {
+                return Ok(());
+            }
+            self.reset_device(tw, th, cs)
+        }
+
+        fn reset_device(&mut self, w: u32, h: u32, cs: VideoColorSpace) -> Result<()> {
+            self.release_dynamic_textures();
+            type FnResetEx = unsafe extern "system" fn(
+                *mut c_void,
+                *mut D3dPresentParameters,
+                *mut c_void,
+            ) -> i32;
+            unsafe {
+                let reset_ex: FnResetEx = std::mem::transmute(vtable_slot(self.dev, 132));
+                let mut pp = Self::make_present_params(self.hwnd, w, h, cs);
+                let hr = reset_ex(self.dev, &mut pp, ptr::null_mut());
+                if hr < 0 {
+                    bail!("IDirect3DDevice9Ex::ResetEx failed: 0x{:08X}", hr as u32);
+                }
+            }
+            self.bb_w = w.max(1);
+            self.bb_h = h.max(1);
+            self.bb_cs = cs;
+            self.apply_fixed_render_states();
+            Ok(())
+        }
+
+        fn upload_plane(
+            dev: *mut c_void,
+            slot: &mut DynamicTex,
+            w: u32,
+            h: u32,
+            fmt: u32,
+            row_bytes: usize,
+            src: &[u8],
+        ) -> Result<()> {
+            if slot.ptr.is_null() || slot.w != w || slot.h != h || slot.fmt != fmt {
+                slot.release();
+                type FnCreateTex = unsafe extern "system" fn(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    *mut *mut c_void,
+                    *mut c_void,
+                ) -> i32;
+                let mut tex: *mut c_void = ptr::null_mut();
+                let hr = unsafe {
+                    let create_tex: FnCreateTex = std::mem::transmute(vtable_slot(dev, 23));
+                    create_tex(
+                        dev,
+                        w,
+                        h,
+                        1,
+                        D3DUSAGE_DYNAMIC,
+                        fmt,
+                        D3DPOOL_DEFAULT,
+                        &mut tex,
+                        ptr::null_mut(),
+                    )
+                };
+                if hr < 0 || tex.is_null() {
+                    bail!(
+                        "CreateTexture({w}x{h}, fmt={fmt}) failed: 0x{:08X}",
+                        hr as u32
+                    );
+                }
+                slot.ptr = tex;
+                slot.w = w;
+                slot.h = h;
+                slot.fmt = fmt;
+            }
+
+            type FnLockRect = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                *mut D3dLockedRect,
+                *const c_void,
+                u32,
+            ) -> i32;
+            type FnUnlockRect = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+
+            unsafe {
+                let lock_rect: FnLockRect = std::mem::transmute(vtable_slot(slot.ptr, 19));
+                let unlock_rect: FnUnlockRect = std::mem::transmute(vtable_slot(slot.ptr, 20));
+                let mut lr = D3dLockedRect::default();
+                let hr = lock_rect(slot.ptr, 0, &mut lr, ptr::null(), D3DLOCK_DISCARD);
+                if hr < 0 || lr.p_bits.is_null() || lr.pitch <= 0 {
+                    bail!("IDirect3DTexture9::LockRect failed: 0x{:08X}", hr as u32);
+                }
+
+                let dst_pitch = lr.pitch as usize;
+                let rows = h as usize;
+                if dst_pitch == row_bytes && src.len() >= row_bytes * rows {
+                    ptr::copy_nonoverlapping(src.as_ptr(), lr.p_bits, row_bytes * rows);
+                } else {
+                    for r in 0..rows {
+                        let src_off = r * row_bytes;
+                        if src_off + row_bytes <= src.len() {
+                            ptr::copy_nonoverlapping(
+                                src.as_ptr().add(src_off),
+                                lr.p_bits.add(r * dst_pitch),
+                                row_bytes,
+                            );
+                        }
+                    }
+                }
+                let _ = unlock_rect(slot.ptr, 0);
+            }
+            Ok(())
+        }
+
+        fn draw_quad_and_present(
+            &mut self,
+            src_w: usize,
+            src_h: usize,
+            cfg: &StageConfig,
+            shader: *mut c_void,
+            consts: Option<&[[f32; 4]; 4]>,
+            stages: &[*mut c_void],
+        ) -> Result<()> {
+            let vp_w = self.bb_w;
+            let vp_h = self.bb_h;
+            let (x0, y0, x1, y1) =
+                compute_aspect_fit_rect(src_w, src_h, cfg.rotation, vp_w, vp_h);
+            let [uv_tl, uv_tr, uv_br, uv_bl] = rotated_uvs(cfg.rotation);
+
+            // D3D9 half-pixel texel center alignment (-0.5f on screen-space XYZRHW)
+            let verts = [
+                StageVertex {
+                    x: x0 - 0.5,
+                    y: y0 - 0.5,
+                    z: 0.0,
+                    rhw: 1.0,
+                    u: uv_tl[0],
+                    v: uv_tl[1],
+                },
+                StageVertex {
+                    x: x1 - 0.5,
+                    y: y0 - 0.5,
+                    z: 0.0,
+                    rhw: 1.0,
+                    u: uv_tr[0],
+                    v: uv_tr[1],
+                },
+                StageVertex {
+                    x: x0 - 0.5,
+                    y: y1 - 0.5,
+                    z: 0.0,
+                    rhw: 1.0,
+                    u: uv_bl[0],
+                    v: uv_bl[1],
+                },
+                StageVertex {
+                    x: x1 - 0.5,
+                    y: y1 - 0.5,
+                    z: 0.0,
+                    rhw: 1.0,
+                    u: uv_br[0],
+                    v: uv_br[1],
+                },
+            ];
+
+            let filter = if cfg.anti_aliasing {
+                D3DTEXF_LINEAR
+            } else {
+                D3DTEXF_POINT
+            };
+
+            type FnSetVp = unsafe extern "system" fn(*mut c_void, *const D3dViewport9) -> i32;
+            type FnClear =
+                unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32, u32, f32, u32) -> i32;
+            type FnBeginEnd = unsafe extern "system" fn(*mut c_void) -> i32;
+            type FnSetPs = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
+            type FnSetPsConst =
+                unsafe extern "system" fn(*mut c_void, u32, *const f32, u32) -> i32;
+            type FnSetTex = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+            type FnSetSamp = unsafe extern "system" fn(*mut c_void, u32, u32, u32) -> i32;
+            type FnSetFvf = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+            type FnDrawUp =
+                unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32) -> i32;
+            type FnPresentEx = unsafe extern "system" fn(
+                *mut c_void,
+                *const c_void,
+                *const c_void,
+                isize,
+                *const c_void,
+                u32,
+            ) -> i32;
+
+            unsafe {
+                let set_vp: FnSetVp = std::mem::transmute(vtable_slot(self.dev, 47));
+                let clear: FnClear = std::mem::transmute(vtable_slot(self.dev, 43));
+                let begin_scene: FnBeginEnd = std::mem::transmute(vtable_slot(self.dev, 41));
+                let end_scene: FnBeginEnd = std::mem::transmute(vtable_slot(self.dev, 42));
+                let set_ps: FnSetPs = std::mem::transmute(vtable_slot(self.dev, 107));
+                let set_ps_const: FnSetPsConst = std::mem::transmute(vtable_slot(self.dev, 109));
+                let set_tex: FnSetTex = std::mem::transmute(vtable_slot(self.dev, 65));
+                let set_samp: FnSetSamp = std::mem::transmute(vtable_slot(self.dev, 69));
+                let set_fvf: FnSetFvf = std::mem::transmute(vtable_slot(self.dev, 89));
+                let draw_up: FnDrawUp = std::mem::transmute(vtable_slot(self.dev, 83));
+                let present_ex: FnPresentEx = std::mem::transmute(vtable_slot(self.dev, 121));
+
+                let vp = D3dViewport9 {
+                    x: 0,
+                    y: 0,
+                    width: vp_w,
+                    height: vp_h,
+                    min_z: 0.0,
+                    max_z: 1.0,
+                };
+                let _ = set_vp(self.dev, &vp);
+                let _ = clear(self.dev, 0, ptr::null(), D3DCLEAR_TARGET, 0xFF05_070A, 1.0, 0);
+
+                if begin_scene(self.dev) >= 0 {
+                    let _ = set_ps(self.dev, shader);
+                    if let Some(c) = consts {
+                        let _ = set_ps_const(self.dev, 0, c.as_ptr().cast(), 4);
+                    }
+                    for (idx, &tex) in stages.iter().enumerate() {
+                        let s = idx as u32;
+                        let _ = set_tex(self.dev, s, tex);
+                        let _ = set_samp(self.dev, s, D3DSAMP_ADDRESSU, D3DTADDRESS_CLAMP);
+                        let _ = set_samp(self.dev, s, D3DSAMP_ADDRESSV, D3DTADDRESS_CLAMP);
+                        let _ = set_samp(self.dev, s, D3DSAMP_MAGFILTER, filter);
+                        let _ = set_samp(self.dev, s, D3DSAMP_MINFILTER, filter);
+                    }
+                    let _ = set_fvf(self.dev, D3DFVF_XYZRHW_TEX1);
+                    let _ = draw_up(
+                        self.dev,
+                        D3DPT_TRIANGLESTRIP,
+                        2,
+                        verts.as_ptr().cast(),
+                        std::mem::size_of::<StageVertex>() as u32,
+                    );
+                    let _ = end_scene(self.dev);
+                }
+
+                let hr = present_ex(self.dev, ptr::null(), ptr::null(), 0, ptr::null(), 0);
+                if hr < 0 {
+                    let _ = self.reset_device(vp_w, vp_h, cfg.color_space);
+                    bail!("PresentEx returned 0x{:08X} (device reset)", hr as u32);
+                }
+            }
+            Ok(())
+        }
+
+        pub fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
+            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
+
+            let (y_plane, u_plane, v_plane) = frame.planes();
+            let (cw, ch) = frame.layout.chroma_dims(frame.width, frame.height);
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+
+            Self::upload_plane(
+                self.dev,
+                &mut self.tex_y,
+                frame.width as u32,
+                frame.height as u32,
+                D3DFMT_L8,
+                frame.width,
+                y_plane,
+            )?;
+
+            if is_nv12 {
+                Self::upload_plane(
+                    self.dev,
+                    &mut self.tex_u,
+                    cw as u32,
+                    ch as u32,
+                    D3DFMT_A8L8,
+                    cw * 2,
+                    u_plane,
+                )?;
+            } else {
+                Self::upload_plane(
+                    self.dev,
+                    &mut self.tex_u,
+                    cw as u32,
+                    ch as u32,
+                    D3DFMT_L8,
+                    cw,
+                    u_plane,
+                )?;
+                Self::upload_plane(
+                    self.dev,
+                    &mut self.tex_v,
+                    cw as u32,
+                    ch as u32,
+                    D3DFMT_L8,
+                    cw,
+                    v_plane,
+                )?;
+            }
+
+            let consts =
+                douwan_yuv_shader_constants(cfg.color_space, frame.full_range, is_nv12);
+            let stages = [
+                self.tex_y.ptr,
+                self.tex_u.ptr,
+                if is_nv12 {
+                    self.tex_u.ptr
+                } else {
+                    self.tex_v.ptr
+                },
+            ];
+            self.draw_quad_and_present(
+                frame.width,
+                frame.height,
+                cfg,
+                self.ps_yuv,
+                Some(&consts),
+                &stages,
+            )
+        }
+
+        pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
+            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
+            Self::upload_plane(
+                self.dev,
+                &mut self.tex_rgba,
+                frame.width as u32,
+                frame.height as u32,
+                D3DFMT_A8R8G8B8,
+                frame.width * 4,
+                frame.rgba_bytes(),
+            )?;
+            let stages = [self.tex_rgba.ptr];
+            self.draw_quad_and_present(
+                frame.width,
+                frame.height,
+                cfg,
+                self.ps_rgba,
+                None,
+                &stages,
+            )
+        }
+
+        /// Reads back the center `[R, G, B]` pixel from backbuffer #0 (for offscreen unit tests).
+        #[cfg(test)]
+        pub fn read_backbuffer_pixel(&self, x: u32, y: u32) -> Result<[u8; 3]> {
+            type FnGetBackBuffer =
+                unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32;
+            type FnCreateOffscreen = unsafe extern "system" fn(
+                *mut c_void,
+                u32,
+                u32,
+                u32,
+                u32,
+                *mut *mut c_void,
+                *mut c_void,
+            ) -> i32;
+            type FnGetRtData =
+                unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> i32;
+            type FnSurfLock = unsafe extern "system" fn(
+                *mut c_void,
+                *mut D3dLockedRect,
+                *const c_void,
+                u32,
+            ) -> i32;
+            type FnSurfUnlock = unsafe extern "system" fn(*mut c_void) -> i32;
+
+            unsafe {
+                let get_bb: FnGetBackBuffer = std::mem::transmute(vtable_slot(self.dev, 18));
+                let create_off: FnCreateOffscreen = std::mem::transmute(vtable_slot(self.dev, 36));
+                let get_rt_data: FnGetRtData = std::mem::transmute(vtable_slot(self.dev, 32));
+
+                let mut bb: *mut c_void = ptr::null_mut();
+                if get_bb(self.dev, 0, 0, 0, &mut bb) < 0 || bb.is_null() {
+                    bail!("GetBackBuffer failed");
+                }
+                let mut sys: *mut c_void = ptr::null_mut();
+                if create_off(
+                    self.dev,
+                    self.bb_w,
+                    self.bb_h,
+                    D3DFMT_X8R8G8B8,
+                    D3DPOOL_SYSTEMMEM,
+                    &mut sys,
+                    ptr::null_mut(),
+                ) < 0
+                    || sys.is_null()
+                {
+                    com_release(&mut bb);
+                    bail!("CreateOffscreenPlainSurface failed");
+                }
+                let hr = get_rt_data(self.dev, bb, sys);
+                com_release(&mut bb);
+                if hr < 0 {
+                    com_release(&mut sys);
+                    bail!("GetRenderTargetData failed: 0x{:08X}", hr as u32);
+                }
+
+                let lock_s: FnSurfLock = std::mem::transmute(vtable_slot(sys, 13));
+                let unlock_s: FnSurfUnlock = std::mem::transmute(vtable_slot(sys, 14));
+                let mut lr = D3dLockedRect::default();
+                if lock_s(sys, &mut lr, ptr::null(), D3DLOCK_READONLY) < 0 || lr.p_bits.is_null() {
+                    com_release(&mut sys);
+                    bail!("Surface LockRect failed");
+                }
+                let off = (y as usize) * (lr.pitch as usize) + (x as usize) * 4;
+                let b = *lr.p_bits.add(off);
+                let g = *lr.p_bits.add(off + 1);
+                let r = *lr.p_bits.add(off + 2);
+                let _ = unlock_s(sys);
+                com_release(&mut sys);
+                Ok([r, g, b])
+            }
+        }
+    }
+
+    impl Drop for D3d9Renderer {
+        fn drop(&mut self) {
+            self.release_dynamic_textures();
+            unsafe {
+                com_release(&mut self.ps_yuv);
+                com_release(&mut self.ps_rgba);
+                com_release(&mut self.dev);
+                com_release(&mut self.d3d9);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub mod gl_backend {
+    use super::*;
+
+    const PFD_DOUBLEBUFFER: u32 = 0x0000_0001;
+    const PFD_DRAW_TO_WINDOW: u32 = 0x0000_0004;
+    const PFD_SUPPORT_OPENGL: u32 = 0x0000_0020;
+
+    const GL_COLOR_BUFFER_BIT: u32 = 0x0000_4000;
+    const GL_TRIANGLES: u32 = 0x0004;
+    const GL_TRIANGLE_STRIP: u32 = 0x0005;
+    const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
+    #[cfg(test)]
+    const GL_PACK_ALIGNMENT: u32 = 0x0D05;
+    const GL_TEXTURE_2D: u32 = 0x0DE1;
+    const GL_UNSIGNED_BYTE: u32 = 0x1401;
+    const GL_FLOAT: u32 = 0x1406;
+    const GL_RGBA: u32 = 0x1908;
+    const GL_LUMINANCE: u32 = 0x1909;
+    const GL_LUMINANCE_ALPHA: u32 = 0x190A;
+    const GL_NEAREST: c_int = 0x2600;
+    const GL_LINEAR: c_int = 0x2601;
+    const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
+    const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
+    const GL_TEXTURE_WRAP_S: u32 = 0x2802;
+    const GL_TEXTURE_WRAP_T: u32 = 0x2803;
+    const GL_CLAMP_TO_EDGE: c_int = 0x812F;
+    const GL_TEXTURE0: u32 = 0x84C0;
+    const GL_ARRAY_BUFFER: u32 = 0x8892;
+    const GL_DYNAMIC_DRAW: u32 = 0x88E8;
+    const GL_FRAGMENT_SHADER: u32 = 0x8B30;
+    const GL_VERTEX_SHADER: u32 = 0x8B31;
+    const GL_COMPILE_STATUS: u32 = 0x8B81;
+    const GL_LINK_STATUS: u32 = 0x8B82;
+
+    const GLSL_VS: &[u8] = b"
+attribute vec2 vertexIn;
+attribute vec2 textureIn;
+varying vec2 textureOut;
+void main(void) {
+    gl_Position = vec4(vertexIn, 0.0, 1.0);
+    textureOut = textureIn;
+}
+";
+
+    // DouWan v4.4.0.8's verbatim GLSL YUV -> RGB fragment shader (`DouWan.exe` @ `0xE0C240`)
+    const DOUWAN_GLSL_YUV_FS: &[u8] = b"
+uniform bool isFullRange;
+uniform bool isNV12;
+uniform bool isBT709;
+varying vec2 textureOut;
+uniform sampler2D textureY;
+uniform sampler2D textureU;
+uniform sampler2D textureV;
+void main(void)
+{
+    vec3 offset;
+    vec3 Rcoeff;
+    vec3 Gcoeff;
+    vec3 Bcoeff;
+    vec3 yuv;
+    vec3 rgb;
+    if (isFullRange) {
+        if (isBT709) {
+            offset = vec3(0.0, -0.501960814, -0.501960814);
+            Rcoeff = vec3(1.0,  0.0000,  1.5748);
+            Gcoeff = vec3(1.0, -0.1873, -0.4681);
+            Bcoeff = vec3(1.0,  1.8556,  0.0000);
+        } else {
+            offset = vec3(0.0, -0.501960814, -0.501960814);
+            Rcoeff = vec3(1.0,  0.0000,  1.4020);
+            Gcoeff = vec3(1.0, -0.3441, -0.7141);
+            Bcoeff = vec3(1.0,  1.7720,  0.0000);
+        }
+    } else {
+        if (isBT709) {
+            offset = vec3(-0.0627451017, -0.501960814, -0.501960814);
+            Rcoeff = vec3(1.1644,  0.0000,  1.7927);
+            Gcoeff = vec3(1.1644, -0.2132, -0.5329);
+            Bcoeff = vec3(1.1644,  2.1124,  0.0000);
+        } else {
+            offset = vec3(-0.0627451017, -0.501960814, -0.501960814);
+            Rcoeff = vec3(1.1644,  0.0000,  1.5960);
+            Gcoeff = vec3(1.1644, -0.3918, -0.8130);
+            Bcoeff = vec3(1.1644,  2.0172,  0.0000);
+        }
+    }
+    yuv.x = texture2D(textureY, textureOut).r;
+    if (isNV12) {
+        vec4 uv = texture2D(textureU, textureOut);
+        yuv.y = uv.r;
+        yuv.z = uv.a;
+    } else {
+        yuv.y = texture2D(textureU, textureOut).r;
+        yuv.z = texture2D(textureV, textureOut).r;
+    }
+    yuv += offset;
+    rgb.r = dot(yuv, Rcoeff);
+    rgb.g = dot(yuv, Gcoeff);
+    rgb.b = dot(yuv, Bcoeff);
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}
+";
+
+    const GLSL_RGBA_FS: &[u8] = b"
+varying vec2 textureOut;
+uniform sampler2D textureRgba;
+void main(void) {
+    gl_FragColor = vec4(texture2D(textureRgba, textureOut).rgb, 1.0);
+}
+";
+
+    #[repr(C)]
+    struct PixelFormatDescriptor {
+        n_size: u16,
+        n_version: u16,
+        dw_flags: u32,
+        i_pixel_type: u8,
+        c_color_bits: u8,
+        c_red_bits: u8,
+        c_red_shift: u8,
+        c_green_bits: u8,
+        c_green_shift: u8,
+        c_blue_bits: u8,
+        c_blue_shift: u8,
+        c_alpha_bits: u8,
+        c_alpha_shift: u8,
+        c_accum_bits: u8,
+        c_accum_red_bits: u8,
+        c_accum_green_bits: u8,
+        c_accum_blue_bits: u8,
+        c_accum_alpha_bits: u8,
+        c_depth_bits: u8,
+        c_stencil_bits: u8,
+        c_aux_buffers: u8,
+        i_layer_type: u8,
+        b_reserved: u8,
+        dw_layer_mask: u32,
+        dw_visible_mask: u32,
+        dw_damage_mask: u32,
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn ChoosePixelFormat(hdc: isize, ppfd: *const PixelFormatDescriptor) -> c_int;
+        fn SetPixelFormat(hdc: isize, format: c_int, ppfd: *const PixelFormatDescriptor) -> i32;
+        fn SwapBuffers(hdc: isize) -> i32;
+    }
+
+    type FnWglCreateContext = unsafe extern "system" fn(isize) -> isize;
+    type FnWglDeleteContext = unsafe extern "system" fn(isize) -> i32;
+    type FnWglMakeCurrent = unsafe extern "system" fn(isize, isize) -> i32;
+    type FnWglGetProcAddress = unsafe extern "system" fn(*const c_char) -> *const c_void;
+    type FnWglSwapIntervalEXT = unsafe extern "system" fn(c_int) -> i32;
+
+    type FnGlViewport = unsafe extern "system" fn(c_int, c_int, c_int, c_int);
+    type FnGlClearColor = unsafe extern "system" fn(f32, f32, f32, f32);
+    type FnGlClear = unsafe extern "system" fn(u32);
+    type FnGlGenTextures = unsafe extern "system" fn(c_int, *mut u32);
+    type FnGlDeleteTextures = unsafe extern "system" fn(c_int, *const u32);
+    type FnGlBindTexture = unsafe extern "system" fn(u32, u32);
+    type FnGlTexParameteri = unsafe extern "system" fn(u32, u32, c_int);
+    type FnGlPixelStorei = unsafe extern "system" fn(u32, c_int);
+    type FnGlTexImage2D = unsafe extern "system" fn(
+        u32,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        u32,
+        u32,
+        *const c_void,
+    );
+    type FnGlTexSubImage2D =
+        unsafe extern "system" fn(u32, c_int, c_int, c_int, c_int, c_int, u32, u32, *const c_void);
+    type FnGlDrawArrays = unsafe extern "system" fn(u32, c_int, c_int);
+    #[cfg(test)]
+    type FnGlReadPixels =
+        unsafe extern "system" fn(c_int, c_int, c_int, c_int, u32, u32, *mut c_void);
+
+    type FnGlActiveTexture = unsafe extern "system" fn(u32);
+    type FnGlCreateShader = unsafe extern "system" fn(u32) -> u32;
+    type FnGlDeleteShader = unsafe extern "system" fn(u32);
+    type FnGlShaderSource =
+        unsafe extern "system" fn(u32, c_int, *const *const c_char, *const c_int);
+    type FnGlCompileShader = unsafe extern "system" fn(u32);
+    type FnGlGetShaderiv = unsafe extern "system" fn(u32, u32, *mut c_int);
+    type FnGlCreateProgram = unsafe extern "system" fn() -> u32;
+    type FnGlDeleteProgram = unsafe extern "system" fn(u32);
+    type FnGlAttachShader = unsafe extern "system" fn(u32, u32);
+    type FnGlBindAttribLocation = unsafe extern "system" fn(u32, u32, *const c_char);
+    type FnGlLinkProgram = unsafe extern "system" fn(u32);
+    type FnGlGetProgramiv = unsafe extern "system" fn(u32, u32, *mut c_int);
+    type FnGlUseProgram = unsafe extern "system" fn(u32);
+    type FnGlGetUniformLocation = unsafe extern "system" fn(u32, *const c_char) -> c_int;
+    type FnGlUniform1i = unsafe extern "system" fn(c_int, c_int);
+    type FnGlGenBuffers = unsafe extern "system" fn(c_int, *mut u32);
+    type FnGlDeleteBuffers = unsafe extern "system" fn(c_int, *const u32);
+    type FnGlBindBuffer = unsafe extern "system" fn(u32, u32);
+    type FnGlBufferData = unsafe extern "system" fn(u32, isize, *const c_void, u32);
+    type FnGlEnableVertexAttribArray = unsafe extern "system" fn(u32);
+    type FnGlVertexAttribPointer =
+        unsafe extern "system" fn(u32, c_int, u32, u8, c_int, *const c_void);
+
+    #[derive(Default)]
+    struct GlPlaneTex {
+        id: u32,
+        w: usize,
+        h: usize,
+        fmt: u32,
+    }
+
+    pub struct OpenGlRenderer {
+        _gl_lib: libloading::Library,
+        hwnd: isize,
+        hdc: isize,
+        hglrc: isize,
+        wgl_make_current: FnWglMakeCurrent,
+        wgl_delete_context: FnWglDeleteContext,
+        gl_viewport: FnGlViewport,
+        gl_clear_color: FnGlClearColor,
+        gl_clear: FnGlClear,
+        gl_gen_textures: FnGlGenTextures,
+        gl_delete_textures: FnGlDeleteTextures,
+        gl_bind_texture: FnGlBindTexture,
+        gl_tex_parameteri: FnGlTexParameteri,
+        gl_pixel_storei: FnGlPixelStorei,
+        gl_tex_image_2d: FnGlTexImage2D,
+        gl_tex_sub_image_2d: FnGlTexSubImage2D,
+        gl_draw_arrays: FnGlDrawArrays,
+        #[cfg(test)]
+        gl_read_pixels: FnGlReadPixels,
+        gl_active_texture: FnGlActiveTexture,
+        gl_delete_program: FnGlDeleteProgram,
+        gl_use_program: FnGlUseProgram,
+        gl_uniform_1i: FnGlUniform1i,
+        gl_delete_buffers: FnGlDeleteBuffers,
+        gl_bind_buffer: FnGlBindBuffer,
+        gl_buffer_data: FnGlBufferData,
+        gl_enable_vertex_attrib_array: FnGlEnableVertexAttribArray,
+        gl_vertex_attrib_pointer: FnGlVertexAttribPointer,
+
+        vbo: u32,
+        prog_yuv: u32,
+        u_is_full_range: c_int,
+        u_is_nv12: c_int,
+        u_is_bt709: c_int,
+        u_tex_y: c_int,
+        u_tex_u: c_int,
+        u_tex_v: c_int,
+
+        prog_rgba: u32,
+        u_tex_rgba: c_int,
+
+        tex_y: GlPlaneTex,
+        tex_u: GlPlaneTex,
+        tex_v: GlPlaneTex,
+        tex_rgba: GlPlaneTex,
+    }
+
+    impl OpenGlRenderer {
+        pub fn new(hwnd: isize) -> Result<Self> {
+            let _ = GL_TRIANGLES;
+            unsafe {
+                let gl_lib = libloading::Library::new("opengl32.dll")
+                    .map_err(|e| anyhow!("load opengl32.dll failed: {e}"))?;
+
+                let wgl_create_context: FnWglCreateContext = *gl_lib.get(b"wglCreateContext\0")?;
+                let wgl_delete_context: FnWglDeleteContext = *gl_lib.get(b"wglDeleteContext\0")?;
+                let wgl_make_current: FnWglMakeCurrent = *gl_lib.get(b"wglMakeCurrent\0")?;
+                let wgl_get_proc: FnWglGetProcAddress = *gl_lib.get(b"wglGetProcAddress\0")?;
+
+                let hdc = win32_stage::GetDC(hwnd);
+                if hdc == 0 {
+                    bail!("GetDC failed for OpenGL stage");
+                }
+
+                let mut pfd: PixelFormatDescriptor = std::mem::zeroed();
+                pfd.n_size = std::mem::size_of::<PixelFormatDescriptor>() as u16;
+                pfd.n_version = 1;
+                pfd.dw_flags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+                pfd.i_pixel_type = 0;
+                pfd.c_color_bits = 32;
+
+                let pf = ChoosePixelFormat(hdc, &pfd);
+                if pf == 0 || SetPixelFormat(hdc, pf, &pfd) == 0 {
+                    let _ = win32_stage::ReleaseDC(hwnd, hdc);
+                    bail!("ChoosePixelFormat / SetPixelFormat failed");
+                }
+
+                let hglrc = wgl_create_context(hdc);
+                if hglrc == 0 || wgl_make_current(hdc, hglrc) == 0 {
+                    if hglrc != 0 {
+                        let _ = wgl_delete_context(hglrc);
+                    }
+                    let _ = win32_stage::ReleaseDC(hwnd, hdc);
+                    bail!("wglCreateContext / wglMakeCurrent failed");
+                }
+
+                macro_rules! gl_ext {
+                    ($name:literal, $ty:ty) => {{
+                        let p = wgl_get_proc(concat!($name, "\0").as_ptr().cast());
+                        if p.is_null() {
+                            let _ = wgl_make_current(0, 0);
+                            let _ = wgl_delete_context(hglrc);
+                            let _ = win32_stage::ReleaseDC(hwnd, hdc);
+                            bail!("Missing OpenGL extension symbol {}", $name);
+                        }
+                        std::mem::transmute::<*const c_void, $ty>(p)
+                    }};
+                }
+
+                // Hardware VSync lock (`wglSwapIntervalEXT(1)`), matching DouWan
+                let swap_ext = wgl_get_proc(c"wglSwapIntervalEXT".as_ptr());
+                if !swap_ext.is_null() {
+                    let swap_interval: FnWglSwapIntervalEXT = std::mem::transmute(swap_ext);
+                    let _ = swap_interval(1);
+                }
+
+                let gl_viewport: FnGlViewport = *gl_lib.get(b"glViewport\0")?;
+                let gl_clear_color: FnGlClearColor = *gl_lib.get(b"glClearColor\0")?;
+                let gl_clear: FnGlClear = *gl_lib.get(b"glClear\0")?;
+                let gl_gen_textures: FnGlGenTextures = *gl_lib.get(b"glGenTextures\0")?;
+                let gl_delete_textures: FnGlDeleteTextures = *gl_lib.get(b"glDeleteTextures\0")?;
+                let gl_bind_texture: FnGlBindTexture = *gl_lib.get(b"glBindTexture\0")?;
+                let gl_tex_parameteri: FnGlTexParameteri = *gl_lib.get(b"glTexParameteri\0")?;
+                let gl_pixel_storei: FnGlPixelStorei = *gl_lib.get(b"glPixelStorei\0")?;
+                let gl_tex_image_2d: FnGlTexImage2D = *gl_lib.get(b"glTexImage2D\0")?;
+                let gl_tex_sub_image_2d: FnGlTexSubImage2D = *gl_lib.get(b"glTexSubImage2D\0")?;
+                let gl_draw_arrays: FnGlDrawArrays = *gl_lib.get(b"glDrawArrays\0")?;
+                #[cfg(test)]
+                let gl_read_pixels: FnGlReadPixels = *gl_lib.get(b"glReadPixels\0")?;
+
+                let gl_active_texture = gl_ext!("glActiveTexture", FnGlActiveTexture);
+                let gl_create_shader = gl_ext!("glCreateShader", FnGlCreateShader);
+                let gl_delete_shader = gl_ext!("glDeleteShader", FnGlDeleteShader);
+                let gl_shader_source = gl_ext!("glShaderSource", FnGlShaderSource);
+                let gl_compile_shader = gl_ext!("glCompileShader", FnGlCompileShader);
+                let gl_get_shaderiv = gl_ext!("glGetShaderiv", FnGlGetShaderiv);
+                let gl_create_program = gl_ext!("glCreateProgram", FnGlCreateProgram);
+                let gl_delete_program = gl_ext!("glDeleteProgram", FnGlDeleteProgram);
+                let gl_attach_shader = gl_ext!("glAttachShader", FnGlAttachShader);
+                let gl_bind_attrib_location =
+                    gl_ext!("glBindAttribLocation", FnGlBindAttribLocation);
+                let gl_link_program = gl_ext!("glLinkProgram", FnGlLinkProgram);
+                let gl_get_programiv = gl_ext!("glGetProgramiv", FnGlGetProgramiv);
+                let gl_use_program = gl_ext!("glUseProgram", FnGlUseProgram);
+                let gl_get_uniform_location =
+                    gl_ext!("glGetUniformLocation", FnGlGetUniformLocation);
+                let gl_uniform_1i = gl_ext!("glUniform1i", FnGlUniform1i);
+                let gl_gen_buffers = gl_ext!("glGenBuffers", FnGlGenBuffers);
+                let gl_delete_buffers = gl_ext!("glDeleteBuffers", FnGlDeleteBuffers);
+                let gl_bind_buffer = gl_ext!("glBindBuffer", FnGlBindBuffer);
+                let gl_buffer_data = gl_ext!("glBufferData", FnGlBufferData);
+                let gl_enable_vertex_attrib_array =
+                    gl_ext!("glEnableVertexAttribArray", FnGlEnableVertexAttribArray);
+                let gl_vertex_attrib_pointer =
+                    gl_ext!("glVertexAttribPointer", FnGlVertexAttribPointer);
+
+                let build_prog = |fs_src: &[u8]| -> Result<u32> {
+                    let vs = gl_create_shader(GL_VERTEX_SHADER);
+                    let vs_ptr = GLSL_VS.as_ptr().cast::<c_char>();
+                    let vs_len = GLSL_VS.len() as c_int;
+                    gl_shader_source(vs, 1, &vs_ptr, &vs_len);
+                    gl_compile_shader(vs);
+                    let mut ok: c_int = 0;
+                    gl_get_shaderiv(vs, GL_COMPILE_STATUS, &mut ok);
+                    if ok == 0 {
+                        gl_delete_shader(vs);
+                        bail!("OpenGL vertex shader compile failed");
+                    }
+
+                    let fs = gl_create_shader(GL_FRAGMENT_SHADER);
+                    let fs_ptr = fs_src.as_ptr().cast::<c_char>();
+                    let fs_len = fs_src.len() as c_int;
+                    gl_shader_source(fs, 1, &fs_ptr, &fs_len);
+                    gl_compile_shader(fs);
+                    ok = 0;
+                    gl_get_shaderiv(fs, GL_COMPILE_STATUS, &mut ok);
+                    if ok == 0 {
+                        gl_delete_shader(vs);
+                        gl_delete_shader(fs);
+                        bail!("OpenGL fragment shader compile failed");
+                    }
+
+                    let prog = gl_create_program();
+                    gl_attach_shader(prog, vs);
+                    gl_attach_shader(prog, fs);
+                    gl_bind_attrib_location(prog, 0, c"vertexIn".as_ptr());
+                    gl_bind_attrib_location(prog, 1, c"textureIn".as_ptr());
+                    gl_link_program(prog);
+                    gl_delete_shader(vs);
+                    gl_delete_shader(fs);
+
+                    ok = 0;
+                    gl_get_programiv(prog, GL_LINK_STATUS, &mut ok);
+                    if ok == 0 {
+                        gl_delete_program(prog);
+                        bail!("OpenGL shader program link failed");
+                    }
+                    Ok(prog)
+                };
+
+                let prog_yuv = match build_prog(DOUWAN_GLSL_YUV_FS) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = wgl_make_current(0, 0);
+                        let _ = wgl_delete_context(hglrc);
+                        let _ = win32_stage::ReleaseDC(hwnd, hdc);
+                        return Err(e);
+                    }
+                };
+                let prog_rgba = match build_prog(GLSL_RGBA_FS) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        gl_delete_program(prog_yuv);
+                        let _ = wgl_make_current(0, 0);
+                        let _ = wgl_delete_context(hglrc);
+                        let _ = win32_stage::ReleaseDC(hwnd, hdc);
+                        return Err(e);
+                    }
+                };
+
+                let u_is_full_range = gl_get_uniform_location(prog_yuv, c"isFullRange".as_ptr());
+                let u_is_nv12 = gl_get_uniform_location(prog_yuv, c"isNV12".as_ptr());
+                let u_is_bt709 = gl_get_uniform_location(prog_yuv, c"isBT709".as_ptr());
+                let u_tex_y = gl_get_uniform_location(prog_yuv, c"textureY".as_ptr());
+                let u_tex_u = gl_get_uniform_location(prog_yuv, c"textureU".as_ptr());
+                let u_tex_v = gl_get_uniform_location(prog_yuv, c"textureV".as_ptr());
+                let u_tex_rgba = gl_get_uniform_location(prog_rgba, c"textureRgba".as_ptr());
+
+                let mut vbo: u32 = 0;
+                gl_gen_buffers(1, &mut vbo);
+
+                // Critical for odd widths such as 1179x2556!
+                gl_pixel_storei(GL_UNPACK_ALIGNMENT, 1);
+                #[cfg(test)]
+                gl_pixel_storei(GL_PACK_ALIGNMENT, 1);
+
+                Ok(Self {
+                    _gl_lib: gl_lib,
+                    hwnd,
+                    hdc,
+                    hglrc,
+                    wgl_make_current,
+                    wgl_delete_context,
+                    gl_viewport,
+                    gl_clear_color,
+                    gl_clear,
+                    gl_gen_textures,
+                    gl_delete_textures,
+                    gl_bind_texture,
+                    gl_tex_parameteri,
+                    gl_pixel_storei,
+                    gl_tex_image_2d,
+                    gl_tex_sub_image_2d,
+                    gl_draw_arrays,
+                    #[cfg(test)]
+                    gl_read_pixels,
+                    gl_active_texture,
+                    gl_delete_program,
+                    gl_use_program,
+                    gl_uniform_1i,
+                    gl_delete_buffers,
+                    gl_bind_buffer,
+                    gl_buffer_data,
+                    gl_enable_vertex_attrib_array,
+                    gl_vertex_attrib_pointer,
+                    vbo,
+                    prog_yuv,
+                    u_is_full_range,
+                    u_is_nv12,
+                    u_is_bt709,
+                    u_tex_y,
+                    u_tex_u,
+                    u_tex_v,
+                    prog_rgba,
+                    u_tex_rgba,
+                    tex_y: GlPlaneTex::default(),
+                    tex_u: GlPlaneTex::default(),
+                    tex_v: GlPlaneTex::default(),
+                    tex_rgba: GlPlaneTex::default(),
+                })
+            }
+        }
+
+        unsafe fn upload_gl_tex(
+            &self,
+            unit: u32,
+            slot: &mut GlPlaneTex,
+            w: usize,
+            h: usize,
+            fmt: u32,
+            filter: c_int,
+            data: &[u8],
+        ) {
+            unsafe {
+                (self.gl_active_texture)(GL_TEXTURE0 + unit);
+                if slot.id == 0 {
+                    (self.gl_gen_textures)(1, &mut slot.id);
+                }
+                (self.gl_bind_texture)(GL_TEXTURE_2D, slot.id);
+                (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                (self.gl_pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+
+                if slot.w != w || slot.h != h || slot.fmt != fmt {
+                    (self.gl_tex_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        fmt as c_int,
+                        w as c_int,
+                        h as c_int,
+                        0,
+                        fmt,
+                        GL_UNSIGNED_BYTE,
+                        data.as_ptr().cast(),
+                    );
+                    slot.w = w;
+                    slot.h = h;
+                    slot.fmt = fmt;
+                } else {
+                    (self.gl_tex_sub_image_2d)(
+                        GL_TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        w as c_int,
+                        h as c_int,
+                        fmt,
+                        GL_UNSIGNED_BYTE,
+                        data.as_ptr().cast(),
+                    );
+                }
+            }
+        }
+
+        unsafe fn draw_ndc_quad_and_swap(
+            &self,
+            src_w: usize,
+            src_h: usize,
+            cfg: &StageConfig,
+        ) -> Result<()> {
+            let vp_w = cfg.w.max(1) as u32;
+            let vp_h = cfg.h.max(1) as u32;
+            let (x0, y0, x1, y1) =
+                compute_aspect_fit_rect(src_w, src_h, cfg.rotation, vp_w, vp_h);
+            let vw = vp_w as f32;
+            let vh = vp_h as f32;
+
+            let ndc_x0 = (x0 / vw) * 2.0 - 1.0;
+            let ndc_x1 = (x1 / vw) * 2.0 - 1.0;
+            let ndc_y_top = 1.0 - (y0 / vh) * 2.0;
+            let ndc_y_bot = 1.0 - (y1 / vh) * 2.0;
+
+            let [uv_tl, uv_tr, uv_br, uv_bl] = rotated_uvs(cfg.rotation);
+            let verts: [f32; 16] = [
+                ndc_x0, ndc_y_top, uv_tl[0], uv_tl[1], // TL
+                ndc_x1, ndc_y_top, uv_tr[0], uv_tr[1], // TR
+                ndc_x0, ndc_y_bot, uv_bl[0], uv_bl[1], // BL
+                ndc_x1, ndc_y_bot, uv_br[0], uv_br[1], // BR
+            ];
+
+            unsafe {
+                (self.gl_bind_buffer)(GL_ARRAY_BUFFER, self.vbo);
+                (self.gl_buffer_data)(
+                    GL_ARRAY_BUFFER,
+                    std::mem::size_of_val(&verts) as isize,
+                    verts.as_ptr().cast(),
+                    GL_DYNAMIC_DRAW,
+                );
+                (self.gl_enable_vertex_attrib_array)(0);
+                (self.gl_enable_vertex_attrib_array)(1);
+                let stride = (4 * std::mem::size_of::<f32>()) as c_int;
+                (self.gl_vertex_attrib_pointer)(0, 2, GL_FLOAT, 0, stride, ptr::null());
+                (self.gl_vertex_attrib_pointer)(
+                    1,
+                    2,
+                    GL_FLOAT,
+                    0,
+                    stride,
+                    (2 * std::mem::size_of::<f32>()) as *const c_void,
+                );
+                (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
+                let _ = SwapBuffers(self.hdc);
+            }
+            Ok(())
+        }
+
+        pub fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
+            let vp_w = cfg.w.max(1);
+            let vp_h = cfg.h.max(1);
+            let filter = if cfg.anti_aliasing {
+                GL_LINEAR
+            } else {
+                GL_NEAREST
+            };
+            let (y_plane, u_plane, v_plane) = frame.planes();
+            let (cw, ch) = frame.layout.chroma_dims(frame.width, frame.height);
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+
+            unsafe {
+                if (self.wgl_make_current)(self.hdc, self.hglrc) == 0 {
+                    bail!("wglMakeCurrent failed");
+                }
+                (self.gl_viewport)(0, 0, vp_w, vp_h);
+                (self.gl_clear_color)(5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0);
+                (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+
+                let mut ty = std::mem::take(&mut self.tex_y);
+                let mut tu = std::mem::take(&mut self.tex_u);
+                let mut tv = std::mem::take(&mut self.tex_v);
+
+                self.upload_gl_tex(
+                    0,
+                    &mut ty,
+                    frame.width,
+                    frame.height,
+                    GL_LUMINANCE,
+                    filter,
+                    y_plane,
+                );
+                if is_nv12 {
+                    self.upload_gl_tex(
+                        1,
+                        &mut tu,
+                        cw,
+                        ch,
+                        GL_LUMINANCE_ALPHA,
+                        filter,
+                        u_plane,
+                    );
+                } else {
+                    self.upload_gl_tex(1, &mut tu, cw, ch, GL_LUMINANCE, filter, u_plane);
+                    self.upload_gl_tex(2, &mut tv, cw, ch, GL_LUMINANCE, filter, v_plane);
+                }
+
+                self.tex_y = ty;
+                self.tex_u = tu;
+                self.tex_v = tv;
+
+                (self.gl_use_program)(self.prog_yuv);
+                (self.gl_uniform_1i)(
+                    self.u_is_full_range,
+                    if frame.full_range { 1 } else { 0 },
+                );
+                (self.gl_uniform_1i)(self.u_is_nv12, if is_nv12 { 1 } else { 0 });
+                (self.gl_uniform_1i)(
+                    self.u_is_bt709,
+                    if cfg.color_space == VideoColorSpace::Bt709 {
+                        1
+                    } else {
+                        0
+                    },
+                );
+                (self.gl_uniform_1i)(self.u_tex_y, 0);
+                (self.gl_uniform_1i)(self.u_tex_u, 1);
+                (self.gl_uniform_1i)(self.u_tex_v, if is_nv12 { 1 } else { 2 });
+
+                self.draw_ndc_quad_and_swap(frame.width, frame.height, cfg)
+            }
+        }
+
+        pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
+            let vp_w = cfg.w.max(1);
+            let vp_h = cfg.h.max(1);
+            let filter = if cfg.anti_aliasing {
+                GL_LINEAR
+            } else {
+                GL_NEAREST
+            };
+            unsafe {
+                if (self.wgl_make_current)(self.hdc, self.hglrc) == 0 {
+                    bail!("wglMakeCurrent failed");
+                }
+                (self.gl_viewport)(0, 0, vp_w, vp_h);
+                (self.gl_clear_color)(5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0);
+                (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+
+                let mut trgba = std::mem::take(&mut self.tex_rgba);
+                self.upload_gl_tex(
+                    0,
+                    &mut trgba,
+                    frame.width,
+                    frame.height,
+                    GL_RGBA,
+                    filter,
+                    frame.rgba_bytes(),
+                );
+                self.tex_rgba = trgba;
+
+                (self.gl_use_program)(self.prog_rgba);
+                (self.gl_uniform_1i)(self.u_tex_rgba, 0);
+
+                self.draw_ndc_quad_and_swap(frame.width, frame.height, cfg)
+            }
+        }
+
+        #[cfg(test)]
+        pub fn read_pixel(&self, x: i32, y_from_top: i32, vp_h: i32) -> [u8; 3] {
+            let mut px = [0u8; 4];
+            let gl_y = (vp_h - 1 - y_from_top).max(0);
+            unsafe {
+                let _ = (self.wgl_make_current)(self.hdc, self.hglrc);
+                (self.gl_read_pixels)(
+                    x,
+                    gl_y,
+                    1,
+                    1,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    px.as_mut_ptr().cast(),
+                );
+            }
+            [px[0], px[1], px[2]]
+        }
+    }
+
+    impl Drop for OpenGlRenderer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = (self.wgl_make_current)(self.hdc, self.hglrc);
+                for id in [
+                    self.tex_y.id,
+                    self.tex_u.id,
+                    self.tex_v.id,
+                    self.tex_rgba.id,
+                ] {
+                    if id != 0 {
+                        (self.gl_delete_textures)(1, &id);
+                    }
+                }
+                if self.vbo != 0 {
+                    (self.gl_delete_buffers)(1, &self.vbo);
+                }
+                if self.prog_yuv != 0 {
+                    (self.gl_delete_program)(self.prog_yuv);
+                }
+                if self.prog_rgba != 0 {
+                    (self.gl_delete_program)(self.prog_rgba);
+                }
+                let _ = (self.wgl_make_current)(0, 0);
+                if self.hglrc != 0 {
+                    let _ = (self.wgl_delete_context)(self.hglrc);
+                }
+                if self.hdc != 0 {
+                    let _ = win32_stage::ReleaseDC(self.hwnd, self.hdc);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    fn make_solid_yuv(
+        width: usize,
+        height: usize,
+        layout: YuvChromaLayout,
+        full_range: bool,
+        y_val: u8,
+        u_val: u8,
+        v_val: u8,
+    ) -> YuvVideoFrame {
+        let y_len = width * height;
+        let (cw, ch) = layout.chroma_dims(width, height);
+        let mut data = vec![0u8; layout.total_bytes(width, height)];
+        data[..y_len].fill(y_val);
+        match layout {
+            YuvChromaLayout::Nv12 => {
+                for pair in data[y_len..].chunks_exact_mut(2) {
+                    pair[0] = u_val;
+                    pair[1] = v_val;
+                }
+            }
+            _ => {
+                let c_len = cw * ch;
+                data[y_len..y_len + c_len].fill(u_val);
+                data[y_len + c_len..y_len + c_len * 2].fill(v_val);
+            }
+        }
+        YuvVideoFrame {
+            width,
+            height,
+            layout,
+            full_range,
+            data,
+            seq: 1,
+        }
+    }
+
+    #[test]
+    fn test_d3d9_and_opengl_odd_width_1179x2556_bt601_and_bt709() {
+        // Test sample: Y=140, U=90, V=200 (Full Range)
+        // DouWan BT.601 Full:
+        //   y = 140/255 = 0.54902, u = 90/255 - 0.50196 = -0.14902, v = 200/255 - 0.50196 = +0.28235
+        //   R = 0.54902 + 1.4020 * 0.28235 = 0.94488 -> ~241
+        //   G = 0.54902 - 0.3441 * (-0.14902) - 0.7141 * 0.28235 = 0.39867 -> ~102
+        //   B = 0.54902 + 1.7720 * (-0.14902) = 0.28496 -> ~73
+        // DouWan BT.709 Full:
+        //   R = 0.54902 + 1.5748 * 0.28235 = 0.99367 -> ~253
+        //   G = 0.54902 - 0.1873 * (-0.14902) - 0.4681 * 0.28235 = 0.44476 -> ~113
+        //   B = 0.54902 + 1.8556 * (-0.14902) = 0.27250 -> ~69
+        let yuv_444 = make_solid_yuv(1179, 2556, YuvChromaLayout::I444, true, 140, 90, 200);
+        let yuv_nv12 = make_solid_yuv(1920, 1200, YuvChromaLayout::Nv12, true, 140, 90, 200);
+
+        // 1. Direct3D 9Ex Renderer verification
+        let hwnd_d3d = win32_stage::create_offscreen_test_hwnd(320, 180).unwrap();
+        {
+            let mut d3d =
+                d3d9_backend::D3d9Renderer::new(hwnd_d3d, 320, 180, VideoColorSpace::Bt601)
+                    .unwrap();
+            let mut cfg = StageConfig {
+                visible: true,
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 180,
+                parent_maximized_or_fullscreen: false,
+                engine: VideoRenderEngine::Direct3D9,
+                color_space: VideoColorSpace::Bt601,
+                anti_aliasing: false,
+                rotation: Rotation::Deg270,
+            };
+            // Render twice so we inspect the current backbuffer or verify prior to swap if needed;
+            // note PresentEx with BackBufferCount=1 swaps front/back, so 2 renders fills both buffers!
+            d3d.render_yuv(&yuv_444, &cfg).unwrap();
+            d3d.render_yuv(&yuv_444, &cfg).unwrap();
+            let px601 = d3d.read_backbuffer_pixel(160, 90).unwrap();
+            assert!(
+                (px601[0] as i32 - 241).abs() <= 3
+                    && (px601[1] as i32 - 102).abs() <= 3
+                    && (px601[2] as i32 - 73).abs() <= 3,
+                "D3D9 BT.601 mismatch: got {px601:?}"
+            );
+
+            // Switch live to BT.709 + Anti-Aliasing + NV12
+            cfg.color_space = VideoColorSpace::Bt709;
+            cfg.anti_aliasing = true;
+            cfg.rotation = Rotation::Deg0;
+            d3d.render_yuv(&yuv_nv12, &cfg).unwrap();
+            d3d.render_yuv(&yuv_nv12, &cfg).unwrap();
+            let px709 = d3d.read_backbuffer_pixel(160, 90).unwrap();
+            assert!(
+                (px709[0] as i32 - 253).abs() <= 3
+                    && (px709[1] as i32 - 113).abs() <= 3
+                    && (px709[2] as i32 - 69).abs() <= 3,
+                "D3D9 BT.709 NV12 mismatch: got {px709:?}"
+            );
+        }
+        win32_stage::destroy_test_hwnd(hwnd_d3d);
+
+        // 2. OpenGL Renderer verification (DouWan verbatim GLSL shader)
+        let hwnd_gl = win32_stage::create_offscreen_test_hwnd(320, 180).unwrap();
+        {
+            let mut gl = gl_backend::OpenGlRenderer::new(hwnd_gl).unwrap();
+            let mut cfg = StageConfig {
+                visible: true,
+                x: 0,
+                y: 0,
+                w: 320,
+                h: 180,
+                parent_maximized_or_fullscreen: false,
+                engine: VideoRenderEngine::OpenGL,
+                color_space: VideoColorSpace::Bt601,
+                anti_aliasing: false,
+                rotation: Rotation::Deg270,
+            };
+            gl.render_yuv(&yuv_444, &cfg).unwrap();
+            gl.render_yuv(&yuv_444, &cfg).unwrap();
+            let gl601 = gl.read_pixel(160, 90, 180);
+            assert!(
+                (gl601[0] as i32 - 241).abs() <= 3
+                    && (gl601[1] as i32 - 102).abs() <= 3
+                    && (gl601[2] as i32 - 73).abs() <= 3,
+                "OpenGL BT.601 mismatch: got {gl601:?}"
+            );
+
+            cfg.color_space = VideoColorSpace::Bt709;
+            cfg.anti_aliasing = true;
+            cfg.rotation = Rotation::Deg0;
+            gl.render_yuv(&yuv_nv12, &cfg).unwrap();
+            gl.render_yuv(&yuv_nv12, &cfg).unwrap();
+            let gl709 = gl.read_pixel(160, 90, 180);
+            assert!(
+                (gl709[0] as i32 - 253).abs() <= 3
+                    && (gl709[1] as i32 - 113).abs() <= 3
+                    && (gl709[2] as i32 - 69).abs() <= 3,
+                "OpenGL BT.709 NV12 mismatch: got {gl709:?}"
+            );
+        }
+        win32_stage::destroy_test_hwnd(hwnd_gl);
+    }
+}

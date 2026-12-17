@@ -15,15 +15,15 @@ use egui::{
 use crate::audio::AudioPlayer;
 use crate::ocr;
 use crate::recorder::{ScreenRecorder, default_recordings_dir};
+use crate::render_engine::{StageConfig, VideoStageController};
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
     DisplaySettings, FrameStore, OcrResult, RecordMicMode, Rotation, VideoFrame,
 };
 use crate::ui::panels::{ActiveDrawer, draw_display_drawer, draw_ocr_drawer};
 use crate::ui::theme::{
-    MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_card_surface,
-    paint_gradient_rounded_rect, paint_icon, section_card, segment_button, semibold,
-    semibold_family, tokens,
+    MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
+    paint_icon, section_card, segment_button, semibold, semibold_family, tokens,
 };
 use crate::vcam::VirtualCamBridge;
 use crate::window_fx;
@@ -55,9 +55,11 @@ pub struct ScreenXApp {
     last_recording_path: Option<PathBuf>,
     vcam: Option<VirtualCamBridge>,
 
-    // Video GPU texture
+    // Video GPU texture & dedicated Direct3D 9 / OpenGL child-HWND stage
     texture: Option<TextureHandle>,
     last_uploaded_seq: u64,
+    video_stage: Option<VideoStageController>,
+    pending_stage_cfg: StageConfig,
 
     // Window & Hover HUD state
     drawer: ActiveDrawer,
@@ -122,6 +124,8 @@ impl ScreenXApp {
             vcam: None,
             texture: None,
             last_uploaded_seq: 0,
+            video_stage: None,
+            pending_stage_cfg: StageConfig::default(),
             drawer: ActiveDrawer::None,
             effects_applied: false,
             effects_dirty: true,
@@ -1108,7 +1112,7 @@ impl ScreenXApp {
         );
     }
 
-    /// Pure Edge-to-Edge Full Screen Mirroring Stage with subtle auto-hide HUD.
+    /// DouWan-style Non-Overlapping Docked Top Control Bar + Native Direct3D 9 / OpenGL Child-HWND Video Stage.
     fn draw_full_phone_focus_stage(
         &mut self,
         ui: &mut Ui,
@@ -1121,58 +1125,476 @@ impl ScreenXApp {
         ui.painter()
             .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(5, 7, 10));
 
-        if let Some((frame_size, _raw_frame)) = self.upload_latest_frame(ctx) {
-            let safe_avail = full_rect.size().max(Vec2::splat(64.0));
-            let scale = (safe_avail.x / frame_size.x).min(safe_avail.y / frame_size.y);
-            let draw_size = (frame_size * scale).min(safe_avail);
-            let screen_rect = Rect::from_center_size(full_rect.center(), draw_size);
+        let has_frame = self.frames.has_any_frame();
+        let ocr_overlay_active = self.drawer == ActiveDrawer::Ocr
+            && self.ocr_show_overlay
+            && self.ocr_result.is_some();
 
-            if let Some(tex) = &self.texture {
-                draw_rotated_texture(ui.painter(), tex.id(), screen_rect, self.settings.rotation);
-            }
+        let pointer_opt = ctx.input(|i| i.pointer.hover_pos());
+        let near_top = pointer_opt.is_some_and(|p| p.y <= full_rect.top() + 44.0);
+        let recently_moved = self.last_pointer_move.elapsed() < Duration::from_millis(1600);
 
-            // Double-click anywhere to toggle Fullscreen (F11)
-            let stage_bg_resp = ui.interact(
-                full_rect,
-                ui.scope_id().with("focus-stage-dblclick"),
-                Sense::click(),
+        // In Windowed/Maximized mode, keep the docked top bar always visible like DouWan;
+        // in F11 Fullscreen, auto-hide the top bar for 100% edge-to-edge screen coverage!
+        let show_top_bar = !self.is_fullscreen
+            || !has_frame
+            || near_top
+            || recently_moved
+            || self.drawer != ActiveDrawer::None
+            || self.toast.is_some();
+
+        if self.is_fullscreen && recently_moved {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if self.recorder.is_some() || self.rec_saving {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+
+        let bar_h = if show_top_bar { 40.0 } else { 0.0 };
+        let toast_h = if self.toast.is_some() { 30.0 } else { 0.0 };
+
+        if show_top_bar {
+            let bar_rect =
+                Rect::from_min_size(full_rect.left_top(), Vec2::new(full_rect.width(), bar_h));
+            ui.painter().rect_filled(
+                bar_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgb(11, 14, 21),
             );
-            if stage_bg_resp.double_clicked() {
+            ui.painter().line_segment(
+                [
+                    Pos2::new(bar_rect.left(), bar_rect.bottom()),
+                    Pos2::new(bar_rect.right(), bar_rect.bottom()),
+                ],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+            );
+
+            let compact = bar_rect.width() < 780.0;
+            let right_controls_reserve = if compact { 430.0 } else { 545.0 };
+            let drag_zone = Rect::from_min_max(
+                bar_rect.left_top(),
+                Pos2::new(
+                    (bar_rect.right() - right_controls_reserve).max(bar_rect.left() + 80.0),
+                    bar_rect.bottom(),
+                ),
+            );
+            let drag_resp = ui.interact(
+                drag_zone,
+                ui.scope_id().with("focus-top-drag"),
+                Sense::click_and_drag(),
+            );
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) && !self.is_fullscreen {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if drag_resp.double_clicked() {
                 self.toggle_fullscreen(ctx);
             }
 
-            // Clickable OCR boxes when active
-            if self.ocr_show_overlay {
-                if let Some(ref res) = self.ocr_result {
-                    for (idx, line) in res.lines.iter().enumerate() {
-                        let r = Rect::from_min_size(
-                            Pos2::new(
-                                screen_rect.left() + line.bounds.x * screen_rect.width(),
-                                screen_rect.top() + line.bounds.y * screen_rect.height(),
-                            ),
-                            Vec2::new(
-                                (line.bounds.w * screen_rect.width()).max(16.0),
-                                (line.bounds.h * screen_rect.height()).max(14.0),
-                            ),
-                        );
-                        let resp = ui
-                            .interact(r, ui.scope_id().with(("ocr_box", idx)), Sense::click())
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let fill = if resp.hovered() {
-                            palette.ocr_fill_hover
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(bar_rect.shrink2(Vec2::new(10.0, 4.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.painter().circle_filled(
+                        Pos2::new(ui.cursor().left() + 5.0, bar_rect.center().y),
+                        3.6,
+                        Color32::from_rgb(34, 197, 94),
+                    );
+                    ui.add_space(13.0);
+
+                    let stats = self.frames.stats();
+                    let dev_title = self.connected_name.as_deref().unwrap_or("Perangkat Apple");
+                    let (disp_w, disp_h) = match self.settings.rotation {
+                        Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
+                        Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
+                    };
+                    let eng_lbl = self.settings.render_engine.short_label();
+                    let cs_lbl = self.settings.color_space.label();
+                    let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
+                        if compact {
+                            format!("{dev_title} • {disp_w}×{disp_h} • {:.0} fps", stats.fps)
+                        } else if stats.bitrate_mbps > 0.1 {
+                            format!(
+                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {:.1} Mbps  •  {eng_lbl} {cs_lbl}",
+                                stats.fps, stats.bitrate_mbps
+                            )
                         } else {
-                            palette.ocr_fill
+                            format!(
+                                "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {eng_lbl} {cs_lbl}",
+                                stats.fps
+                            )
+                        }
+                    } else {
+                        format!("{dev_title}  •  {eng_lbl}")
+                    };
+                    ui.label(semibold(info_str, 11.5, Color32::from_gray(236)));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        self.draw_window_buttons(ui, ctx, Color32::from_gray(225));
+
+                        // DISCONNECT
+                        if ui
+                            .add(
+                                egui::Button::new(semibold(
+                                    "Putus",
+                                    11.0,
+                                    Color32::from_rgb(252, 165, 165),
+                                ))
+                                .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 55))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(239, 68, 68, 140),
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(50.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Putuskan sesi mirroring")
+                            .clicked()
+                        {
+                            self.disconnect_session();
+                        }
+
+                        if dark_glass_icon_btn(
+                            ui,
+                            UiIcon::Fullscreen,
+                            self.is_fullscreen,
+                            Color32::from_rgb(59, 130, 246),
+                        )
+                        .on_hover_text("Layar Penuh (F11)")
+                        .clicked()
+                        {
+                            self.toggle_fullscreen(ctx);
+                        }
+
+                        if dark_glass_icon_btn(
+                            ui,
+                            UiIcon::Sliders,
+                            self.drawer == ActiveDrawer::Display,
+                            Color32::from_rgb(99, 102, 241),
+                        )
+                        .on_hover_text("Pengaturan Video (Render Engine & Color Space)")
+                        .clicked()
+                        {
+                            self.drawer = if self.drawer == ActiveDrawer::Display {
+                                ActiveDrawer::None
+                            } else {
+                                ActiveDrawer::Display
+                            };
+                        }
+
+                        if dark_glass_icon_btn(
+                            ui,
+                            UiIcon::PinTop,
+                            self.settings.always_on_top,
+                            Color32::from_rgb(45, 212, 191),
+                        )
+                        .on_hover_text("Selalu di Atas")
+                        .clicked()
+                        {
+                            self.settings.always_on_top = !self.settings.always_on_top;
+                        }
+
+                        if dark_glass_icon_btn(
+                            ui,
+                            UiIcon::Ocr,
+                            self.drawer == ActiveDrawer::Ocr,
+                            Color32::from_rgb(99, 102, 241),
+                        )
+                        .on_hover_text("Salin teks dari layar (Ctrl+Shift+O)")
+                        .clicked()
+                        {
+                            self.trigger_ocr();
+                        }
+
+                        let aud_icon = if self.settings.audio_muted {
+                            UiIcon::AudioMute
+                        } else {
+                            UiIcon::AudioOn
                         };
-                        ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-                        ui.painter().rect_stroke(
-                            r,
-                            CornerRadius::same(4),
-                            Stroke::new(1.2, palette.accent),
-                            StrokeKind::Inside,
+                        if dark_glass_icon_btn(
+                            ui,
+                            aud_icon,
+                            self.settings.audio_muted,
+                            Color32::from_rgb(245, 158, 11),
+                        )
+                        .on_hover_text("Bisukan/Nyalakan speaker laptop")
+                        .clicked()
+                        {
+                            self.settings.audio_muted = !self.settings.audio_muted;
+                        }
+
+                        if dark_glass_icon_btn(
+                            ui,
+                            UiIcon::Rotate,
+                            self.settings.rotation != Rotation::Deg0,
+                            Color32::from_rgb(59, 130, 246),
+                        )
+                        .on_hover_text(format!(
+                            "Putar layar 90° ({}°)",
+                            self.settings.rotation.degrees()
+                        ))
+                        .clicked()
+                        {
+                            self.cycle_rotation();
+                        }
+
+                        // VIRTUAL CAMERA
+                        let vcam_on = self.vcam.is_some();
+                        let vcam_txt = if vcam_on { "VCam ON" } else { "VCam" };
+                        if ui
+                            .add(
+                                egui::Button::new(semibold(
+                                    vcam_txt,
+                                    11.0,
+                                    if vcam_on {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_gray(225)
+                                    },
+                                ))
+                                .fill(if vcam_on {
+                                    Color32::from_rgb(16, 185, 129)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if vcam_on {
+                                        Color32::from_rgb(52, 211, 153)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(56.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Virtual Camera & Audio untuk OBS/Discord (Ctrl+Shift+V)")
+                            .clicked()
+                        {
+                            self.toggle_vcam();
+                        }
+
+                        // MIC SOURCE FOR RECORDING
+                        if !compact {
+                            let mic_lbl = self.settings.record_mic_mode.short_label();
+                            let mic_active =
+                                self.settings.record_mic_mode != RecordMicMode::PhoneOnly;
+                            if ui
+                                .add(
+                                    egui::Button::new(semibold(
+                                        mic_lbl,
+                                        11.0,
+                                        if mic_active {
+                                            Color32::from_rgb(165, 243, 252)
+                                        } else {
+                                            Color32::from_gray(220)
+                                        },
+                                    ))
+                                    .fill(if mic_active {
+                                        Color32::from_rgba_unmultiplied(14, 116, 144, 110)
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 20)
+                                    })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(70.0, 28.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Ganti sumber audio rekaman")
+                                .clicked()
+                            {
+                                self.settings.record_mic_mode =
+                                    self.settings.record_mic_mode.next();
+                                self.toast = Some((
+                                    format!(
+                                        "Suara rekaman: {}",
+                                        self.settings.record_mic_mode.label()
+                                    ),
+                                    Instant::now(),
+                                ));
+                            }
+                        }
+
+                        // RECORD
+                        let is_rec = self.recorder.is_some();
+                        let rec_label = if let Some(ref r) = self.recorder {
+                            let s = r.elapsed().as_secs();
+                            format!("■ {:02}:{:02}", s / 60, s % 60)
+                        } else {
+                            "● Rekam".to_string()
+                        };
+                        let rec_fill = if is_rec {
+                            Color32::from_rgb(220, 38, 38)
+                        } else {
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 42)
+                        };
+                        let rec_fg = if is_rec {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(252, 165, 165)
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(semibold(rec_label, 11.0, rec_fg))
+                                    .fill(rec_fill)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(239, 68, 68, 150),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .min_size(Vec2::new(72.0, 28.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Rekam video MP4 (Ctrl+R) -> Videos\\ScreenX")
+                            .clicked()
+                        {
+                            self.toggle_recording();
+                        }
+                    });
+                },
+            );
+        }
+
+        // Non-overlapping notification strip right under the 40px top bar when a toast is active
+        if toast_h > 0.0 {
+            if let Some((msg, _)) = self.toast.clone() {
+                let strip_rect = Rect::from_min_size(
+                    Pos2::new(full_rect.left(), full_rect.top() + bar_h),
+                    Vec2::new(full_rect.width(), toast_h),
+                );
+                ui.painter().rect_filled(
+                    strip_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgb(17, 23, 35),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(strip_rect.shrink2(Vec2::new(12.0, 3.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        let clean = sanitize_toast_message(&msg);
+                        ui.label(
+                            RichText::new(clean)
+                                .size(tokens::text::CAPTION)
+                                .color(Color32::from_gray(236)),
                         );
-                        if resp.clicked() && ocr::copy_to_clipboard(&line.text).is_ok() {
-                            self.toast =
-                                Some((format!("Disalin: {}", line.text), Instant::now()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(semibold(
+                                        "×",
+                                        13.0,
+                                        Color32::from_gray(175),
+                                    ))
+                                    .frame(false),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.toast = None;
+                            }
+                        });
+                    },
+                );
+            }
+        }
+
+        let inset = if self.is_maximized || self.is_fullscreen {
+            0.0
+        } else {
+            2.0
+        };
+        let stage_rect = Rect::from_min_max(
+            Pos2::new(full_rect.left() + inset, full_rect.top() + bar_h + toast_h),
+            Pos2::new(
+                (full_rect.right() - inset).max(full_rect.left() + inset + 2.0),
+                (full_rect.bottom() - inset).max(full_rect.top() + bar_h + toast_h + 2.0),
+            ),
+        );
+
+        let use_native_stage = has_frame && !ocr_overlay_active && self.video_stage.is_some();
+        let ppp = ctx.pixels_per_point();
+        let px_x = (stage_rect.min.x * ppp).round() as i32;
+        let px_y = (stage_rect.min.y * ppp).round() as i32;
+        let px_w = ((stage_rect.max.x * ppp).round() as i32 - px_x).max(1);
+        let px_h = ((stage_rect.max.y * ppp).round() as i32 - px_y).max(1);
+
+        self.pending_stage_cfg = StageConfig {
+            visible: use_native_stage,
+            x: px_x,
+            y: px_y,
+            w: px_w,
+            h: px_h,
+            parent_maximized_or_fullscreen: self.is_maximized || self.is_fullscreen,
+            engine: self.settings.render_engine,
+            color_space: self.settings.color_space,
+            anti_aliasing: self.settings.anti_aliasing,
+            rotation: self.settings.rotation,
+        };
+
+        if use_native_stage {
+            // Native Direct3D 9 / OpenGL child HWND renders the live YUV stream at 60fps hardware VSync!
+            return;
+        }
+
+        if has_frame {
+            if let Some((frame_size, _raw_frame)) = self.upload_latest_frame(ctx) {
+                let safe_avail = stage_rect.size().max(Vec2::splat(64.0));
+                let scale = (safe_avail.x / frame_size.x).min(safe_avail.y / frame_size.y);
+                let draw_size = (frame_size * scale).min(safe_avail);
+                let screen_rect = Rect::from_center_size(stage_rect.center(), draw_size);
+
+                if let Some(tex) = &self.texture {
+                    draw_rotated_texture(ui.painter(), tex.id(), screen_rect, self.settings.rotation);
+                }
+
+                let stage_bg_resp = ui.interact(
+                    stage_rect,
+                    ui.scope_id().with("focus-stage-dblclick"),
+                    Sense::click(),
+                );
+                if stage_bg_resp.double_clicked() {
+                    self.toggle_fullscreen(ctx);
+                }
+
+                if ocr_overlay_active {
+                    if let Some(ref res) = self.ocr_result {
+                        for (idx, line) in res.lines.iter().enumerate() {
+                            let r = Rect::from_min_size(
+                                Pos2::new(
+                                    screen_rect.left() + line.bounds.x * screen_rect.width(),
+                                    screen_rect.top() + line.bounds.y * screen_rect.height(),
+                                ),
+                                Vec2::new(
+                                    (line.bounds.w * screen_rect.width()).max(16.0),
+                                    (line.bounds.h * screen_rect.height()).max(14.0),
+                                ),
+                            );
+                            let resp = ui
+                                .interact(r, ui.scope_id().with(("ocr_box", idx)), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let fill = if resp.hovered() {
+                                palette.ocr_fill_hover
+                            } else {
+                                palette.ocr_fill
+                            };
+                            ui.painter().rect_filled(r, CornerRadius::same(4), fill);
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(4),
+                                Stroke::new(1.2, palette.accent),
+                                StrokeKind::Inside,
+                            );
+                            if resp.clicked() && ocr::copy_to_clipboard(&line.text).is_ok() {
+                                self.toast =
+                                    Some((format!("Disalin: {}", line.text), Instant::now()));
+                            }
                         }
                     }
                 }
@@ -1182,7 +1604,7 @@ impl ScreenXApp {
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(Rect::from_center_size(
-                        full_rect.center(),
+                        stage_rect.center(),
                         Vec2::new(420.0, 140.0),
                     ))
                     .layout(Layout::top_down(Align::Center)),
@@ -1224,406 +1646,44 @@ impl ScreenXApp {
                 },
             );
         }
-
-        // Auto-Hide Hover Controls
-        let pointer_opt = ctx.input(|i| i.pointer.hover_pos());
-        let near_top = pointer_opt.is_some_and(|p| p.y <= full_rect.top() + 48.0);
-        let near_bottom = pointer_opt.is_some_and(|p| p.y >= full_rect.bottom() - 72.0);
-        let recently_moved = self.last_pointer_move.elapsed() < Duration::from_millis(1900);
-        let waiting_first_frame = self.texture.is_none();
-        let show_controls = waiting_first_frame
-            || near_top
-            || near_bottom
-            || recently_moved
-            || self.drawer != ActiveDrawer::None;
-
-        if recently_moved {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
-        if self.recorder.is_some() || self.rec_saving {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
-
-        if !show_controls {
-            if let Some(ref rec) = self.recorder {
-                let secs = rec.elapsed().as_secs();
-                let badge_txt = format!("● {:02}:{:02}", secs / 60, secs % 60);
-                let pill_r = Rect::from_min_size(
-                    full_rect.left_top() + Vec2::new(12.0, 10.0),
-                    Vec2::new(66.0, 22.0),
-                );
-                ui.painter().rect_filled(
-                    pill_r,
-                    CornerRadius::same(11),
-                    Color32::from_rgba_unmultiplied(15, 18, 25, 135),
-                );
-                ui.painter().text(
-                    pill_r.center(),
-                    egui::Align2::CENTER_CENTER,
-                    badge_txt,
-                    FontId::new(10.5, semibold_family()),
-                    Color32::from_rgba_unmultiplied(248, 113, 113, 215),
-                );
-            }
-            return;
-        }
-
-        // HOVER OVERLAY 1: Thin Translucent Top Bar (Device + Native Res + Live FPS + Window)
-        egui::Area::new(egui::Id::unique("focus-top-hover-bar"))
-            .order(Order::Foreground)
-            .fixed_pos(full_rect.left_top())
-            .show(ctx, |ui| {
-                let bar_rect =
-                    Rect::from_min_size(full_rect.left_top(), Vec2::new(full_rect.width(), 38.0));
-                ui.allocate_exact_size(bar_rect.size(), Sense::hover());
-
-                ui.painter().rect_filled(
-                    bar_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(11, 14, 21, 198),
-                );
-
-                let drag_zone = Rect::from_min_max(
-                    bar_rect.left_top(),
-                    Pos2::new(
-                        (bar_rect.right() - 210.0).max(bar_rect.left() + 80.0),
-                        bar_rect.bottom(),
-                    ),
-                );
-                let drag_resp = ui.interact(
-                    drag_zone,
-                    ui.scope_id().with("focus-top-drag"),
-                    Sense::click_and_drag(),
-                );
-                if drag_resp.drag_started_by(egui::PointerButton::Primary) && !self.is_fullscreen {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-                if drag_resp.double_clicked() {
-                    self.toggle_fullscreen(ctx);
-                }
-
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(bar_rect.shrink2(Vec2::new(12.0, 5.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.painter().circle_filled(
-                            Pos2::new(ui.cursor().left() + 5.0, bar_rect.center().y),
-                            3.6,
-                            Color32::from_rgb(34, 197, 94),
-                        );
-                        ui.add_space(14.0);
-
-                        let stats = self.frames.stats();
-                        let dev_title = self.connected_name.as_deref().unwrap_or("Perangkat Apple");
-                        let (disp_w, disp_h) = match self.settings.rotation {
-                            Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
-                            Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
-                        };
-                        let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
-                            if stats.bitrate_mbps > 0.1 {
-                                format!(
-                                    "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps  •  {:.1} Mbps",
-                                    stats.fps, stats.bitrate_mbps
-                                )
-                            } else {
-                                format!(
-                                    "{dev_title}  •  {disp_w}×{disp_h}  •  {:.0} fps",
-                                    stats.fps
-                                )
-                            }
-                        } else {
-                            dev_title.to_string()
-                        };
-                        ui.label(semibold(info_str, 12.0, Color32::from_gray(235)));
-
-                        if self.vcam.is_some() {
-                            ui.add_space(6.0);
-                            ui.label(semibold(
-                                "• VCam",
-                                11.0,
-                                Color32::from_rgb(52, 211, 153),
-                            ));
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            self.draw_window_buttons(ui, ctx, Color32::from_gray(225));
-
-                            if dark_glass_icon_btn(
-                                ui,
-                                UiIcon::Fullscreen,
-                                self.is_fullscreen,
-                                Color32::from_rgb(59, 130, 246),
-                            )
-                            .on_hover_text("Layar Penuh (F11)")
-                            .clicked()
-                            {
-                                self.toggle_fullscreen(ctx);
-                            }
-
-                            if dark_glass_icon_btn(
-                                ui,
-                                UiIcon::Sliders,
-                                self.drawer == ActiveDrawer::Display,
-                                Color32::from_rgb(99, 102, 241),
-                            )
-                            .on_hover_text("Pengaturan")
-                            .clicked()
-                            {
-                                self.drawer = if self.drawer == ActiveDrawer::Display {
-                                    ActiveDrawer::None
-                                } else {
-                                    ActiveDrawer::Display
-                                };
-                            }
-
-                            if dark_glass_icon_btn(
-                                ui,
-                                UiIcon::PinTop,
-                                self.settings.always_on_top,
-                                Color32::from_rgb(45, 212, 191),
-                            )
-                            .on_hover_text("Selalu di Atas")
-                            .clicked()
-                            {
-                                self.settings.always_on_top = !self.settings.always_on_top;
-                            }
-                        });
-                    },
-                );
-            });
-
-        // HOVER OVERLAY 2: Floating Bottom Pill Dock
-        let dock_w = 524.0_f32.min((full_rect.width() - 20.0).max(320.0));
-        let dock_pos = Pos2::new(
-            full_rect.center().x - dock_w * 0.5,
-            full_rect.bottom() - 56.0,
-        );
-
-        egui::Area::new(egui::Id::unique("focus-bottom-hover-dock"))
-            .order(Order::Foreground)
-            .fixed_pos(dock_pos)
-            .show(ctx, |ui| {
-                let dock_rect = Rect::from_min_size(dock_pos, Vec2::new(dock_w, 44.0));
-                ui.allocate_exact_size(dock_rect.size(), Sense::hover());
-
-                paint_card_surface(
-                    ui.painter(),
-                    dock_rect,
-                    tokens::radius::PILL,
-                    Color32::from_rgba_unmultiplied(15, 19, 28, 224),
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                    palette.card_shadow(),
-                );
-
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(dock_rect.shrink2(Vec2::new(10.0, 6.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                        // 1. RECORD
-                        let is_rec = self.recorder.is_some();
-                        let rec_label = if let Some(ref r) = self.recorder {
-                            let s = r.elapsed().as_secs();
-                            format!("■ {:02}:{:02}", s / 60, s % 60)
-                        } else {
-                            "● Rekam".to_string()
-                        };
-                        let rec_fill = if is_rec {
-                            Color32::from_rgb(220, 38, 38)
-                        } else {
-                            Color32::from_rgba_unmultiplied(239, 68, 68, 42)
-                        };
-                        let rec_fg = if is_rec {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(252, 165, 165)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(semibold(rec_label, 12.0, rec_fg))
-                                    .fill(rec_fill)
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(239, 68, 68, 150),
-                                    ))
-                                    .corner_radius(CornerRadius::same(16))
-                                    .min_size(Vec2::new(82.0, 30.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Rekam video MP4 (Ctrl+R) -> Videos\\ScreenX")
-                            .clicked()
-                        {
-                            self.toggle_recording();
-                        }
-
-                        // 2. MIC SOURCE FOR RECORDING
-                        let mic_lbl = self.settings.record_mic_mode.short_label();
-                        let mic_active = self.settings.record_mic_mode != RecordMicMode::PhoneOnly;
-                        if ui
-                            .add(
-                                egui::Button::new(semibold(
-                                    mic_lbl,
-                                    11.5,
-                                    if mic_active {
-                                        Color32::from_rgb(165, 243, 252)
-                                    } else {
-                                        Color32::from_gray(220)
-                                    },
-                                ))
-                                .fill(if mic_active {
-                                    Color32::from_rgba_unmultiplied(14, 116, 144, 110)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 36),
-                                ))
-                                .corner_radius(CornerRadius::same(16))
-                                .min_size(Vec2::new(80.0, 30.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Ganti sumber audio rekaman")
-                            .clicked()
-                        {
-                            self.settings.record_mic_mode = self.settings.record_mic_mode.next();
-                            self.toast = Some((
-                                format!(
-                                    "Suara rekaman: {}",
-                                    self.settings.record_mic_mode.label()
-                                ),
-                                Instant::now(),
-                            ));
-                        }
-
-                        // 3. VIRTUAL CAMERA
-                        let vcam_on = self.vcam.is_some();
-                        let vcam_txt = if vcam_on { "VCam ON" } else { "VCam" };
-                        if ui
-                            .add(
-                                egui::Button::new(semibold(
-                                    vcam_txt,
-                                    11.5,
-                                    if vcam_on {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::from_gray(225)
-                                    },
-                                ))
-                                .fill(if vcam_on {
-                                    Color32::from_rgb(16, 185, 129)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 20)
-                                })
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if vcam_on {
-                                        Color32::from_rgb(52, 211, 153)
-                                    } else {
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 36)
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(16))
-                                .min_size(Vec2::new(72.0, 30.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Virtual Camera & Audio untuk OBS/Discord (Ctrl+Shift+V)")
-                            .clicked()
-                        {
-                            self.toggle_vcam();
-                        }
-
-                        // 4. ROTATE 90°
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::Rotate,
-                            self.settings.rotation != Rotation::Deg0,
-                            Color32::from_rgb(59, 130, 246),
-                        )
-                        .on_hover_text(format!(
-                            "Putar layar 90° ({}°)",
-                            self.settings.rotation.degrees()
-                        ))
-                        .clicked()
-                        {
-                            self.cycle_rotation();
-                        }
-
-                        // 5. PC SPEAKER MUTE
-                        let aud_icon = if self.settings.audio_muted {
-                            UiIcon::AudioMute
-                        } else {
-                            UiIcon::AudioOn
-                        };
-                        if dark_glass_icon_btn(
-                            ui,
-                            aud_icon,
-                            self.settings.audio_muted,
-                            Color32::from_rgb(245, 158, 11),
-                        )
-                        .on_hover_text("Bisukan/Nyalakan speaker laptop")
-                        .clicked()
-                        {
-                            self.settings.audio_muted = !self.settings.audio_muted;
-                        }
-
-                        // 6. OCR SCAN
-                        if dark_glass_icon_btn(
-                            ui,
-                            UiIcon::Ocr,
-                            self.drawer == ActiveDrawer::Ocr,
-                            Color32::from_rgb(99, 102, 241),
-                        )
-                        .on_hover_text("Salin teks dari layar (Ctrl+Shift+O)")
-                        .clicked()
-                        {
-                            self.trigger_ocr();
-                        }
-
-                        // 7. DISCONNECT
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(semibold(
-                                        "Putus",
-                                        11.5,
-                                        Color32::from_rgb(252, 165, 165),
-                                    ))
-                                    .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 55))
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(239, 68, 68, 140),
-                                    ))
-                                    .corner_radius(CornerRadius::same(16))
-                                    .min_size(Vec2::new(56.0, 30.0)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Putuskan sesi mirroring")
-                                .clicked()
-                            {
-                                self.disconnect_session();
-                            }
-                        });
-                    },
-                );
-            });
     }
 }
 
 impl eframe::App for ScreenXApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.0, 0.0, 0.0, 0.0]
+        [5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0]
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        #[cfg(windows)]
+        if self.video_stage.is_none() {
+            if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(frame)
+                && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
+            {
+                let parent_hwnd = win32.hwnd.get() as isize;
+                self.video_stage = Some(VideoStageController::new(
+                    parent_hwnd,
+                    Arc::clone(&self.frames),
+                ));
+            }
+        }
+
+        if let Some(ref mut vs) = self.video_stage {
+            if vs.poll_child_pointer_moved() {
+                self.last_pointer_move = Instant::now();
+            }
+            if vs.take_fullscreen_toggle_request() {
+                self.toggle_fullscreen(&ctx);
+            }
+        }
+
         self.poll_backend_events();
         self.handle_shortcuts_and_pointer(&ctx);
 
+        self.frames.set_hw_decoder_mode(self.settings.hw_decoder);
+        self.frames.set_color_space(self.settings.color_space);
         self.audio.set_muted(self.settings.audio_muted);
         self.audio.set_volume(self.settings.audio_volume);
 
@@ -1737,6 +1797,7 @@ impl eframe::App for ScreenXApp {
                 if in_focus_stage {
                     self.draw_full_phone_focus_stage(ui, &ctx, &palette);
                 } else {
+                    self.pending_stage_cfg.visible = false;
                     self.draw_simple_connect_screen(ui, &ctx, &palette);
                 }
 
@@ -1770,55 +1831,56 @@ impl eframe::App for ScreenXApp {
                     ));
                 }
 
-                // Floating Toast Notification
+                // Toast expiration & Floating Toast Notification (connect screen only; focus stage uses non-overlapping top strip)
                 let mut dismiss_toast = false;
                 if let Some((msg, when)) = self.toast.clone() {
                     if when.elapsed() < Duration::from_secs(5) {
-                        let display_msg = sanitize_toast_message(&msg);
-                        let bottom_offset = if in_focus_stage { -68.0 } else { -18.0 };
-                        let max_w = (ui.max_rect().width() - 48.0).clamp(240.0, 460.0);
-                        egui::Area::new(egui::Id::unique("screenx-toast"))
-                            .order(Order::Tooltip)
-                            .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, bottom_offset))
-                            .show(&ctx, |ui| {
-                                Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(15, 20, 30, 236))
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 45),
-                                    ))
-                                    .shadow(palette.card_shadow())
-                                    .corner_radius(CornerRadius::same(14))
-                                    .inner_margin(Margin::symmetric(14, 9))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(max_w);
-                                        ui.horizontal_top(|ui| {
-                                            ui.add_sized(
-                                                Vec2::new((max_w - 30.0).max(160.0), 0.0),
-                                                egui::Label::new(
-                                                    RichText::new(&display_msg)
-                                                        .size(tokens::text::BODY)
-                                                        .color(Color32::from_gray(242)),
-                                                )
-                                                .wrap(),
-                                            );
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(semibold(
-                                                        "×",
-                                                        14.0,
-                                                        Color32::from_gray(180),
-                                                    ))
-                                                    .frame(false),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                dismiss_toast = true;
-                                            }
+                        if !in_focus_stage {
+                            let display_msg = sanitize_toast_message(&msg);
+                            let max_w = (ui.max_rect().width() - 48.0).clamp(240.0, 460.0);
+                            egui::Area::new(egui::Id::unique("screenx-toast"))
+                                .order(Order::Tooltip)
+                                .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+                                .show(&ctx, |ui| {
+                                    Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(15, 20, 30, 236))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                                        ))
+                                        .shadow(palette.card_shadow())
+                                        .corner_radius(CornerRadius::same(14))
+                                        .inner_margin(Margin::symmetric(14, 9))
+                                        .show(ui, |ui| {
+                                            ui.set_max_width(max_w);
+                                            ui.horizontal_top(|ui| {
+                                                ui.add_sized(
+                                                    Vec2::new((max_w - 30.0).max(160.0), 0.0),
+                                                    egui::Label::new(
+                                                        RichText::new(&display_msg)
+                                                            .size(tokens::text::BODY)
+                                                            .color(Color32::from_gray(242)),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(semibold(
+                                                            "×",
+                                                            14.0,
+                                                            Color32::from_gray(180),
+                                                        ))
+                                                        .frame(false),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    dismiss_toast = true;
+                                                }
+                                            });
                                         });
-                                    });
-                            });
+                                });
+                        }
                         ctx.request_repaint_after(Duration::from_millis(120));
                     } else {
                         dismiss_toast = true;
@@ -1828,6 +1890,15 @@ impl eframe::App for ScreenXApp {
                     self.toast = None;
                 }
             });
+
+        // Synchronize the native Direct3D 9 / OpenGL child HWND after layout is finalized
+        self.pending_stage_cfg.engine = self.settings.render_engine;
+        self.pending_stage_cfg.color_space = self.settings.color_space;
+        self.pending_stage_cfg.anti_aliasing = self.settings.anti_aliasing;
+        self.pending_stage_cfg.rotation = self.settings.rotation;
+        if let Some(ref mut vs) = self.video_stage {
+            vs.sync(self.pending_stage_cfg);
+        }
 
         if self.connected_name.is_none() && self.toast.is_none() {
             ctx.request_repaint_after(Duration::from_secs(2));

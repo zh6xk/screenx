@@ -1966,12 +1966,24 @@ impl LockedScreenCipher {
 }
 
 enum ActiveMirrorDecoder {
+    InProc(crate::avcodec_dec::InProcessVideoDecoder),
     Pipe(HevcPipeDecoder),
     OpenH264(H264Decoder),
 }
 
 impl ActiveMirrorDecoder {
     fn spawn(codec: MirrorVideoCodec, frames: &Arc<FrameStore>, transport_label: &str) -> Result<Self> {
+        let is_h264 = codec == MirrorVideoCodec::H264;
+        if let Ok(dec) = crate::avcodec_dec::InProcessVideoDecoder::spawn(
+            Arc::clone(frames),
+            transport_label.to_string(),
+            is_h264,
+            false,
+            None,
+        ) {
+            return Ok(Self::InProc(dec));
+        }
+
         match codec {
             MirrorVideoCodec::Hevc => {
                 let dec = HevcPipeDecoder::spawn(Arc::clone(frames), transport_label.to_string())?;
@@ -1996,6 +2008,7 @@ impl ActiveMirrorDecoder {
         transport_label: &str,
     ) -> Result<()> {
         match self {
+            Self::InProc(dec) => dec.push_nal_reliable(annex_b),
             Self::Pipe(pipe) => pipe.push_nal_reliable(annex_b),
             Self::OpenH264(dec) => {
                 if let Some(frame) = dec.decode_annex_b(&annex_b) {

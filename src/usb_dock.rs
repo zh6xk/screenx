@@ -208,7 +208,9 @@ pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
     if let Some(api) = LIBUSB0.get() {
         return Ok(api);
     }
-    let _init_guard = LIBUSB0_INIT_LOCK.lock().unwrap();
+    let _init_guard = LIBUSB0_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(api) = LIBUSB0.get() {
         return Ok(api);
     }
@@ -569,7 +571,9 @@ fn scan_apple_usb_devices_live(api: &LibUsb0) -> Vec<DiscoveredAppleUsb> {
 }
 
 fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<DiscoveredAppleUsb> {
-    let _guard = LIBUSB0_SCAN_LOCK.lock().unwrap();
+    let _guard = LIBUSB0_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     unsafe {
         (api.usb_find_busses)();
@@ -612,7 +616,7 @@ fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<Disco
 
                     let config_base = ptr::addr_of!((*dev_ptr).config).read_unaligned();
                     if !live_ok && !config_base.is_null() {
-                        for c_idx in 0..(desc.bNumConfigurations as usize) {
+                        for c_idx in 0..(desc.bNumConfigurations as usize).min(16) {
                             let cfg_ptr = config_base.add(c_idx);
                             let cfg_val =
                                 ptr::addr_of!((*cfg_ptr).bConfigurationValue).read_unaligned();
@@ -1753,7 +1757,7 @@ fn length_prefixed_to_annex_b_with_idr(
             }
         };
         pos += step;
-        if nlen == 0 || pos + nlen > sample_data.len() {
+        if nlen == 0 || nlen > sample_data.len().saturating_sub(pos) {
             break;
         }
         let hdr = sample_data[pos];
@@ -1787,7 +1791,7 @@ fn length_prefixed_to_annex_b_with_idr(
             }
         };
         pos += step;
-        if nlen == 0 || pos + nlen > sample_data.len() {
+        if nlen == 0 || nlen > sample_data.len().saturating_sub(pos) {
             break;
         }
         out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
@@ -2403,6 +2407,7 @@ impl EmbeddedUsbMuxDaemon {
                     use_async_mux = ok;
                 }
 
+                let mut consecutive_mux_errs: u32 = 0;
                 while !stop_bg.load(Ordering::Relaxed) {
                     // Process new OpenTcp / CloseTcp requests once mux version handshake finished
                     if ready_sent {
@@ -2503,12 +2508,16 @@ impl EmbeddedUsbMuxDaemon {
                     }
 
                     // Poll incoming USB Mux packets (2 ms reap keeps 60fps RTP acks ultra-low-latency!)
-                    if use_async_mux {
-                        let reap_fn = api.usb_reap_async_nocancel.unwrap();
-                        let submit_fn = api.usb_submit_async.unwrap();
-                        let cancel_fn = api.usb_cancel_async.unwrap();
+                    if use_async_mux
+                        && let (Some(reap_fn), Some(submit_fn), Some(cancel_fn)) = (
+                            api.usb_reap_async_nocancel,
+                            api.usb_submit_async,
+                            api.usb_cancel_async,
+                        )
+                    {
                         let n = unsafe { reap_fn(mux_ctxs[mux_slot], 2) };
                         if n > 0 {
+                            consecutive_mux_errs = 0;
                             acc.extend_from_slice(&mux_bufs[mux_slot][..n as usize]);
                             unsafe {
                                 let _ = submit_fn(
@@ -2519,6 +2528,7 @@ impl EmbeddedUsbMuxDaemon {
                             }
                             mux_slot = (mux_slot + 1) % MUX_URBS;
                         } else if n == 0 {
+                            consecutive_mux_errs = 0;
                             unsafe {
                                 let _ = submit_fn(
                                     mux_ctxs[mux_slot],
@@ -2531,6 +2541,14 @@ impl EmbeddedUsbMuxDaemon {
                         } else if n == LIBUSB0_ETIMEDOUT {
                             continue;
                         } else {
+                            consecutive_mux_errs = consecutive_mux_errs.saturating_add(1);
+                            if consecutive_mux_errs > 16 {
+                                warn!(
+                                    "Embedded USBMux terputus ({n}: {}); menghentikan daemon USBMux dengan bersih",
+                                    usb_err(api)
+                                );
+                                break;
+                            }
                             unsafe {
                                 let _ = cancel_fn(mux_ctxs[mux_slot]);
                                 let _ = submit_fn(
@@ -2552,15 +2570,27 @@ impl EmbeddedUsbMuxDaemon {
                                 2,
                             )
                         };
-                        if n <= 0 {
+                        if n == 0 || n == LIBUSB0_ETIMEDOUT {
                             continue;
                         }
+                        if n < 0 {
+                            consecutive_mux_errs = consecutive_mux_errs.saturating_add(1);
+                            if consecutive_mux_errs > 16 {
+                                warn!(
+                                    "Embedded USBMux sync read terputus ({n}: {}); keluar bersih",
+                                    usb_err(api)
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                        consecutive_mux_errs = 0;
                         acc.extend_from_slice(&read_buf[..n as usize]);
                     }
 
                     while acc.len() >= 8 {
-                        let proto = u32::from_be_bytes(acc[0..4].try_into().unwrap());
-                        let plen = u32::from_be_bytes(acc[4..8].try_into().unwrap()) as usize;
+                        let proto = u32::from_be_bytes([acc[0], acc[1], acc[2], acc[3]]);
+                        let plen = u32::from_be_bytes([acc[4], acc[5], acc[6], acc[7]]) as usize;
                         if !(8..=262_144).contains(&plen) {
                             acc.clear();
                             break;
@@ -2580,9 +2610,12 @@ impl EmbeddedUsbMuxDaemon {
                         match proto {
                             MUX_PROTO_VERSION => {
                                 if pkt.len() >= hdr_sz + 12 {
-                                    let major = u32::from_be_bytes(
-                                        pkt[hdr_sz..hdr_sz + 4].try_into().unwrap(),
-                                    );
+                                    let major = u32::from_be_bytes([
+                                        pkt[hdr_sz],
+                                        pkt[hdr_sz + 1],
+                                        pkt[hdr_sz + 2],
+                                        pkt[hdr_sz + 3],
+                                    ]);
                                     mux_ver = major;
                                     info!("Embedded USBMux aktif (protocol v{major})");
                                     if mux_ver >= 2 {
@@ -3082,15 +3115,26 @@ fn ensure_lockdown_trusted_session(
 
 struct PersistentLockdownSession {
     stop_ld: Arc<AtomicBool>,
+    stop_notify: Arc<tokio::sync::Notify>,
     orientation: Arc<AtomicU8>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for PersistentLockdownSession {
     fn drop(&mut self) {
-        self.stop_ld.store(true, Ordering::Relaxed);
+        self.stop_ld.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            // Bound join so a hung USB transfer never freezes app close
+            let deadline = Instant::now() + Duration::from_millis(450);
+            while !j.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if j.is_finished() {
+                let _ = j.join();
+            } else {
+                warn!("PersistentLockdownSession thread exceeded 450ms teardown budget; detaching cleanly");
+            }
         }
     }
 }
@@ -3161,6 +3205,8 @@ impl PersistentLockdownSession {
         let ev_tx = event_tx.clone();
         let stop_ld = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_ld);
+        let stop_notify = Arc::new(tokio::sync::Notify::new());
+        let stop_notify_bg = Arc::clone(&stop_notify);
         let orientation = Arc::new(AtomicU8::new(0));
         let orientation_bg = Arc::clone(&orientation);
         let (ready_tx, ready_rx) =
@@ -3188,6 +3234,10 @@ impl PersistentLockdownSession {
 
                     // 1. Try existing PairRecord candidates with label "iOSScreenCaptureAssistant"
                     for (path, pf) in load_saved_pairing_candidates(&udid_owned) {
+                        if stop_bg.load(Ordering::Acquire) {
+                            let _ = ready_tx.send(Err(anyhow!("Sesi dibatalkan")));
+                            return;
+                        }
                         if let Ok(stream) =
                             open_mux_tcp_stream(cmd_tx.clone(), LockdownClient::LOCKDOWND_PORT).await
                         {
@@ -3304,7 +3354,10 @@ impl PersistentLockdownSession {
                         }
                     }
 
-                    let (mut ld_client, pf) = active_ld.unwrap();
+                    let Some((mut ld_client, pf)) = active_ld else {
+                        let _ = ready_tx.send(Err(anyhow!("Lockdown session tidak tersedia")));
+                        return;
+                    };
                     let native_dims = query_lockdown_native_screen(&mut ld_client, &product_type).await;
                     if let Some((sw, lh)) = native_dims {
                         info!("Resolusi layar native terdeteksi untuk {product_type}: {sw}x{lh}");
@@ -3317,9 +3370,13 @@ impl PersistentLockdownSession {
                         pairing_file: pf.clone(),
                         label: "iOSScreenCaptureAssistant".to_string(),
                     };
-                    let hb = idevice::services::heartbeat::HeartbeatClient::connect(&prov)
-                        .await
-                        .ok();
+                    let hb = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        idevice::services::heartbeat::HeartbeatClient::connect(&prov),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
 
                     // Probe initial SpringBoard orientation right away so Landscape apps open upright on frame 1
                     let mut initial_sb = tokio::time::timeout(
@@ -3414,22 +3471,27 @@ impl PersistentLockdownSession {
 
                     let _ = ready_tx.send(Ok((real_name, major_ios, product_type, native_dims, pf)));
 
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    while !stop_bg.load(Ordering::Acquire) {
+                        tokio::select! {
+                            _ = stop_notify_bg.notified() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
                     }
 
                     sb_task.abort();
                     hb_task.abort();
                     let _ = tokio::time::timeout(
-                        Duration::from_millis(200),
+                        Duration::from_millis(120),
                         ld_client.stop_session(),
                     )
                     .await;
                 });
+                rt.shutdown_timeout(Duration::from_millis(100));
             })?;
 
         let sess = Self {
             stop_ld,
+            stop_notify,
             orientation,
             join: Some(join),
         };
@@ -3466,6 +3528,18 @@ impl std::fmt::Display for DockPingTimeout {
 
 impl std::error::Error for DockPingTimeout {}
 
+fn sleep_interruptible(dur: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(40)));
+    }
+    !stop.load(Ordering::Acquire)
+}
+
 fn bulk_write_qt(
     api: &LibUsb0,
     shared: &SharedUsbDeviceHandle,
@@ -3473,18 +3547,32 @@ fn bulk_write_qt(
     max_packet_size: u16,
     bytes: &[u8],
 ) -> Result<()> {
+    bulk_write_qt_timeout(api, shared, ep_out, max_packet_size, bytes, 1000)
+}
+
+fn bulk_write_qt_timeout(
+    api: &LibUsb0,
+    shared: &SharedUsbDeviceHandle,
+    ep_out: u8,
+    max_packet_size: u16,
+    bytes: &[u8],
+    timeout_ms: c_int,
+) -> Result<()> {
     let _lock = shared
         .qt_write_lock
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let h = shared.raw();
+    if h.is_null() {
+        bail!("USB Dock handle tidak aktif");
+    }
     let rc = unsafe {
         (api.usb_bulk_write)(
             h,
             ep_out as c_int,
             bytes.as_ptr(),
             bytes.len() as c_int,
-            1000,
+            timeout_ms,
         )
     };
     if rc < 0 {
@@ -3494,7 +3582,7 @@ fn bulk_write_qt(
     let mps = max_packet_size.max(64) as usize;
     if !bytes.is_empty() && (bytes.len() % mps) == 0 {
         unsafe {
-            let _ = (api.usb_bulk_write)(h, ep_out as c_int, ptr::null(), 0, 500);
+            let _ = (api.usb_bulk_write)(h, ep_out as c_int, ptr::null(), 0, timeout_ms.min(250));
         }
     }
     Ok(())
@@ -3523,7 +3611,8 @@ impl UsbDockHandleGuard {
 impl Drop for UsbDockHandleGuard {
     fn drop(&mut self) {
         // 1. Fallback safety net if session aborted before `perform_graceful_dock_teardown` ran:
-        //    Send ASYN HPA0 FIRST, then ASYN HPD0(1) so iOS unplugs audio & display cleanly.
+        //    Send ASYN HPA0 FIRST, then ASYN HPD0(1) under a strict 150ms write cap so a yanked
+        //    or stuck USB pipe never hangs close/disconnect.
         if !self.graceful_closed
             && let (Some(sh), Some(ep_out)) = (&self.shared_handle, self.ep_out)
         {
@@ -3533,10 +3622,13 @@ impl Drop for UsbDockHandleGuard {
                 EMPTY_CFTYPE
             };
             let hpa0 = build_asyn_simple(ASYN_HPA0, aud_ref);
-            let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpa0);
-            let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
-            let _ = bulk_write_qt(self.api, sh, ep_out, self.max_packet_size, &hpd0);
-            std::thread::sleep(Duration::from_millis(120));
+            if bulk_write_qt_timeout(self.api, sh, ep_out, self.max_packet_size, &hpa0, 150).is_ok()
+            {
+                let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+                let _ =
+                    bulk_write_qt_timeout(self.api, sh, ep_out, self.max_packet_size, &hpd0, 150);
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
 
         // 2. Stop persistent Lockdown SSL session first, then USBMux thread, then close shared handle
@@ -3597,7 +3689,9 @@ fn activate_douwan_valeria_session(
                 info!("Reset Mode 4 -> Mode 1: ctrl_rc={rc}, reset_rc={rrc}");
             }
         }
-        std::thread::sleep(Duration::from_millis(1200));
+        if !sleep_interruptible(Duration::from_millis(1200), stop) {
+            bail!("Sesi dibatalkan");
+        }
         let t_reset = Instant::now();
         while t_reset.elapsed() < Duration::from_secs(6) {
             if stop.load(Ordering::Relaxed) {
@@ -3609,7 +3703,9 @@ fn activate_douwan_valeria_session(
                 base_dev = d;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(300));
+            if !sleep_interruptible(Duration::from_millis(300), stop) {
+                bail!("Sesi dibatalkan");
+            }
         }
     }
 
@@ -3696,7 +3792,9 @@ fn activate_douwan_valeria_session(
             invalidate_libusb_device_cache(fresh_base.dev_ptr);
         }
 
-        std::thread::sleep(Duration::from_millis(850));
+        if !sleep_interruptible(Duration::from_millis(850), stop) {
+            bail!("Sesi dibatalkan");
+        }
         let wait_start = Instant::now();
         let mut fallback_reset_sent = false;
         loop {
@@ -3734,7 +3832,9 @@ fn activate_douwan_valeria_session(
                             info!("Fallback 0x40/0x52 + usb_reset => ctrl={rc2}, reset={rrc2}");
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(900));
+                    if !sleep_interruptible(Duration::from_millis(900), stop) {
+                        bail!("Sesi dibatalkan");
+                    }
                     continue;
                 }
             }
@@ -3743,7 +3843,9 @@ fn activate_douwan_valeria_session(
                     "Timeout menunggu iPhone beralih ke mode USB Dock Connector (0x2A). Pastikan layar iPhone tidak terkunci & sudah 'Trust This Computer'."
                 );
             }
-            std::thread::sleep(Duration::from_millis(300));
+            if !sleep_interruptible(Duration::from_millis(300), stop) {
+                bail!("Sesi dibatalkan");
+            }
         }
     };
 
@@ -4660,7 +4762,7 @@ fn handle_dock_frame(
     if data.len() < 4 {
         return Ok(());
     }
-    let top_magic = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    let top_magic = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     if matches!(top_magic, MAGIC_PING | MAGIC_SYNC | MAGIC_ASYN) {
         st.handshake_seen = true;
     }
@@ -4683,9 +4785,13 @@ fn handle_dock_frame(
             if data.len() < 24 {
                 return Ok(());
             }
-            let clock_ref = u64::from_le_bytes(data[4..12].try_into().unwrap());
-            let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
-            let corr_id = u64::from_le_bytes(data[16..24].try_into().unwrap());
+            let clock_ref = u64::from_le_bytes([
+                data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
+            ]);
+            let sub_magic = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+            let corr_id = u64::from_le_bytes([
+                data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23],
+            ]);
             let rem = &data[24..];
 
             match sub_magic {
@@ -4695,7 +4801,9 @@ fn handle_dock_frame(
                 }
                 SYNC_CWPA => {
                     let dev_clock_ref = if rem.len() >= 8 {
-                        u64::from_le_bytes(rem[0..8].try_into().unwrap())
+                        u64::from_le_bytes([
+                            rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+                        ])
                     } else {
                         clock_ref
                     };
@@ -4770,7 +4878,9 @@ fn handle_dock_frame(
                 }
                 SYNC_CVRP => {
                     let dev_video_ref = if rem.len() >= 8 {
-                        u64::from_le_bytes(rem[0..8].try_into().unwrap())
+                        u64::from_le_bytes([
+                            rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+                        ])
                     } else {
                         clock_ref
                     };
@@ -4847,8 +4957,10 @@ fn handle_dock_frame(
             if data.len() < 16 {
                 return Ok(());
             }
-            let async_ref = u64::from_le_bytes(data[4..12].try_into().unwrap());
-            let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
+            let async_ref = u64::from_le_bytes([
+                data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11],
+            ]);
+            let sub_magic = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
             match sub_magic {
                 ASYN_FEED => {
                     if st.stopping {
@@ -5048,6 +5160,12 @@ fn drain_framed_packets(
             }
         }
         if avail < pkt_len {
+            // Hard cap against corrupt USB stream noise causing unbounded rx_buf growth
+            if avail > 24 * 1024 * 1024 {
+                warn!("rx_buf melebihi batas 24 MB saat menunggu paket ({pkt_len}B); mereset buffer");
+                rx_buf.clear();
+                *rx_pos = 0;
+            }
             break;
         }
         let start = *rx_pos + 4;
@@ -5105,31 +5223,61 @@ fn perform_graceful_dock_teardown(
         return;
     }
 
+    // Strict bounded teardown: never hang app close / disconnect for seconds on a stuck USB pipe!
+    const TEARDOWN_WRITE_TIMEOUT_MS: c_int = 150;
+    const TEARDOWN_TOTAL_BUDGET_MS: u64 = 400;
+    let deadline = Instant::now() + Duration::from_millis(TEARDOWN_TOTAL_BUDGET_MS);
+
     let h_raw = shared.raw();
+    if h_raw.is_null() {
+        guard.graceful_closed = true;
+        return;
+    }
     {
-        let mut write_fn =
-            |pkt: &[u8]| bulk_write_qt(api, shared, qt.ep_out, qt.max_packet_size, pkt);
+        let mut write_fn = |pkt: &[u8]| {
+            bulk_write_qt_timeout(
+                api,
+                shared,
+                qt.ep_out,
+                qt.max_packet_size,
+                pkt,
+                TEARDOWN_WRITE_TIMEOUT_MS,
+            )
+        };
         if st.begin_graceful_teardown(&mut write_fn).is_err() {
+            // Cable yanked or endpoint already dead -> skip drain and mark closed so Drop won't retry
+            guard.graceful_closed = true;
             return;
         }
     }
 
     let mut drain_buf = vec![0u8; 64 * 1024];
-    let deadline = Instant::now() + Duration::from_millis(1200);
     while st.rels_count < 2 && Instant::now() < deadline {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(10, 50) as c_int;
         let n = unsafe {
             (api.usb_bulk_read)(
                 h_raw,
                 qt.ep_in as c_int,
                 drain_buf.as_mut_ptr(),
                 drain_buf.len() as c_int,
-                80,
+                rem_ms,
             )
         };
         if n > 0 {
             rx_buf.extend_from_slice(&drain_buf[..n as usize]);
-            let mut write_fn =
-                |pkt: &[u8]| bulk_write_qt(api, shared, qt.ep_out, qt.max_packet_size, pkt);
+            let mut write_fn = |pkt: &[u8]| {
+                bulk_write_qt_timeout(
+                    api,
+                    shared,
+                    qt.ep_out,
+                    qt.max_packet_size,
+                    pkt,
+                    TEARDOWN_WRITE_TIMEOUT_MS,
+                )
+            };
             let _ = drain_framed_packets(
                 rx_buf,
                 rx_pos,
@@ -5145,9 +5293,17 @@ fn perform_graceful_dock_teardown(
         }
     }
 
-    {
-        let mut write_fn =
-            |pkt: &[u8]| bulk_write_qt(api, shared, qt.ep_out, qt.max_packet_size, pkt);
+    if Instant::now() < deadline {
+        let mut write_fn = |pkt: &[u8]| {
+            bulk_write_qt_timeout(
+                api,
+                shared,
+                qt.ep_out,
+                qt.max_packet_size,
+                pkt,
+                TEARDOWN_WRITE_TIMEOUT_MS,
+            )
+        };
         let _ = st.finish_graceful_teardown(&mut write_fn);
     }
     guard.graceful_closed = true;
@@ -6839,5 +6995,82 @@ mod tests {
             }
             let _ = (api.usb_close)(h);
         }
+    }
+
+    #[test]
+    fn test_malformed_usb_dock_packets_never_panic() {
+        let frames = FrameStore::new();
+        let audio = Arc::new(AudioPlayer::new());
+        let (ev_tx, _ev_rx) = unbounded::<BackendEvent>();
+        let mut st = DockProtocolState::new();
+        let mut write_noop = |_pkt: &[u8]| Ok(());
+
+        // 1. Feed truncated, oversized, corrupt magic, and random noise into drain_framed_packets
+        let cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![0x01, 0x02, 0x03],
+            vec![0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00],
+            // Valid 20-byte SYNC length but truncated sub-header
+            [20u32.to_le_bytes().as_slice(), &MAGIC_SYNC.to_le_bytes(), &[0u8; 12]].concat(),
+            // Valid 20-byte ASYN_FEED with corrupt sbuf payload
+            [
+                24u32.to_le_bytes().as_slice(),
+                &MAGIC_ASYN.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &ASYN_FEED.to_le_bytes(),
+                &[0xFF, 0xFF, 0xFF, 0x7F],
+            ]
+            .concat(),
+            // Valid 24-byte ASYN_EAT with truncated audio
+            [
+                24u32.to_le_bytes().as_slice(),
+                &MAGIC_ASYN.to_le_bytes(),
+                &1u64.to_le_bytes(),
+                &ASYN_EAT.to_le_bytes(),
+                &[0x10, 0x00, 0x00, 0x00],
+            ]
+            .concat(),
+        ];
+        for mut buf in cases {
+            let mut pos = 0usize;
+            let _ = drain_framed_packets(
+                &mut buf,
+                &mut pos,
+                "Test-iPhone",
+                &ev_tx,
+                &mut st,
+                &frames,
+                &audio,
+                &mut write_noop,
+            );
+        }
+
+        // 2. Corrupt 4-byte u32::MAX NAL length must never overflow or panic
+        let corrupt_nal = [0xFFu8, 0xFF, 0xFF, 0xFF, 0x65, 0x01, 0x02];
+        let (out, idr) = length_prefixed_to_annex_b_with_idr(&corrupt_nal, 4, &[], false);
+        assert!(out.is_empty());
+        assert!(!idr);
+
+        // 3. Truncated / corrupt LPCM audio buffers must never panic
+        let mut pcm = Vec::new();
+        decode_lpcm_to_stereo_i16(&[0x01], ParsedAudioFormat::default(), &mut pcm);
+        assert!(pcm.is_empty());
+        decode_lpcm_to_stereo_i16(
+            &[0x00, 0x00, 0xC0, 0x7F, 0x00, 0x00, 0xC0, 0xFF], // NaN / -NaN float32
+            ParsedAudioFormat {
+                sample_rate: 48_000,
+                format_flags: 0x01,
+                channels: 2,
+                bits_per_channel: 32,
+            },
+            &mut pcm,
+        );
+        assert_eq!(pcm.len(), 2);
+
+        // 4. sleep_interruptible exits immediately when stop is already true
+        let stop = AtomicBool::new(true);
+        let t0 = Instant::now();
+        assert!(!sleep_interruptible(Duration::from_secs(5), &stop));
+        assert!(t0.elapsed() < Duration::from_millis(50));
     }
 }

@@ -421,6 +421,7 @@ impl DockMatteTrimmer {
             full_range: yuv.full_range,
             data: out_buf,
             seq: yuv.seq,
+            recycle_pool: Some(frames.yuv_pool_handle()),
         }
     }
 }
@@ -1309,6 +1310,7 @@ impl HevcPipeDecoder {
                                 full_range: y4m_spec.full_range,
                                 data: yuv_buf,
                                 seq,
+                                recycle_pool: Some(frames.yuv_pool_handle()),
                             };
                             let final_yuv = if let Some(ref mut trimmer) = matte_trimmer {
                                 trimmer.process_yuv(raw_yuv, &frames)

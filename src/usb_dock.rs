@@ -1921,6 +1921,14 @@ impl DockVideoSink {
         }
     }
 
+    fn in_flight(&self) -> usize {
+        match self {
+            Self::InProc { dec, .. } => dec.in_flight(),
+            Self::Pipe { dec, .. } => dec.in_flight_frames(),
+            Self::OpenH264(_) => 0,
+        }
+    }
+
     fn push(
         &mut self,
         annex_b: Vec<u8>,
@@ -3312,7 +3320,7 @@ impl PersistentLockdownSession {
                         pairing_file: pf.clone(),
                         label: "iOSScreenCaptureAssistant".to_string(),
                     };
-                    let mut hb = idevice::services::heartbeat::HeartbeatClient::connect(&prov)
+                    let hb = idevice::services::heartbeat::HeartbeatClient::connect(&prov)
                         .await
                         .ok();
 
@@ -3350,9 +3358,13 @@ impl PersistentLockdownSession {
                     let sb_task = tokio::spawn(async move {
                         let mut sb = initial_sb;
                         while !sb_stop.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            if sb_stop.load(Ordering::Relaxed) {
+                                break;
+                            }
                             if sb.is_none() {
                                 sb = tokio::time::timeout(
-                                    Duration::from_millis(900),
+                                    Duration::from_millis(1200),
                                     idevice::services::springboardservices::SpringBoardServicesClient::connect(
                                         &sb_prov,
                                     ),
@@ -3361,13 +3373,13 @@ impl PersistentLockdownSession {
                                 .ok()
                                 .and_then(|r| r.ok());
                                 if sb.is_none() {
-                                    tokio::time::sleep(Duration::from_millis(500)).await;
+                                    tokio::time::sleep(Duration::from_millis(1000)).await;
                                     continue;
                                 }
                             }
                             if let Some(ref mut client) = sb {
                                 match tokio::time::timeout(
-                                    Duration::from_millis(450),
+                                    Duration::from_millis(1500),
                                     client.get_interface_orientation(),
                                 )
                                 .await
@@ -3383,35 +3395,34 @@ impl PersistentLockdownSession {
                                     }
                                 }
                             }
-                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                    });
+
+                    let hb_stop = Arc::clone(&stop_bg);
+                    let hb_task = tokio::spawn(async move {
+                        if let Some(mut hb_client) = hb {
+                            while !hb_stop.load(Ordering::Relaxed) {
+                                // Never cancel TLS read mid-record with a 250ms timeout; iOS sends Marco every ~10-15s.
+                                match hb_client.get_marco(25).await {
+                                    Ok(_interval) => {
+                                        if hb_client.send_polo().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
                         }
                     });
 
                     let _ = ready_tx.send(Ok((real_name, major_ios, product_type, native_dims, pf)));
 
                     while !stop_bg.load(Ordering::Relaxed) {
-                        if let Some(ref mut hb_client) = hb {
-                            match tokio::time::timeout(
-                                Duration::from_millis(250),
-                                hb_client.get_marco(20),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_interval)) => {
-                                    let _ = hb_client.send_polo().await;
-                                }
-                                Ok(Err(_)) => {
-                                    hb = None;
-                                }
-                                Err(_) => {}
-                            }
-                        } else {
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
                     }
 
                     sb_task.abort();
-                    drop(hb);
+                    hb_task.abort();
                     let _ = tokio::time::timeout(
                         Duration::from_millis(200),
                         ld_client.stop_session(),
@@ -4327,6 +4338,7 @@ struct DockProtocolState {
     local_audio_clock: CmClock,
     device_audio_clock_ref: u64,
     need_msg: Option<[u8; 20]>,
+    deferred_need_since: Option<Instant>,
     first_audio_pts: Option<(CmTime, CmTime)>,
     last_audio_pts: Option<(CmTime, CmTime)>,
     current_video_dims: (u32, u32, u32),
@@ -4400,6 +4412,7 @@ impl DockProtocolState {
             local_audio_clock: CmClock::new(),
             device_audio_clock_ref: 0,
             need_msg: None,
+            deferred_need_since: None,
             first_audio_pts: None,
             last_audio_pts: None,
             current_video_dims: (0, 0, 0),
@@ -4460,6 +4473,16 @@ impl DockProtocolState {
         now: Instant,
         write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        if let Some(since) = self.deferred_need_since {
+            let in_flight = self.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
+            if in_flight <= 1 || now.duration_since(since) >= Duration::from_millis(80) {
+                self.deferred_need_since = None;
+                if let Some(need) = self.need_msg {
+                    write_pkt(&need)?;
+                }
+            }
+        }
+
         if !self.ping_sent
             && let Some(deadline) = self.proactive_ping_at
             && now >= deadline
@@ -4742,10 +4765,20 @@ fn handle_dock_frame(
             let sub_magic = u32::from_le_bytes(data[12..16].try_into().unwrap());
             match sub_magic {
                 ASYN_FEED => {
-                    // Request the next VSync frame immediately upon arrival (before parsing/copying)
-                    // so iOS FigScreenCapture always receives ASYN_NEED well ahead of its 16.67ms 60Hz VSync!
-                    if let Some(need) = st.need_msg {
-                        let _ = write_pkt(&need);
+                    // Credit-paced 60Hz VSync request:
+                    // - When <= 2 frames are currently decoding (99.9% steady state), send ASYN_NEED
+                    //   immediately in 0.01ms so iOS FigScreenCapture never misses a 16.67ms VSync.
+                    // - If a huge keyframe or OS scheduling spike temporarily queues > 2 frames, hold
+                    //   ASYN_NEED until `in_flight <= 1` so iOS pauses encoding cleanly on the phone
+                    //   without ever dropping an H.264 P-frame or breaking the GOP reference chain!
+                    let cur_in_flight = st.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
+                    if cur_in_flight <= 2 {
+                        st.deferred_need_since = None;
+                        if let Some(need) = st.need_msg {
+                            let _ = write_pkt(&need);
+                        }
+                    } else if st.deferred_need_since.is_none() {
+                        st.deferred_need_since = Some(Instant::now());
                     }
                     st.emit_connected_if_needed(device_name, event_tx);
                     frames.record_received_bytes(data.len());

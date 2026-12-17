@@ -619,10 +619,14 @@ mod win32_stage {
             }
         }
 
-        fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
+        fn render_yuv_arc(
+            &mut self,
+            frame: Arc<YuvVideoFrame>,
+            cfg: &StageConfig,
+        ) -> Result<()> {
             match self {
-                Self::D3d9(r) => r.render_yuv(frame, cfg),
-                Self::OpenGl(r) => r.render_yuv(frame, cfg),
+                Self::D3d9(r) => r.render_yuv_arc(frame, cfg),
+                Self::OpenGl(r) => r.render_yuv_arc(frame, cfg),
             }
         }
 
@@ -774,10 +778,11 @@ mod win32_stage {
             {
                 let cfg_changed = last_rendered_cfg != Some(cfg);
                 if let Some(yf) = shared.frames.latest_yuv() {
-                    if yf.seq != last_rendered_seq || cfg_changed {
-                        match b.render_yuv(&yf, &cfg) {
+                    let yseq = yf.seq;
+                    if yseq != last_rendered_seq || cfg_changed {
+                        match b.render_yuv_arc(yf, &cfg) {
                             Ok(()) => {
-                                last_rendered_seq = yf.seq;
+                                last_rendered_seq = yseq;
                                 last_rendered_cfg = Some(cfg);
                                 presented = true;
                             }
@@ -1212,13 +1217,19 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
 
         fn apply_fixed_render_states(&mut self) {
             type FnSetRs = unsafe extern "system" fn(*mut c_void, u32, u32) -> i32;
+            type FnSetGpuPrio = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+            type FnSetMaxLat = unsafe extern "system" fn(*mut c_void, u32) -> i32;
             unsafe {
                 let set_rs: FnSetRs = std::mem::transmute(vtable_slot(self.dev, 57));
+                let set_gpu_prio: FnSetGpuPrio = std::mem::transmute(vtable_slot(self.dev, 123));
+                let set_max_lat: FnSetMaxLat = std::mem::transmute(vtable_slot(self.dev, 126));
                 let _ = set_rs(self.dev, D3DRS_ZENABLE, 0);
                 let _ = set_rs(self.dev, D3DRS_CULLMODE, 1);
                 let _ = set_rs(self.dev, D3DRS_LIGHTING, 0);
                 let _ = set_rs(self.dev, D3DRS_ALPHABLENDENABLE, 0);
                 let _ = set_rs(self.dev, D3DRS_SRGBWRITEENABLE, 0);
+                let _ = set_max_lat(self.dev, 1);
+                let _ = set_gpu_prio(self.dev, 7);
             }
         }
 
@@ -1483,6 +1494,79 @@ float4 main(float2 uv : TEXCOORD0) : COLOR0 {
             Ok(())
         }
 
+        pub fn render_yuv_arc(
+            &mut self,
+            frame: Arc<YuvVideoFrame>,
+            cfg: &StageConfig,
+        ) -> Result<()> {
+            self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
+            let fw = frame.width;
+            let fh = frame.height;
+            let full_range = frame.full_range;
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+            {
+                let (y_plane, u_plane, v_plane) = frame.planes();
+                let (cw, ch) = frame.layout.chroma_dims(fw, fh);
+
+                Self::upload_plane(
+                    self.dev,
+                    &mut self.tex_y,
+                    fw as u32,
+                    fh as u32,
+                    D3DFMT_L8,
+                    fw,
+                    y_plane,
+                )?;
+
+                if is_nv12 {
+                    Self::upload_plane(
+                        self.dev,
+                        &mut self.tex_u,
+                        cw as u32,
+                        ch as u32,
+                        D3DFMT_A8L8,
+                        cw * 2,
+                        u_plane,
+                    )?;
+                } else {
+                    Self::upload_plane(
+                        self.dev,
+                        &mut self.tex_u,
+                        cw as u32,
+                        ch as u32,
+                        D3DFMT_L8,
+                        cw,
+                        u_plane,
+                    )?;
+                    Self::upload_plane(
+                        self.dev,
+                        &mut self.tex_v,
+                        cw as u32,
+                        ch as u32,
+                        D3DFMT_L8,
+                        cw,
+                        v_plane,
+                    )?;
+                }
+            }
+            // Drop Arc<YuvVideoFrame> BEFORE blocking on VSync inside PresentEx so its 9 MB buffer
+            // returns immediately to `yuv_pool` with zero kernel VirtualAlloc / VirtualFree churn!
+            drop(frame);
+
+            let consts = douwan_yuv_shader_constants(cfg.color_space, full_range, is_nv12);
+            let stages = [
+                self.tex_y.ptr,
+                self.tex_u.ptr,
+                if is_nv12 {
+                    self.tex_u.ptr
+                } else {
+                    self.tex_v.ptr
+                },
+            ];
+            self.draw_quad_and_present(fw, fh, cfg, self.ps_yuv, Some(&consts), &stages)
+        }
+
+        #[cfg(test)]
         pub fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
             self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32, cfg.color_space)?;
 
@@ -2252,6 +2336,74 @@ void main(void) {
             Ok(())
         }
 
+        pub fn render_yuv_arc(
+            &mut self,
+            frame: Arc<YuvVideoFrame>,
+            cfg: &StageConfig,
+        ) -> Result<()> {
+            let vp_w = cfg.w.max(1);
+            let vp_h = cfg.h.max(1);
+            let filter = if cfg.anti_aliasing {
+                GL_LINEAR
+            } else {
+                GL_NEAREST
+            };
+            let fw = frame.width;
+            let fh = frame.height;
+            let full_range = frame.full_range;
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+
+            unsafe {
+                if (self.wgl_make_current)(self.hdc, self.hglrc) == 0 {
+                    bail!("wglMakeCurrent failed");
+                }
+                (self.gl_viewport)(0, 0, vp_w, vp_h);
+                (self.gl_clear_color)(5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0);
+                (self.gl_clear)(GL_COLOR_BUFFER_BIT);
+
+                let (y_plane, u_plane, v_plane) = frame.planes();
+                let (cw, ch) = frame.layout.chroma_dims(fw, fh);
+
+                let mut ty = std::mem::take(&mut self.tex_y);
+                let mut tu = std::mem::take(&mut self.tex_u);
+                let mut tv = std::mem::take(&mut self.tex_v);
+
+                self.upload_gl_tex(0, &mut ty, fw, fh, GL_LUMINANCE, filter, y_plane);
+                if is_nv12 {
+                    self.upload_gl_tex(1, &mut tu, cw, ch, GL_LUMINANCE_ALPHA, filter, u_plane);
+                } else {
+                    self.upload_gl_tex(1, &mut tu, cw, ch, GL_LUMINANCE, filter, u_plane);
+                    self.upload_gl_tex(2, &mut tv, cw, ch, GL_LUMINANCE, filter, v_plane);
+                }
+
+                self.tex_y = ty;
+                self.tex_u = tu;
+                self.tex_v = tv;
+            }
+            // Drop Arc<YuvVideoFrame> BEFORE SwapBuffers VSync wait so buffer recycles immediately!
+            drop(frame);
+
+            unsafe {
+                (self.gl_use_program)(self.prog_yuv);
+                (self.gl_uniform_1i)(self.u_is_full_range, if full_range { 1 } else { 0 });
+                (self.gl_uniform_1i)(self.u_is_nv12, if is_nv12 { 1 } else { 0 });
+                (self.gl_uniform_1i)(
+                    self.u_is_bt709,
+                    if cfg.color_space == VideoColorSpace::Bt709 {
+                        1
+                    } else {
+                        0
+                    },
+                );
+                (self.gl_uniform_1i)(self.u_tex_y, 0);
+                (self.gl_uniform_1i)(self.u_tex_u, 1);
+                (self.gl_uniform_1i)(self.u_tex_v, if is_nv12 { 1 } else { 2 });
+
+                self.draw_ndc_quad_and_swap(fw, fh, cfg)
+            }
+        }
+
+        #[cfg(test)]
         pub fn render_yuv(&mut self, frame: &YuvVideoFrame, cfg: &StageConfig) -> Result<()> {
             let vp_w = cfg.w.max(1);
             let vp_h = cfg.h.max(1);
@@ -2453,6 +2605,7 @@ mod tests {
             full_range,
             data,
             seq: 1,
+            recycle_pool: None,
         }
     }
 

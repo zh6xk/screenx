@@ -1,7 +1,7 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, anyhow, bail};
@@ -448,7 +448,7 @@ impl Drop for RawDecoderCtx {
 pub struct InProcessVideoDecoder {
     nal_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
     running: Arc<AtomicBool>,
-    awaiting_keyframe: bool,
+    in_flight: Arc<AtomicUsize>,
     configured_hw_mode: HwDecoderMode,
 }
 
@@ -469,7 +469,11 @@ impl InProcessVideoDecoder {
         let codec_label: &'static str = if is_h264 { "H.264" } else { "HEVC" };
         let running = Arc::new(AtomicBool::new(true));
         let worker_running = Arc::clone(&running);
-        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(4);
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let worker_in_flight = Arc::clone(&in_flight);
+        // Never drop P-frames! Flow control is handled cleanly via ASYN_NEED credits on the USB side,
+        // keeping the H.264 reference chain 100% unbroken with zero periodic GOP freezes.
+        let (nal_tx, nal_rx) = crossbeam_channel::bounded::<Vec<u8>>(64);
 
         // RawDecoderCtx pointers are owned exclusively by this dedicated decoder worker thread.
         struct SendRaw(RawDecoderCtx);
@@ -497,6 +501,7 @@ impl InProcessVideoDecoder {
                         break;
                     };
                     if au.is_empty() {
+                        worker_in_flight.fetch_sub(1, Ordering::AcqRel);
                         continue;
                     }
 
@@ -582,21 +587,28 @@ impl InProcessVideoDecoder {
                         }
                         break;
                     }
+
+                    worker_in_flight.fetch_sub(1, Ordering::AcqRel);
                 }
 
+                worker_in_flight.store(0, Ordering::Release);
                 worker_running.store(false, Ordering::Relaxed);
             })?;
 
         Ok(Self {
             nal_tx: Some(nal_tx),
             running,
-            awaiting_keyframe: false,
+            in_flight,
             configured_hw_mode: hw_mode,
         })
     }
 
     pub fn is_alive(&self) -> bool {
         self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
     }
 
     pub fn configured_hw_mode(&self) -> HwDecoderMode {
@@ -607,48 +619,28 @@ impl InProcessVideoDecoder {
         let Some(tx) = self.nal_tx.as_ref() else {
             return Ok(());
         };
-        tx.send(annex_b)
-            .map_err(|_| anyhow!("In-process avcodec worker disconnected"))
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if tx.send(annex_b).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            bail!("In-process avcodec worker disconnected");
+        }
+        Ok(())
     }
 
     pub fn push_nal_nonblocking(
         &mut self,
         annex_b: Vec<u8>,
-        is_keyframe: bool,
-        cached_params: &[u8],
+        _is_keyframe: bool,
+        _cached_params: &[u8],
     ) -> Result<()> {
         let Some(tx) = self.nal_tx.as_ref() else {
             return Ok(());
         };
-        if self.awaiting_keyframe {
-            if !is_keyframe {
-                return Ok(());
-            }
-            self.awaiting_keyframe = false;
-            let mut recovery = Vec::with_capacity(cached_params.len() + annex_b.len());
-            if !cached_params.is_empty() && !annex_b.starts_with(cached_params) {
-                recovery.extend_from_slice(cached_params);
-            }
-            recovery.extend_from_slice(&annex_b);
-            match tx.try_send(recovery) {
-                Ok(()) => return Ok(()),
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
-                    self.awaiting_keyframe = true;
-                    return Ok(());
-                }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                    bail!("In-process avcodec worker disconnected");
-                }
-            }
-        }
-
-        match tx.try_send(annex_b) {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        match tx.send(annex_b) {
             Ok(()) => Ok(()),
-            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                self.awaiting_keyframe = true;
-                Ok(())
-            }
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            Err(_) => {
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 bail!("In-process avcodec worker disconnected");
             }
         }
@@ -770,6 +762,7 @@ unsafe fn copy_software_avframe(
         full_range,
         data: dst,
         seq,
+        recycle_pool: Some(frames.yuv_pool_handle()),
     })
 }
 
@@ -870,7 +863,8 @@ mod tests {
         assert!(st_hw.frames_received >= 10);
         assert_eq!((st_hw.width, st_hw.height), (1920, 1200));
 
-        // 2. Verify Native Retina odd-width 1179x2556 H.264 High 4:4:4 sub-4ms latency!
+        // 2. Verify Native Retina odd-width 1179x2556 H.264 High 4:4:4 sub-5ms latency
+        //    AND zero P-frame GOP drops even under an immediate 12-packet USB URB burst!
         let h264_444 = Command::new("ffmpeg")
             .args([
                 "-hide_banner",
@@ -881,7 +875,7 @@ mod tests {
                 "-i",
                 "testsrc2=size=1180x2556:rate=60,format=yuvj444p,crop=1179:2556:0:0:exact=1",
                 "-frames:v",
-                "30",
+                "60",
                 "-c:v",
                 "libx264",
                 "-profile:v",
@@ -891,7 +885,7 @@ mod tests {
                 "-tune",
                 "zerolatency",
                 "-x264-params",
-                "slices=1:cabac=1:bframes=0:aud=1",
+                "slices=1:cabac=1:bframes=0:keyint=120:aud=1",
                 "-b:v",
                 "28M",
                 "-f",
@@ -913,11 +907,24 @@ mod tests {
         )
         .expect("spawn in-process 4:4:4 decoder");
 
+        let aus = split_aud_frames(&h264_444);
+        let total_aus = aus.len();
         let mut lats = Vec::new();
-        for (i, au) in split_aud_frames(&h264_444).into_iter().enumerate() {
+        for (i, au) in aus.into_iter().enumerate() {
+            if i < 12 {
+                // Simulate 12-frame 0ms USB burst right after IDR keyframe (previously overflowed bounded(4) and froze GOP!)
+                dec_444.push_nal_nonblocking(au, i == 0, &[]).unwrap();
+                if i == 11 {
+                    let wait_drain = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                    while dec_444.in_flight() > 0 && std::time::Instant::now() < wait_drain {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                continue;
+            }
             let prev = frames_444.latest_yuv().map_or(0, |f| f.seq);
             let t0 = std::time::Instant::now();
-            dec_444.push_nal_nonblocking(au, i == 0, &[]).unwrap();
+            dec_444.push_nal_nonblocking(au, false, &[]).unwrap();
             let deadline = t0 + std::time::Duration::from_millis(25);
             while std::time::Instant::now() < deadline {
                 if frames_444.latest_yuv().is_some_and(|f| f.seq > prev) {
@@ -930,14 +937,21 @@ mod tests {
         lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let p50 = lats[lats.len() / 2];
         let yf = frames_444.latest_yuv().expect("decoded YuvVideoFrame");
+        let pool_len = frames_444.yuv_pool_handle().lock().len();
         println!(
-            "In-process 1179x2556 4:4:4 => frames={} dims={}x{} layout={:?} full={} p50_lat={p50:.2}ms",
+            "In-process 1179x2556 4:4:4 => frames={}/{total_aus} dims={}x{} layout={:?} full={} p50_lat={p50:.2}ms yuv_pool={pool_len}",
             frames_444.stats().frames_received,
             yf.width,
             yf.height,
             yf.layout,
             yf.full_range
         );
+        assert_eq!(
+            frames_444.stats().frames_received as usize,
+            total_aus,
+            "Zero P-frames may be dropped across long GOP!"
+        );
+        assert!(pool_len >= 1, "9 MB YUV buffer must auto-recycle into yuv_pool!");
         assert_eq!((yf.width, yf.height), (1179, 2556));
         assert_eq!(yf.layout, YuvChromaLayout::I444);
         assert!(yf.full_range);

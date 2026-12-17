@@ -44,6 +44,22 @@ pub struct YuvVideoFrame {
     pub full_range: bool,
     pub data: Vec<u8>,
     pub seq: u64,
+    pub recycle_pool: Option<Arc<Mutex<Vec<Vec<u8>>>>>,
+}
+
+impl Drop for YuvVideoFrame {
+    fn drop(&mut self) {
+        if let Some(ref pool_arc) = self.recycle_pool
+            && self.data.capacity() >= 64 * 1024
+        {
+            let mut buf = std::mem::take(&mut self.data);
+            buf.clear();
+            let mut pool = pool_arc.lock();
+            if pool.len() < 6 {
+                pool.push(buf);
+            }
+        }
+    }
 }
 
 impl YuvVideoFrame {
@@ -123,7 +139,7 @@ pub struct FrameStore {
     latest: Mutex<Option<Arc<VideoFrame>>>,
     latest_yuv: Mutex<Option<Arc<YuvVideoFrame>>>,
     image_pool: Mutex<Vec<egui::ColorImage>>,
-    yuv_pool: Mutex<Vec<Vec<u8>>>,
+    yuv_pool: Arc<Mutex<Vec<Vec<u8>>>>,
     render_wake: Arc<(Mutex<u64>, Condvar)>,
     native_stage_active: AtomicBool,
     hw_decoder_mode: AtomicU8,
@@ -160,7 +176,7 @@ impl FrameStore {
             latest: Mutex::new(None),
             latest_yuv: Mutex::new(None),
             image_pool: Mutex::new(Vec::with_capacity(4)),
-            yuv_pool: Mutex::new(Vec::with_capacity(4)),
+            yuv_pool: Arc::new(Mutex::new(Vec::with_capacity(6))),
             render_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
             native_stage_active: AtomicBool::new(false),
             hw_decoder_mode: AtomicU8::new(HwDecoderMode::Auto as u8),
@@ -213,24 +229,23 @@ impl FrameStore {
         self.stats.lock().hw_decoder_active = label.into();
     }
 
-    /// Reuses a pre-faulted planar YUV byte buffer of at least `needed_len` bytes.
+    pub fn yuv_pool_handle(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
+        Arc::clone(&self.yuv_pool)
+    }
+
+    /// Reuses a pre-faulted planar YUV byte buffer of at least `needed_len` bytes without zero-page-faulting 9 MB.
+    #[allow(clippy::uninit_vec)]
     pub fn take_recycled_yuv_buf(&self, needed_len: usize) -> Vec<u8> {
         let mut pool = self.yuv_pool.lock();
         if let Some(pos) = pool.iter().position(|b| b.capacity() >= needed_len) {
             let mut buf = pool.swap_remove(pos);
-            buf.resize(needed_len, 0);
+            // SAFETY: `buf.capacity() >= needed_len` and `u8` has no drop glue; callers immediately overwrite `..needed_len`.
+            unsafe {
+                buf.set_len(needed_len);
+            }
             return buf;
         }
         vec![0u8; needed_len]
-    }
-
-    fn recycle_yuv_frame(&self, old: Arc<YuvVideoFrame>) {
-        if let Ok(yf) = Arc::try_unwrap(old) {
-            let mut pool = self.yuv_pool.lock();
-            if pool.len() < 4 {
-                pool.push(yf.data);
-            }
-        }
     }
 
     /// Reuses a hot, already page-faulted `egui::ColorImage` of exact `[width, height]` if available,
@@ -320,6 +335,10 @@ impl FrameStore {
     /// render engine thread without touching `egui` textures or doing CPU color conversion.
     pub fn push_yuv_frame(&self, yuv: YuvVideoFrame, codec: &str, transport: &str) {
         let count = self.record_frame_arrival_stats(yuv.width, yuv.height, codec, transport);
+        let mut yuv = yuv;
+        if yuv.recycle_pool.is_none() {
+            yuv.recycle_pool = Some(self.yuv_pool_handle());
+        }
         let arc_yuv = Arc::new(yuv);
 
         let need_rgba_tap =
@@ -343,10 +362,7 @@ impl FrameStore {
             }
         }
 
-        let prev_yuv = self.latest_yuv.lock().replace(arc_yuv);
-        if let Some(old_yuv) = prev_yuv {
-            self.recycle_yuv_frame(old_yuv);
-        }
+        let _prev_yuv = self.latest_yuv.lock().replace(arc_yuv);
 
         // Wake the dedicated Direct3D 9 / OpenGL render thread immediately!
         self.notify_render_engine();

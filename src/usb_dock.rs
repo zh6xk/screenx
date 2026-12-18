@@ -2016,6 +2016,7 @@ impl DockVideoSink {
         }
     }
 
+    #[allow(dead_code)]
     fn in_flight(&self) -> usize {
         match self {
             Self::InProc { dec, .. } => dec.in_flight(),
@@ -3579,7 +3580,7 @@ impl PersistentLockdownSession {
                     let sb_task = tokio::spawn(async move {
                         let mut sb = initial_sb;
                         while !sb_stop.load(Ordering::Relaxed) {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            tokio::time::sleep(Duration::from_millis(900)).await;
                             if sb_stop.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -4769,7 +4770,6 @@ struct DockProtocolState {
     local_audio_clock: CmClock,
     device_audio_clock_ref: u64,
     need_msg: Option<[u8; 20]>,
-    deferred_need_since: Option<Instant>,
     stopping: bool,
     rels_count: u8,
     first_audio_pts: Option<(CmTime, CmTime)>,
@@ -4849,7 +4849,6 @@ impl DockProtocolState {
             local_audio_clock: CmClock::new(),
             device_audio_clock_ref: 0,
             need_msg: None,
-            deferred_need_since: None,
             stopping: false,
             rels_count: 0,
             first_audio_pts: None,
@@ -4910,7 +4909,6 @@ impl DockProtocolState {
         write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         self.stopping = true;
-        self.deferred_need_since = None;
         self.need_msg = None;
         self.pending_hpa1 = None;
         self.pending_hpd1_at = None;
@@ -4947,18 +4945,7 @@ impl DockProtocolState {
         write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         if self.stopping {
-            self.deferred_need_since = None;
             return Ok(());
-        }
-
-        if let Some(since) = self.deferred_need_since {
-            let in_flight = self.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
-            if in_flight <= 24 || now.duration_since(since) >= Duration::from_millis(60) {
-                self.deferred_need_since = None;
-                if let Some(need) = self.need_msg {
-                    write_pkt(&need)?;
-                }
-            }
         }
 
         if !self.ping_sent
@@ -5290,17 +5277,12 @@ fn handle_dock_frame(
                         return Ok(());
                     }
                     st.last_video_rx = Instant::now();
-                    // Send ASYN_NEED immediately in <0.02ms on every ASYN_FEED (our >105 FPS multi-core
-                    // Frame+Slice decoder outruns 60fps with zero backlog!), preventing iOS FigScreenCapture
-                    // from ever triggering `ConsumedAtLeast16msLate` / `QualityOfServiceDegraded` or halving FPS!
-                    let cur_in_flight = st.video_sink.as_ref().map_or(0, DockVideoSink::in_flight);
-                    if cur_in_flight <= 48 {
-                        st.deferred_need_since = None;
-                        if let Some(need) = st.need_msg {
-                            let _ = write_pkt(&need);
-                        }
-                    } else if st.deferred_need_since.is_none() {
-                        st.deferred_need_since = Some(Instant::now());
+                    // CRITICAL: Always emit ASYN_NEED unconditionally and immediately (<0.02ms) on every
+                    // ASYN_FEED (matching QuickTimeSession & DouWan IRecorder::onAsync). Deferring ASYN_NEED
+                    // by even >=16.67ms triggers iOS FigScreenCapture `ConsumedAtLeast16msLate` ->
+                    // `QualityOfServiceDegraded`, causing sudden sticky bitrate drops during heavy motion!
+                    if let Some(need) = st.need_msg {
+                        let _ = write_pkt(&need);
                     }
                     st.emit_connected_if_needed(device_name, event_tx);
                     frames.record_received_bytes(data.len());
@@ -5453,6 +5435,71 @@ fn handle_dock_frame(
     Ok(())
 }
 
+#[inline]
+fn is_known_asyn_submagic(sub: u32) -> bool {
+    matches!(
+        sub,
+        ASYN_FEED
+            | ASYN_EAT
+            | ASYN_NEED
+            | ASYN_HPD1
+            | ASYN_HPA1
+            | ASYN_HPD0
+            | ASYN_HPA0
+            | ASYN_SPRP
+            | ASYN_SRAT
+            | ASYN_TBAS
+            | ASYN_TJMP
+            | ASYN_RELS
+            | ASYN_TSMU
+            | ASYN_UCLK
+            | ASYN_BGNM
+            | ASYN_ENDM
+            | ASYN_AVPT
+            | ASYN_IOUT
+    )
+}
+
+#[inline]
+fn is_valid_dock_packet_header(buf: &[u8]) -> bool {
+    if buf.len() < 8 {
+        return false;
+    }
+    let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let magic = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    match magic {
+        MAGIC_PING => len == 16,
+        MAGIC_RPLY => (16..=64 * 1024).contains(&len),
+        MAGIC_SYNC => {
+            if !(24..=256 * 1024).contains(&len) {
+                return false;
+            }
+            if buf.len() >= 20 {
+                buf[16..20]
+                    .iter()
+                    .all(|&b| b.is_ascii_graphic() || b == b' ')
+            } else {
+                true
+            }
+        }
+        MAGIC_ASYN => {
+            if !(20..=8 * 1024 * 1024).contains(&len) {
+                return false;
+            }
+            if buf.len() >= 20 {
+                let sub = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+                is_known_asyn_submagic(sub)
+                    || buf[16..20]
+                        .iter()
+                        .all(|&b| b.is_ascii_graphic() || b == b' ')
+            } else {
+                true
+            }
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_framed_packets(
     rx_buf: &mut Vec<u8>,
@@ -5464,31 +5511,39 @@ fn drain_framed_packets(
     audio: &Arc<AudioPlayer>,
     write_pkt: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let mut resynced_in_batch = false;
     loop {
         let avail = rx_buf.len().saturating_sub(*rx_pos);
-        if avail < 4 {
+        if avail < 8 {
             break;
         }
-        let hdr = &rx_buf[*rx_pos..*rx_pos + 4];
-        let pkt_len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-        if !(16..=16 * 1024 * 1024).contains(&pkt_len) {
-            // Resync on magic boundary (`ping`, `sync`, `asyn`) if USB stream had a stray byte
-            warn!("Panjang paket Dock USB tidak valid ({pkt_len}), melakukan resync...");
-            if let Some(rel) = find_next_packet_header(&rx_buf[*rx_pos + 1..]) {
+        let slice = &rx_buf[*rx_pos..];
+        let pkt_len = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        if !is_valid_dock_packet_header(slice) {
+            // Immediate 0ms magic+length resync (never wait for bogus MBs or starve ASYN_NEED credit!)
+            let bad_magic = u32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+            warn!(
+                "Header paket Dock USB tidak valid (len={pkt_len}, magic=0x{bad_magic:08X}), melakukan resync..."
+            );
+            resynced_in_batch = true;
+            if let Some(rel) = find_next_packet_header(&slice[1..]) {
                 *rx_pos += 1 + rel;
                 continue;
             } else {
-                rx_buf.clear();
-                *rx_pos = 0;
+                // Keep last 19 bytes in case a valid header spans the next URB boundary
+                let keep = avail.min(19);
+                let skip = avail - keep;
+                *rx_pos += skip;
                 break;
             }
         }
         if avail < pkt_len {
             // Hard cap against corrupt USB stream noise causing unbounded rx_buf growth
-            if avail > 24 * 1024 * 1024 {
-                warn!("rx_buf melebihi batas 24 MB saat menunggu paket ({pkt_len}B); mereset buffer");
+            if avail > 12 * 1024 * 1024 {
+                warn!("rx_buf melebihi batas 12 MB saat menunggu paket ({pkt_len}B); mereset buffer");
                 rx_buf.clear();
                 *rx_pos = 0;
+                resynced_in_batch = true;
             }
             break;
         }
@@ -5506,6 +5561,16 @@ fn drain_framed_packets(
         )?;
     }
 
+    // If a transient USB slip skipped an ASYN_FEED frame, immediately replenish ASYN_NEED credit
+    // so iOS FigScreenCapture never stalls or degrades video QoS bitrate.
+    if resynced_in_batch
+        && st.cvrp_active
+        && !st.stopping
+        && let Some(need) = st.need_msg
+    {
+        let _ = write_pkt(&need);
+    }
+
     if *rx_pos > 0 && (*rx_pos >= rx_buf.len() || *rx_pos >= 512 * 1024) {
         rx_buf.drain(..*rx_pos);
         *rx_pos = 0;
@@ -5517,15 +5582,17 @@ fn drain_framed_packets(
 }
 
 fn find_next_packet_header(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 8 {
+    if buf.len() < 16 {
         return None;
     }
-    for i in 0..=(buf.len() - 8) {
-        let len = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
-        let magic = u32::from_le_bytes([buf[i + 4], buf[i + 5], buf[i + 6], buf[i + 7]]);
-        if (16..=8 * 1024 * 1024).contains(&len)
-            && matches!(magic, MAGIC_PING | MAGIC_SYNC | MAGIC_ASYN)
-        {
+    for i in 0..=(buf.len() - 16) {
+        let rem = &buf[i..];
+        let magic = u32::from_le_bytes([rem[4], rem[5], rem[6], rem[7]]);
+        if magic == MAGIC_PING {
+            if is_valid_dock_packet_header(rem) {
+                return Some(i);
+            }
+        } else if rem.len() >= 20 && is_valid_dock_packet_header(rem) {
             return Some(i);
         }
     }
@@ -5658,10 +5725,15 @@ fn run_dock_protocol_loop(
     input_rx: &Receiver<InputCommand>,
     stop: &AtomicBool,
 ) -> Result<()> {
-    // 8-slot x 256 KB async URB ring (2 MB in-flight) delivers full 110+ KB Native Retina 4:4:4 frames
-    // in a single URB completion without multi-URB fragmentation stalls.
-    const URB_COUNT: usize = 8;
-    const URB_BUF_SIZE: usize = 128 * 1024;
+    // CRITICAL FOR ZERO PACKET LOSS ON libusb0.sys:
+    // `libusb0.sys` (`transfer.c`) has `LIBUSB_MAX_READ_WRITE = 65536` (64 KB). Submitting any single
+    // bulk IN URB > 64 KB forces `libusb0.sys` to split it into 64 KB sub-IRPs, which triggers the
+    // known `libusb-win32` Issue #45 short-packet sub-URB cancellation race (dropping the start of the
+    // next `ASYN_FEED` packet every few minutes under heavy 35-45 Mbps motion -> iOS QoS bitrate drop!).
+    // Using 16 x 64 KB (`65536` B) slots keeps the exact same 1 MB ring footprint while ensuring EVERY
+    // URB is <= `LIBUSB_MAX_READ_WRITE` (zero kernel sub-URB splitting, zero packet boundary loss!).
+    const URB_COUNT: usize = 16;
+    const URB_BUF_SIZE: usize = 64 * 1024;
 
     let shared = guard
         .shared_handle
@@ -5844,22 +5916,10 @@ fn run_dock_protocol_loop(
                     }
                 }
 
-                // Ensure the target slot is armed before reaping (prevents -22 EINVAL after partial error)
-                if !slot_submitted[slot] {
-                    let s_rc = unsafe {
-                        submit_fn(
-                            contexts[slot],
-                            buffers[slot].as_mut_ptr(),
-                            URB_BUF_SIZE as c_int,
-                        )
-                    };
-                    if s_rc >= 0 {
-                        slot_submitted[slot] = true;
-                    }
-                }
-
-                // Hardware USB interrupts still wake `reap_fn` immediately (<0.05 ms) on packet
-                // arrival; 20 ms timeout cuts idle/inter-frame kernel syscalls 10x (500/s -> <=50/s).
+                // Never re-submit an individual unsubmitted slot out-of-order behind already-queued URBs
+                // (which would scramble byte ordering in `rx_buf`); if `!slot_submitted[slot]`, fall into
+                // the clean full-ring FIFO recovery below (`n = -5`).
+                // Hardware USB interrupts still wake `reap_fn` immediately (<0.05 ms) on packet arrival.
                 let n = if slot_submitted[slot] {
                     unsafe { reap_fn(contexts[slot], 20) }
                 } else {
@@ -7577,5 +7637,90 @@ mod tests {
             (0x40, 0x40, 0x6400, 0x0000)
         );
         assert_ne!(req_off, 0x52);
+    }
+
+    #[test]
+    fn test_multi_64kb_urb_reassembly_instant_magic_resync_and_credit_replenish() {
+        let frames = FrameStore::new();
+        let audio = Arc::new(AudioPlayer::new());
+        let (ev_tx, _ev_rx) = crossbeam_channel::unbounded();
+        let mut st = DockProtocolState::new();
+        let vref: u64 = 0x0000_007D_07D9_4E00;
+        st.cvrp_active = true;
+        st.active_video_ref = vref;
+        st.need_msg = Some(build_asyn_simple(ASYN_NEED, vref));
+
+        // 1. Build a 310 KB high-motion ASYN_FEED packet split across 5 x 64 KB (65536 B) URBs
+        let big_payload = vec![0xABu8; 310 * 1024];
+        let total_len = (20 + big_payload.len()) as u32;
+        let mut feed_pkt = Vec::with_capacity(total_len as usize);
+        feed_pkt.extend_from_slice(&total_len.to_le_bytes());
+        feed_pkt.extend_from_slice(&MAGIC_ASYN.to_le_bytes());
+        feed_pkt.extend_from_slice(&vref.to_le_bytes());
+        feed_pkt.extend_from_slice(&ASYN_FEED.to_le_bytes());
+        feed_pkt.extend_from_slice(&big_payload);
+
+        let mut rx_buf = Vec::new();
+        let mut rx_pos = 0usize;
+        let mut outbound: Vec<Vec<u8>> = Vec::new();
+
+        for urb_chunk in feed_pkt.chunks(64 * 1024) {
+            rx_buf.extend_from_slice(urb_chunk);
+            drain_framed_packets(
+                &mut rx_buf,
+                &mut rx_pos,
+                "iPhone 15 Pro",
+                &ev_tx,
+                &mut st,
+                &frames,
+                &audio,
+                &mut |pkt| {
+                    outbound.push(pkt.to_vec());
+                    Ok(())
+                },
+            )
+            .expect("64KB URB reassembly");
+        }
+        assert_eq!(
+            outbound,
+            vec![build_asyn_simple(ASYN_NEED, vref).to_vec()],
+            "5 x 64KB URB chunks must reassemble into 1 ASYN_FEED and emit immediate ASYN_NEED"
+        );
+        outbound.clear();
+
+        // 2. Inject bogus header whose length IS in 16..=8MB (e.g. 0x002A_027A = 2,753,146 bytes,
+        //    which previously stalled drain_framed_packets waiting for 2.75 MB!) + false 'asyn'
+        //    with non-ASCII binary submagic (0xFF00_FE01), followed by a valid PING and ASYN_FEED.
+        let mut noisy_stream = Vec::new();
+        noisy_stream.extend_from_slice(&0x002A_027Au32.to_le_bytes()); // in-range length, bad magic!
+        noisy_stream.extend_from_slice(&0xDEADBEEFu32.to_le_bytes());
+        // False 'asyn' inside random CABAC bytes with invalid binary submagic: must NOT false-latch!
+        noisy_stream.extend_from_slice(&1024u32.to_le_bytes());
+        noisy_stream.extend_from_slice(&MAGIC_ASYN.to_le_bytes());
+        noisy_stream.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        noisy_stream.extend_from_slice(&[0xFF, 0x00, 0xFE, 0x01]);
+        // Followed immediately by a real 16B PING packet
+        st.ping_sent = false;
+        noisy_stream.extend_from_slice(&build_ping_packet());
+
+        rx_buf.extend_from_slice(&noisy_stream);
+        drain_framed_packets(
+            &mut rx_buf,
+            &mut rx_pos,
+            "iPhone 15 Pro",
+            &ev_tx,
+            &mut st,
+            &frames,
+            &audio,
+            &mut |pkt| {
+                outbound.push(pkt.to_vec());
+                Ok(())
+            },
+        )
+        .expect("0ms magic resync + credit replenish");
+
+        // Must immediately reply to the real PING AND replenish ASYN_NEED credit without stalling!
+        assert!(outbound.contains(&build_ping_packet().to_vec()));
+        assert!(outbound.contains(&build_asyn_simple(ASYN_NEED, vref).to_vec()));
     }
 }

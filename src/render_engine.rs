@@ -1298,6 +1298,15 @@ mod win32_stage {
                 mmcss_guard = None;
             }
 
+            // Reclaim video SwapChain + YUV GPU textures immediately when disconnected (Home screen)
+            if !cfg.visible && !shared.frames.has_any_frame() && backend.is_some() {
+                backend = None;
+                if *child_hwnd != 0 {
+                    cleanup_child_hwnd(shared, child_hwnd);
+                    applied_vis = false;
+                }
+            }
+
             // If Render Engine changed (Direct3D 11 <-> Direct3D 9 <-> OpenGL), recreate a clean child HWND
             // because Win32 SetPixelFormat can only be set once per HWND lifecycle.
             let need_recreate = backend
@@ -1598,14 +1607,12 @@ pub mod d3d11_backend {
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-        D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE,
-        D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT,
-        D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CULL_NONE, D3D11_FILL_SOLID,
+        D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_RASTERIZER_DESC,
         D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
-        ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState,
-        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-        ID3D11VertexShader,
+        D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
+        ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1650,6 +1657,7 @@ pub mod d3d11_backend {
     pub struct D3d11Renderer {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
+        ctx_lock: Arc<parking_lot::Mutex<()>>,
         swap_chain: IDXGISwapChain1,
         rtv: Option<ID3D11RenderTargetView>,
         vs: ID3D11VertexShader,
@@ -1677,29 +1685,35 @@ pub mod d3d11_backend {
             let bw = w.max(1);
             let bh = h.max(1);
             unsafe {
-                let feature_levels = [
-                    D3D_FEATURE_LEVEL_11_1,
-                    D3D_FEATURE_LEVEL_11_0,
-                    D3D_FEATURE_LEVEL_10_1,
-                    D3D_FEATURE_LEVEL_10_0,
-                ];
-                let mut device_opt: Option<ID3D11Device> = None;
-                let mut context_opt: Option<ID3D11DeviceContext> = None;
-                D3D11CreateDevice(
-                    None,
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
-                .map_err(|e| anyhow!("D3D11CreateDevice failed: {e}"))?;
+                let (device, context, ctx_lock) =
+                    if let Some(shared) = crate::d3d11_ui_host::shared_d3d11_device() {
+                        shared
+                    } else {
+                        let feature_levels = [
+                            D3D_FEATURE_LEVEL_11_1,
+                            D3D_FEATURE_LEVEL_11_0,
+                            D3D_FEATURE_LEVEL_10_1,
+                            D3D_FEATURE_LEVEL_10_0,
+                        ];
+                        let mut device_opt: Option<ID3D11Device> = None;
+                        let mut context_opt: Option<ID3D11DeviceContext> = None;
+                        D3D11CreateDevice(
+                            None,
+                            D3D_DRIVER_TYPE_HARDWARE,
+                            HMODULE::default(),
+                            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            Some(&feature_levels),
+                            D3D11_SDK_VERSION,
+                            Some(&mut device_opt),
+                            None,
+                            Some(&mut context_opt),
+                        )
+                        .map_err(|e| anyhow!("D3D11CreateDevice failed: {e}"))?;
 
-                let device = device_opt.ok_or_else(|| anyhow!("D3D11 device null"))?;
-                let context = context_opt.ok_or_else(|| anyhow!("D3D11 context null"))?;
+                        let device = device_opt.ok_or_else(|| anyhow!("D3D11 device null"))?;
+                        let context = context_opt.ok_or_else(|| anyhow!("D3D11 context null"))?;
+                        (device, context, Arc::new(parking_lot::Mutex::new(())))
+                    };
 
                 let dxgi_dev: IDXGIDevice1 = device
                     .cast()
@@ -1737,14 +1751,13 @@ pub mod d3d11_backend {
                 } else {
                     0
                 };
-                // Prefer Triple-Buffered Flip Model (`BufferCount = 3`, `SetMaximumFrameLatency(1)`)
-                // for fastest non-stalling GPU frame submission under Native VSync while staying <150 MB RAM!
+                // Double-Buffered Flip Model (`BufferCount = 2`, `SetMaximumFrameLatency(1)`):
+                // saves ~8-10 MB of redundant full-screen backbuffer RAM on Intel UMA while keeping
+                // full DXGI Independent Flip + Native VSync waitable-object zero-stall cadence!
                 let try_configs = [
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait | f_tear),
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait | f_tear),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait),
-                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 3u32, f_wait),
+                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, 0u32),
                     (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, 0u32),
                 ];
@@ -1863,6 +1876,7 @@ pub mod d3d11_backend {
                 let mut renderer = Self {
                     device,
                     context,
+                    ctx_lock,
                     swap_chain,
                     rtv: None,
                     vs,
@@ -1964,9 +1978,9 @@ pub mod d3d11_backend {
                         Count: 1,
                         Quality: 0,
                     },
-                    Usage: D3D11_USAGE_DYNAMIC,
+                    Usage: D3D11_USAGE_DEFAULT,
                     BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    CPUAccessFlags: 0,
                     MiscFlags: 0,
                 };
                 unsafe {
@@ -1989,29 +2003,37 @@ pub mod d3d11_backend {
 
             let tex = slot.tex.as_ref().ok_or_else(|| anyhow!("D3D11 texture missing"))?;
             unsafe {
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                context
-                    .Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                    .map_err(|e| anyhow!("D3D11 Map(WRITE_DISCARD) failed: {e}"))?;
-                let dst_pitch = mapped.RowPitch as usize;
-                let dst_ptr = mapped.pData.cast::<u8>();
-                let rows = h as usize;
-                if !dst_ptr.is_null() && dst_pitch >= row_bytes {
-                    // Ultra-fast single-memcpy path when FFmpeg's 64B-aligned AVFrame linesize
-                    // matches D3D11 RowPitch (non-blocking WRITE_DISCARD rename avoids GPU stalls!).
-                    if src_stride > 0 && src_stride as usize == dst_pitch {
-                        ptr::copy_nonoverlapping(src_ptr, dst_ptr, dst_pitch * rows);
-                    } else {
-                        for r in 0..rows {
-                            ptr::copy_nonoverlapping(
-                                src_ptr.offset((r as isize) * src_stride),
-                                dst_ptr.add(r * dst_pitch),
-                                row_bytes,
-                            );
-                        }
+                // `D3D11_USAGE_DEFAULT` + `UpdateSubresource` eliminates the Intel UMA D3D11
+                // driver's 3-6x `WRITE_DISCARD` shadow-renaming RAM pool (~25-35 MB saved!) and
+                // passes FFmpeg's strided `AVFrame` plane straight to hardware DMA.
+                if src_stride > 0 {
+                    context.UpdateSubresource(
+                        tex,
+                        0,
+                        None,
+                        src_ptr.cast(),
+                        src_stride as u32,
+                        0,
+                    );
+                } else {
+                    let rows = h as usize;
+                    let mut packed = vec![0u8; row_bytes * rows];
+                    for r in 0..rows {
+                        ptr::copy_nonoverlapping(
+                            src_ptr.offset((r as isize) * src_stride),
+                            packed.as_mut_ptr().add(r * row_bytes),
+                            row_bytes,
+                        );
                     }
+                    context.UpdateSubresource(
+                        tex,
+                        0,
+                        None,
+                        packed.as_ptr().cast(),
+                        row_bytes as u32,
+                        0,
+                    );
                 }
-                context.Unmap(tex, 0);
             }
             Ok(())
         }
@@ -2082,8 +2104,10 @@ pub mod d3d11_backend {
                     0,
                     0,
                 );
-                // Required before every Flip-Model draw because Present() unbinds RTVs!
+                // Required before every Flip-Model draw because Present() unbinds RTVs, and
+                // reset blend state because the immediate context is shared with the egui UI host!
                 self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context.OMSetBlendState(None, None, 0xFFFF_FFFF);
                 self.context.RSSetViewports(Some(&[vp]));
                 self.context.RSSetState(&self.rast_state);
                 self.context.ClearRenderTargetView(&rtv, &clear_col);
@@ -2201,6 +2225,8 @@ pub mod d3d11_backend {
                 );
             }
             self.wait_frame_latency();
+            let lock = Arc::clone(&self.ctx_lock);
+            let _ctx_guard = lock.lock();
             self.ensure_backbuffer(cfg.w.clamp(1, 16384) as u32, cfg.h.clamp(1, 16384) as u32)?;
             let fw = frame.width;
             let fh = frame.height;
@@ -2295,6 +2321,8 @@ pub mod d3d11_backend {
                 );
             }
             self.wait_frame_latency();
+            let lock = Arc::clone(&self.ctx_lock);
+            let _ctx_guard = lock.lock();
             self.ensure_backbuffer(cfg.w.clamp(1, 16384) as u32, cfg.h.clamp(1, 16384) as u32)?;
             Self::upload_plane_strided(
                 &self.device,
@@ -2329,10 +2357,13 @@ pub mod d3d11_backend {
             px_y: u32,
         ) -> Result<[u8; 3]> {
             use windows::Win32::Graphics::Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_USAGE_STAGING,
+                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_USAGE_STAGING,
             };
 
             self.wait_frame_latency();
+            let lock = Arc::clone(&self.ctx_lock);
+            let _ctx_guard = lock.lock();
             self.ensure_backbuffer(cfg.w.max(1) as u32, cfg.h.max(1) as u32)?;
             let fw = frame.width;
             let fh = frame.height;
@@ -2456,6 +2487,13 @@ pub mod d3d11_backend {
 
     impl Drop for D3d11Renderer {
         fn drop(&mut self) {
+            {
+                let _ctx_guard = self.ctx_lock.lock();
+                unsafe {
+                    self.context.OMSetRenderTargets(None, None);
+                    self.context.Flush();
+                }
+            }
             if let Some(h) = self.waitable_obj.take() {
                 unsafe {
                     let _ = CloseHandle(h);

@@ -668,8 +668,9 @@ impl FrameStore {
         if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
             let now_qpc = qpc_now_ticks();
             let mut q = self.yuv_pacing_queue.lock();
-            // Hard cap at 2 frames: keeps Native VSync micro-jitter absorption active with minimal RAM.
-            while q.len() >= 2 {
+            // Hard cap at 1 frame: pins at most ONE ~9.8 MB 4:4:4 AVFrame (shared with latest_yuv)
+            // while preserving exact DWM VBlank locking with minimum latency & minimum RAM!
+            while q.len() >= 1 {
                 q.pop_front();
             }
             q.push_back((Arc::clone(&arc_yuv), now_qpc));

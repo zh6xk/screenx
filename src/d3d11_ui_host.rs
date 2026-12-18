@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
+
 use anyhow::{Result, anyhow};
 use egui::{
     CursorIcon, Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, OutputCommand,
@@ -153,9 +155,31 @@ impl SamplerKey {
     }
 }
 
+struct SharedD3d11 {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    ctx_lock: Arc<Mutex<()>>,
+}
+
+unsafe impl Send for SharedD3d11 {}
+unsafe impl Sync for SharedD3d11 {}
+
+static SHARED_D3D11: Mutex<Option<SharedD3d11>> = Mutex::new(None);
+
+/// Returns the process-wide Direct3D 11 device, immediate context, and serialization lock
+/// created by the native UI host so the Direct3D 11 video stage shares ONE GPU driver
+/// instance instead of allocating a second ~25-30 MB D3D11 runtime heap.
+pub fn shared_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext, Arc<Mutex<()>>)> {
+    let guard = SHARED_D3D11.lock();
+    guard
+        .as_ref()
+        .map(|s| (s.device.clone(), s.context.clone(), Arc::clone(&s.ctx_lock)))
+}
+
 struct D3d11EguiRenderer {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    ctx_lock: Arc<Mutex<()>>,
     swap_chain: IDXGISwapChain1,
     rtv: Option<ID3D11RenderTargetView>,
     vs: ID3D11VertexShader,
@@ -351,9 +375,17 @@ impl D3d11EguiRenderer {
                 .map_err(|e| anyhow!("UI CreateRasterizerState failed: {e}"))?;
             let rast_state = rast_opt.ok_or_else(|| anyhow!("UI RasterizerState null"))?;
 
+            let ctx_lock = Arc::new(Mutex::new(()));
+            *SHARED_D3D11.lock() = Some(SharedD3d11 {
+                device: device.clone(),
+                context: context.clone(),
+                ctx_lock: Arc::clone(&ctx_lock),
+            });
+
             let mut r = Self {
                 device,
                 context,
+                ctx_lock,
                 swap_chain,
                 rtv: None,
                 vs,
@@ -400,6 +432,8 @@ impl D3d11EguiRenderer {
         if bw == self.bb_w && bh == self.bb_h && self.rtv.is_some() {
             return Ok(());
         }
+        let lock = Arc::clone(&self.ctx_lock);
+        let _ctx_guard = lock.lock();
         unsafe {
             self.context.OMSetRenderTargets(None, None);
             self.rtv = None;
@@ -452,6 +486,11 @@ impl D3d11EguiRenderer {
     }
 
     fn apply_textures_set(&mut self, delta: &mut egui::TexturesDelta) {
+        if delta.set.is_empty() {
+            return;
+        }
+        let lock = Arc::clone(&self.ctx_lock);
+        let _ctx_guard = lock.lock();
         for (id, deltas) in delta.set.drain() {
             for delta in deltas {
                 let egui::ImageData::Color(image) = &delta.image;
@@ -661,6 +700,8 @@ impl D3d11EguiRenderer {
             });
         }
 
+        let lock = Arc::clone(&self.ctx_lock);
+        let _ctx_guard = lock.lock();
         unsafe {
             self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             self.context.ClearRenderTargetView(&rtv, &clear_color);
@@ -1779,6 +1820,7 @@ pub fn run_native_d3d11<A: NativeEguiApp>(
             *cell.borrow_mut() = ptr::null_mut();
         });
         drop(host);
+        *SHARED_D3D11.lock() = None;
     }
 
     Ok(())

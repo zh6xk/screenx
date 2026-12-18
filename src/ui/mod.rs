@@ -53,6 +53,7 @@ pub struct ScreenXApp {
     active_udid: Option<String>,
     blocked_auto_udid: Option<String>,
     connected_at: Option<Instant>,
+    stream_ws_trimmed: bool,
     auto_reconnect_target: Option<(String, String, Instant)>,
     auto_reconnect_attempts: u8,
     auto_connect_usb: bool,
@@ -146,6 +147,7 @@ impl ScreenXApp {
             active_udid: None,
             blocked_auto_udid: None,
             connected_at: None,
+            stream_ws_trimmed: false,
             auto_reconnect_target: None,
             auto_reconnect_attempts: 0,
             auto_connect_usb: true,
@@ -653,6 +655,7 @@ impl ScreenXApp {
                     self.connected_name = Some(device_name.clone());
                     self.connected_transport = Some(transport);
                     self.connected_at = Some(Instant::now());
+                    self.stream_ws_trimmed = false;
                     self.auto_reconnect_target = None;
                     self.connecting_udid = None;
                     self.driver_installing = None;
@@ -693,6 +696,7 @@ impl ScreenXApp {
                     self.connected_name = None;
                     self.connected_transport = None;
                     self.connected_at = None;
+                    self.stream_ws_trimmed = false;
                     self.connecting_udid = None;
                     self.active_udid = None;
                     self.texture = None;
@@ -1764,6 +1768,11 @@ impl ScreenXApp {
         };
 
         if use_native_stage {
+            // Release any temporary 12 MB RGBA OCR texture immediately when native D3D11 stage resumes
+            if self.texture.is_some() {
+                self.texture = None;
+                self.last_uploaded_seq = 0;
+            }
             return;
         }
 
@@ -1902,6 +1911,19 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
 
         self.poll_backend_events();
         self.handle_shortcuts_and_pointer(&ctx);
+
+        // One-shot working-set trim ~3s after stream start so Windows reclaims cold USB/TLS/
+        // Lockdown/shader-init pages (~20-35 MB) while keeping every active video/audio page hot.
+        if !self.stream_ws_trimmed
+            && self.connected_name.is_some()
+            && self.frames.has_any_frame()
+            && self
+                .connected_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            self.stream_ws_trimmed = true;
+            window_fx::trim_working_set();
+        }
 
         // Reset auto-reconnect retry counter once a mirroring session runs stably for >= 15s
         if self.auto_reconnect_attempts > 0

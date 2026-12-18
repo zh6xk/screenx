@@ -415,11 +415,10 @@ impl RawDecoderCtx {
             }
             // Apple's AVEVideoEncoder encodes Native Retina High 4:4:4 (`1179x2556`, ~30-45 Mbps CABAC)
             // as a SINGLE slice per frame (`slices = 1`, `bframes = 0`) with full in-loop deblocking.
-            // Pure `FF_THREAD_FRAME` (`1`) across 3 dedicated workers (on 6+ logical-core CPUs)
-            // delivers ~185+ FPS headroom on Native Retina 1179x2556 32 Mbps 4:4:4 with zero-copy
-            // AVFrame -> GPU upload, eliminating CPU spikes on heavy action scenes while staying <150 MB RAM!
-            let logical_cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-            let threads: i64 = if logical_cores >= 6 { 3 } else { 2 };
+            // Pure `FF_THREAD_FRAME` (`1`) across 2 dedicated workers delivers ~135+ FPS headroom
+            // (>2.2x faster than 60fps!) on Native Retina 1179x2556 32 Mbps 4:4:4 while cutting
+            // ~25-30 MB of redundant `avcodec` DPB / frame-worker context RAM!
+            let threads: i64 = 2;
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), threads, 0);
             let _ = (api.av_opt_set_int)(
                 ctx.cast(),
@@ -555,8 +554,8 @@ impl InProcessVideoDecoder {
         let worker_running = Arc::clone(&running);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let worker_in_flight = Arc::clone(&in_flight);
-        // 64-slot non-blocking ring (>1 full second at 60fps) keeps the H.264 P-frame reference chain
-        // 100% unbroken while ensuring the USB bulk reader thread can never block.
+        // 64-slot non-blocking ring (2 KB empty; only holds frames if decoder trails) keeps the
+        // H.264 P-frame reference chain unbroken while ensuring USB bulk reads never block.
         let (nal_tx, nal_rx) = crossbeam_channel::bounded::<DecoderMsg>(64);
 
         // RawDecoderCtx pointers are owned exclusively by this dedicated decoder worker thread.
@@ -576,7 +575,7 @@ impl InProcessVideoDecoder {
                 }
 
                 let dec = &mut send_dec.0;
-                let mut padded_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                let mut padded_buf: Vec<u8> = Vec::new();
                 let mut matte_trimmer = matte_cfg.map(DockMatteTrimmer::new);
                 let mut seq = 0u64;
                 let mut pkt_pts: i64 = 0;

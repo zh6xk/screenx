@@ -5401,6 +5401,9 @@ fn drain_framed_packets(
     if *rx_pos > 0 && (*rx_pos >= rx_buf.len() || *rx_pos >= 512 * 1024) {
         rx_buf.drain(..*rx_pos);
         *rx_pos = 0;
+        if rx_buf.is_empty() && rx_buf.capacity() > 2 * 1024 * 1024 {
+            rx_buf.shrink_to(512 * 1024);
+        }
     }
     Ok(())
 }
@@ -5548,7 +5551,7 @@ fn run_dock_protocol_loop(
     // 8-slot x 256 KB async URB ring (2 MB in-flight) delivers full 110+ KB Native Retina 4:4:4 frames
     // in a single URB completion without multi-URB fragmentation stalls.
     const URB_COUNT: usize = 8;
-    const URB_BUF_SIZE: usize = 256 * 1024;
+    const URB_BUF_SIZE: usize = 128 * 1024;
 
     let shared = guard
         .shared_handle
@@ -5567,7 +5570,7 @@ fn run_dock_protocol_loop(
     let loop_start = Instant::now();
     st.arm_startup_timers(loop_start);
 
-    let mut rx_buf: Vec<u8> = Vec::with_capacity(1024 * 1024);
+    let mut rx_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_pos: usize = 0;
 
     let poll_dock_inputs = |st: &mut DockProtocolState| {

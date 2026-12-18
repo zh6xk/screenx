@@ -111,17 +111,17 @@ pub struct ScreenXApp {
 
 impl ScreenXApp {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        egui_ctx: &egui::Context,
         frames: Arc<FrameStore>,
         audio: Arc<AudioPlayer>,
         backend: BackendChannels,
         settings: DisplaySettings,
     ) -> Self {
-        install_system_fonts(&cc.egui_ctx);
+        install_system_fonts(egui_ctx);
 
-        let egui_ctx = cc.egui_ctx.clone();
+        let repaint_ctx = egui_ctx.clone();
         frames.set_repaint_callback(move || {
-            egui_ctx.request_repaint();
+            repaint_ctx.request_repaint();
         });
 
         let (ocr_tx, ocr_rx) = unbounded();
@@ -130,6 +130,8 @@ impl ScreenXApp {
         let airplay_name_draft = settings.airplay_name.clone();
         let last_always_on_top = settings.always_on_top;
         let last_saved_settings = settings.clone();
+
+        let initial_status = settings.language.strings().status_ready_usb.to_string();
 
         Self {
             frames,
@@ -149,7 +151,7 @@ impl ScreenXApp {
             auto_connect_usb: true,
             driver_installing: None,
             airplay_info: None,
-            status_line: "Siap tersambung via USB".to_string(),
+            status_line: initial_status,
             recorder: None,
             rec_saving: false,
             rec_done_rx,
@@ -192,10 +194,11 @@ impl ScreenXApp {
     }
 
     fn connect_usb_device(&mut self, udid: String, name: &str) {
+        let t = self.settings.language.strings();
         self.auto_reconnect_target = None;
         self.connecting_udid = Some(udid.clone());
         self.active_udid = Some(udid.clone());
-        self.status_line = format!("Menyambungkan ke {name}...");
+        self.status_line = format!("{} {name}...", t.status_connecting_prefix);
         let _ = self.backend.cmd_tx.send(BackendCommand::ConnectUsb(udid));
     }
 
@@ -217,13 +220,12 @@ impl ScreenXApp {
     }
 
     fn toggle_recording(&mut self) {
+        let lang = self.settings.language;
+        let t = lang.strings();
         if self.recorder.is_some() {
             self.stop_recording();
         } else if self.rec_saving {
-            self.toast = Some((
-                "Sedang menyimpan rekaman sebelumnya...".to_string(),
-                Instant::now(),
-            ));
+            self.toast = Some((t.toast_rec_saving_prev.to_string(), Instant::now()));
         } else {
             let rec_dir = resolve_recordings_dir(&self.settings.record_output_dir);
             match ScreenRecorder::start(
@@ -234,28 +236,36 @@ impl ScreenXApp {
                 Some(&rec_dir),
             ) {
                 Ok(rec) => {
-                    let mic_info = rec.mic_label().to_string();
+                    let mic_info = lang.mic_label(self.settings.record_mic_mode);
                     self.recorder = Some(rec);
-                    self.toast = Some((format!("Merekam MP4 ({mic_info})"), Instant::now()));
+                    self.toast = Some((
+                        format!("{} ({mic_info})", t.toast_rec_started_prefix),
+                        Instant::now(),
+                    ));
                 }
                 Err(e) => {
-                    self.toast = Some((format!("Gagal merekam: {e}"), Instant::now()));
+                    self.toast = Some((
+                        format!("{} {e}", t.toast_rec_failed_prefix),
+                        Instant::now(),
+                    ));
                 }
             }
         }
     }
 
     fn stop_recording(&mut self) {
+        let t = self.settings.language.strings();
         if let Some(rec) = self.recorder.take() {
             self.rec_saving = true;
             rec.stop_async_result(self.rec_done_tx.clone());
-            self.toast = Some(("Menyimpan rekaman MP4...".to_string(), Instant::now()));
+            self.toast = Some((t.toast_rec_saving.to_string(), Instant::now()));
         }
     }
 
     fn toggle_vcam(&mut self) {
+        let t = self.settings.language.strings();
         if self.vcam.take().is_some() {
-            self.toast = Some(("Virtual Camera dimatikan".into(), Instant::now()));
+            self.toast = Some((t.toast_vcam_off.into(), Instant::now()));
         } else {
             match VirtualCamBridge::start(
                 Arc::clone(&self.frames),
@@ -264,13 +274,13 @@ impl ScreenXApp {
             ) {
                 Ok(bridge) => {
                     self.vcam = Some(bridge);
-                    self.toast = Some((
-                        "Virtual Camera aktif (OBS / Discord)".into(),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((t.toast_vcam_on.into(), Instant::now()));
                 }
                 Err(e) => {
-                    self.toast = Some((format!("Gagal mengaktifkan VCam: {e}"), Instant::now()));
+                    self.toast = Some((
+                        format!("{} {e}", t.toast_vcam_failed_prefix),
+                        Instant::now(),
+                    ));
                 }
             }
         }
@@ -552,7 +562,8 @@ impl ScreenXApp {
                             self.auto_reconnect_target = None;
                             self.auto_reconnect_attempts = 0;
                             self.pending_restore_home_size = true;
-                            self.status_line = "Terputus".to_string();
+                            self.status_line =
+                                self.settings.language.strings().status_disconnected.to_string();
                         }
                     }
                     self.devices = devs;
@@ -603,9 +614,10 @@ impl ScreenXApp {
                             dev_name,
                             Instant::now() + Duration::from_millis(850),
                         ));
+                        let t = self.settings.language.strings();
                         let msg = format!(
-                            "Koneksi USB terganggu — menyambungkan ulang otomatis ({}/3)...",
-                            self.auto_reconnect_attempts
+                            "{} ({}/3)...",
+                            t.status_usb_reconnecting, self.auto_reconnect_attempts
                         );
                         self.status_line = msg.clone();
                         self.toast = Some((msg, Instant::now()));
@@ -620,8 +632,10 @@ impl ScreenXApp {
                     }
                 }
                 BackendEvent::DriverInstalling { device_name } => {
+                    let t = self.settings.language.strings();
                     self.driver_installing = Some(device_name.clone());
-                    self.status_line = format!("Memasang driver {device_name}...");
+                    self.status_line =
+                        format!("{} {device_name}...", t.status_installing_driver_prefix);
                 }
                 BackendEvent::DriverInstallFinished { ok, message } => {
                     self.driver_installing = None;
@@ -647,7 +661,8 @@ impl ScreenXApp {
                     self.last_fitted_drawer_open = false;
                     self.pending_restore_home_size = false;
                     self.last_pointer_move = Instant::now();
-                    self.status_line = format!("Menyiapkan layar {device_name}...");
+                    let t = self.settings.language.strings();
+                    self.status_line = format!("{} {device_name}...", t.status_preparing_prefix);
                 }
                 BackendEvent::Disconnected => {
                     let was_streaming_usb = self.connected_name.is_some()
@@ -694,13 +709,14 @@ impl ScreenXApp {
                     if self.is_fullscreen {
                         self.is_fullscreen = false;
                     }
+                    let t = self.settings.language.strings();
                     if self.auto_reconnect_target.is_some() {
                         self.status_line = format!(
-                            "Menyambungkan ulang USB otomatis ({}/3)...",
-                            self.auto_reconnect_attempts
+                            "{} ({}/3)...",
+                            t.status_usb_auto_reconnecting, self.auto_reconnect_attempts
                         );
                     } else if self.blocked_auto_udid.is_none() {
-                        self.status_line = "Terputus".to_string();
+                        self.status_line = t.status_disconnected.to_string();
                     }
                     window_fx::trim_working_set();
                 }
@@ -715,32 +731,38 @@ impl ScreenXApp {
         }
 
         while let Ok(res) = self.ocr_rx.try_recv() {
+            let t = self.settings.language.strings();
             self.ocr_busy = false;
             match res {
                 Ok(ocr_res) => {
                     let count = ocr_res.lines.len();
                     self.ocr_result = Some(ocr_res);
                     self.ocr_show_overlay = true;
-                    self.toast = Some((format!("OCR: {count} baris ditemukan"), Instant::now()));
+                    self.toast = Some((
+                        format!("OCR: {count} {}", t.ocr_found_suffix),
+                        Instant::now(),
+                    ));
                 }
                 Err(e) => {
-                    self.toast = Some((format!("OCR gagal: {e}"), Instant::now()));
+                    self.toast = Some((format!("{} {e}", t.ocr_failed_prefix), Instant::now()));
                 }
             }
         }
 
         while let Ok(picked) = self.folder_pick_rx.try_recv() {
+            let t = self.settings.language.strings();
             self.folder_pick_busy = false;
             if let Some(dir) = picked {
                 self.settings.record_output_dir = dir.display().to_string();
                 self.toast = Some((
-                    format!("Folder rekaman diatur ke {}", dir.display()),
+                    format!("{} {}", t.toast_folder_set_prefix, dir.display()),
                     Instant::now(),
                 ));
             }
         }
 
         while let Ok(res) = self.rec_done_rx.try_recv() {
+            let t = self.settings.language.strings();
             self.rec_saving = false;
             match res {
                 Ok((path, dur)) if !path.as_os_str().is_empty() && path.is_file() => {
@@ -754,23 +776,23 @@ impl ScreenXApp {
                         .unwrap_or_else(|| "Videos\\ScreenX".to_string());
                     self.toast = Some((
                         format!(
-                            "Tersimpan ({:.0} dtk): {} di {}",
+                            "{} ({:.0} {}): {} {} {}",
+                            t.toast_rec_saved_prefix,
                             dur.as_secs_f32(),
+                            t.toast_rec_saved_sec,
                             file_name,
+                            t.toast_rec_saved_in,
                             folder_name
                         ),
                         Instant::now(),
                     ));
                 }
                 Ok(_) => {
-                    self.toast = Some((
-                        "Gagal menyimpan rekaman MP4 — cek FFmpeg/log".to_string(),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((t.toast_rec_save_missing.to_string(), Instant::now()));
                 }
                 Err(err) => {
                     self.toast = Some((
-                        format!("Gagal menyimpan rekaman MP4: {err}"),
+                        format!("{} {err}", t.toast_rec_save_failed_prefix),
                         Instant::now(),
                     ));
                 }
@@ -787,10 +809,8 @@ impl ScreenXApp {
             return;
         }
         let Some(frame) = self.frames.latest() else {
-            self.toast = Some((
-                "Sambungkan perangkat terlebih dahulu untuk OCR".to_string(),
-                Instant::now(),
-            ));
+            let t = self.settings.language.strings();
+            self.toast = Some((t.ocr_connect_first.to_string(), Instant::now()));
             return;
         };
         self.ocr_busy = true;
@@ -963,7 +983,8 @@ impl ScreenXApp {
 
     /// Minimalist Window Controls (Close, Maximize, Minimize — crisp vector glyphs, drawn right-to-left).
     fn draw_window_buttons(&mut self, ui: &mut Ui, ctx: &egui::Context, fg: Color32) {
-        let btns = [(2, "Tutup"), (1, "Maksimalkan"), (0, "Kecilkan")];
+        let t = self.settings.language.strings();
+        let btns = [(2, t.win_close), (1, t.win_maximize), (0, t.win_minimize)];
         for (act, tip) in btns {
             let is_close = act == 2;
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
@@ -1117,6 +1138,7 @@ impl ScreenXApp {
                         Stroke::new(1.0, palette.border_strong),
                     );
 
+                    let t = self.settings.language.strings();
                     if icon_tile_button(
                         ui,
                         UiIcon::Sliders,
@@ -1125,7 +1147,7 @@ impl ScreenXApp {
                         palette,
                         26.0,
                     )
-                    .on_hover_text("Pengaturan (Ctrl+,)")
+                    .on_hover_text(t.settings_tip)
                     .clicked()
                     {
                         self.drawer = if self.drawer == ActiveDrawer::Display {
@@ -1142,9 +1164,9 @@ impl ScreenXApp {
                     };
                     if icon_tile_button(ui, theme_icon, false, true, palette, 26.0)
                         .on_hover_text(if self.settings.dark_mode {
-                            "Tema Terang"
+                            t.theme_light_tip
                         } else {
-                            "Tema Gelap"
+                            t.theme_dark_tip
                         })
                         .clicked()
                     {
@@ -1158,9 +1180,10 @@ impl ScreenXApp {
 
     /// Ultra-clean, minimal macOS-style Home Screen body (strictly respects remaining rect beside drawer).
     fn draw_simple_connect_body(&mut self, ui: &mut Ui, palette: &MacPalette) {
+        let t = self.settings.language.strings();
         let body_rect = ui.available_rect_before_wrap();
         let card_w = 390.0_f32.min((body_rect.width() - 32.0).max(240.0));
-        let card_h = 246.0_f32.min((body_rect.height() - 40.0).max(200.0));
+        let card_h = 252.0_f32.min((body_rect.height() - 40.0).max(200.0));
         let center_rect = Rect::from_center_size(
             Pos2::new(body_rect.center().x, body_rect.center().y - 6.0),
             Vec2::new(card_w, card_h),
@@ -1180,7 +1203,7 @@ impl ScreenXApp {
                             ui.spinner();
                             ui.add_space(10.0);
                             ui.label(semibold(
-                                "Memasang driver USB...",
+                                t.installing_usb_driver,
                                 tokens::text::SECTION,
                                 palette.text_primary,
                             ));
@@ -1205,7 +1228,7 @@ impl ScreenXApp {
                             if ui
                                 .add(
                                     egui::Button::new(semibold(
-                                        "Batal",
+                                        t.cancel,
                                         tokens::text::CAPTION,
                                         palette.danger,
                                     ))
@@ -1239,12 +1262,12 @@ impl ScreenXApp {
                             );
                             ui.add_space(10.0);
                             ui.label(semibold(
-                                "Hubungkan iPhone atau iPad",
+                                t.connect_title,
                                 tokens::text::TITLE,
                                 palette.text_primary,
                             ));
                             ui.label(
-                                RichText::new("Colok kabel USB untuk mulai mirroring.")
+                                RichText::new(t.connect_subtitle)
                                     .size(tokens::text::CAPTION)
                                     .color(palette.text_secondary),
                             );
@@ -1288,9 +1311,9 @@ impl ScreenXApp {
                                             ));
                                             ui.label(
                                                 RichText::new(if dev.needs_driver_install {
-                                                    "Perlu driver USB"
+                                                    t.needs_usb_driver
                                                 } else {
-                                                    "USB • Siap"
+                                                    t.usb_ready
                                                 })
                                                 .size(tokens::text::MICRO)
                                                 .color(palette.text_muted),
@@ -1304,7 +1327,7 @@ impl ScreenXApp {
                                                         if ui
                                                             .add(
                                                                 egui::Button::new(semibold(
-                                                                    "Instal Driver",
+                                                                    t.install_driver,
                                                                     tokens::text::CAPTION,
                                                                     Color32::WHITE,
                                                                 ))
@@ -1335,7 +1358,7 @@ impl ScreenXApp {
                                                 } else if ui
                                                     .add(
                                                         egui::Button::new(semibold(
-                                                            "Sambungkan",
+                                                            t.connect_btn,
                                                             tokens::text::CAPTION,
                                                             Color32::WHITE,
                                                         ))
@@ -1361,13 +1384,13 @@ impl ScreenXApp {
                         }
                     }
 
-                    // Clean subtle hairline + auto-connect toggle
+                    // Clean subtle hairline + auto-connect toggle + compact quick language selector
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(
                                 &mut self.auto_connect_usb,
-                                RichText::new("Sambungkan otomatis")
+                                RichText::new(t.auto_connect)
                                     .size(tokens::text::CAPTION)
                                     .color(palette.text_secondary),
                             )
@@ -1376,6 +1399,20 @@ impl ScreenXApp {
                         {
                             self.blocked_auto_udid = None;
                         }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::ComboBox::from_id_salt("home-language-select")
+                                .width(116.0)
+                                .selected_text(self.settings.language.native_name())
+                                .show_ui(ui, |ui| {
+                                    for option in crate::i18n::AppLanguage::ALL {
+                                        ui.selectable_value(
+                                            &mut self.settings.language,
+                                            option,
+                                            option.native_name(),
+                                        );
+                                    }
+                                });
+                        });
                     });
                 });
 
@@ -1494,6 +1531,7 @@ impl ScreenXApp {
                     );
 
                     ui.spacing_mut().item_spacing.x = 3.0;
+                    let t = self.settings.language.strings();
 
                     // Disconnect
                     if bar_icon_btn(
@@ -1503,7 +1541,7 @@ impl ScreenXApp {
                         Color32::from_rgb(239, 68, 68),
                         Some(Color32::from_rgb(248, 113, 113)),
                     )
-                    .on_hover_text("Putuskan koneksi")
+                    .on_hover_text(t.disconnect_tip)
                     .clicked()
                     {
                         self.disconnect_session();
@@ -1517,7 +1555,7 @@ impl ScreenXApp {
                         Color32::from_rgb(59, 130, 246),
                         None,
                     )
-                    .on_hover_text("Pengaturan (Ctrl+,)");
+                    .on_hover_text(t.settings_tip);
                     if self.vcam.is_some() {
                         ui.painter().circle_filled(
                             Pos2::new(
@@ -1544,7 +1582,7 @@ impl ScreenXApp {
                         Color32::from_rgb(59, 130, 246),
                         None,
                     )
-                    .on_hover_text("Layar Penuh (F11)")
+                    .on_hover_text(t.fullscreen_tip)
                     .clicked()
                     {
                         self.toggle_fullscreen(ctx);
@@ -1559,7 +1597,8 @@ impl ScreenXApp {
                         None,
                     )
                     .on_hover_text(format!(
-                        "Putar layar 90° ({}°)",
+                        "{} ({}°)",
+                        t.rotate_tip_prefix,
                         self.settings.rotation.degrees()
                     ))
                     .clicked()
@@ -1580,7 +1619,7 @@ impl ScreenXApp {
                         Color32::from_rgb(245, 158, 11),
                         None,
                     )
-                    .on_hover_text("Bisukan / Nyalakan audio")
+                    .on_hover_text(t.mute_toggle_tip)
                     .clicked()
                     {
                         self.settings.audio_muted = !self.settings.audio_muted;
@@ -1599,7 +1638,7 @@ impl ScreenXApp {
                                     .min_size(Vec2::new(54.0, 22.0)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Hentikan rekaman (Ctrl+R)")
+                            .on_hover_text(t.stop_record_tip)
                             .clicked()
                         {
                             self.toggle_recording();
@@ -1611,7 +1650,7 @@ impl ScreenXApp {
                         Color32::from_rgb(220, 38, 38),
                         Some(Color32::from_rgb(248, 113, 113)),
                     )
-                    .on_hover_text("Rekam MP4 (Ctrl+R)")
+                    .on_hover_text(t.start_record_tip)
                     .clicked()
                     {
                         self.toggle_recording();
@@ -1771,8 +1810,11 @@ impl ScreenXApp {
                             };
                             ui.painter().rect_filled(r, CornerRadius::same(4), fill);
                             if resp.clicked() && ocr::copy_to_clipboard(&line.text).is_ok() {
-                                self.toast =
-                                    Some((format!("Disalin: {}", line.text), Instant::now()));
+                                let t = self.settings.language.strings();
+                                self.toast = Some((
+                                    format!("{} {}", t.ocr_copied_prefix, line.text),
+                                    Instant::now(),
+                                ));
                             }
                         }
                     }
@@ -1796,8 +1838,9 @@ impl ScreenXApp {
                             .color(Color32::from_gray(225)),
                     );
                     ui.add_space(4.0);
+                    let t = self.settings.language.strings();
                     ui.label(
-                        RichText::new("Pastikan layar perangkat tidak terkunci")
+                        RichText::new(t.ensure_unlocked)
                             .size(tokens::text::CAPTION)
                             .color(Color32::from_gray(135)),
                     );
@@ -1805,7 +1848,7 @@ impl ScreenXApp {
                     if ui
                         .add(
                             egui::Button::new(semibold(
-                                "Batal",
+                                t.cancel,
                                 11.5,
                                 Color32::from_rgb(252, 165, 165),
                             ))
@@ -1825,12 +1868,9 @@ impl ScreenXApp {
     }
 }
 
-impl eframe::App for ScreenXApp {
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [5.0 / 255.0, 7.0 / 255.0, 10.0 / 255.0, 1.0]
-    }
-
-    fn on_exit(&mut self) {
+#[cfg(windows)]
+impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
+    fn on_close(&mut self) {
         if let Some(ref vs) = self.video_stage {
             vs.shutdown_nonblocking();
         }
@@ -1840,21 +1880,15 @@ impl eframe::App for ScreenXApp {
         let _ = self.backend.cmd_tx.send(BackendCommand::Disconnect);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, parent_hwnd: isize) {
         let ctx = ui.ctx().clone();
 
-        #[cfg(windows)]
-        if self.video_stage.is_none() {
-            if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(frame)
-                && let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw()
-            {
-                let parent_hwnd = win32.hwnd.get() as isize;
-                self.parent_hwnd = parent_hwnd;
-                self.video_stage = Some(VideoStageController::new(
-                    parent_hwnd,
-                    Arc::clone(&self.frames),
-                ));
-            }
+        if self.video_stage.is_none() && parent_hwnd != 0 {
+            self.parent_hwnd = parent_hwnd;
+            self.video_stage = Some(VideoStageController::new(
+                parent_hwnd,
+                Arc::clone(&self.frames),
+            ));
         }
 
         if let Some(ref mut vs) = self.video_stage {
@@ -1914,7 +1948,7 @@ impl eframe::App for ScreenXApp {
         if !self.effects_applied || self.effects_dirty {
             let first_init = !self.effects_applied;
             window_fx::apply_window_effects(
-                frame,
+                self.parent_hwnd,
                 self.settings.glass_style,
                 self.settings.dark_mode,
                 self.is_maximized || self.is_fullscreen,
@@ -2051,6 +2085,7 @@ impl eframe::App for ScreenXApp {
                                 draw_ocr_drawer(
                                     ui,
                                     &palette,
+                                    self.settings.language,
                                     &self.ocr_result,
                                     self.ocr_busy,
                                     &mut self.ocr_show_overlay,
@@ -2103,15 +2138,16 @@ impl eframe::App for ScreenXApp {
                     self.drawer = ActiveDrawer::None;
                 }
                 if let Some(enabled) = auto_trim_changed {
+                    let t = self.settings.language.strings();
                     let _ = self
                         .backend
                         .cmd_tx
                         .send(BackendCommand::SetAutoTrimBars(enabled));
                     self.last_fitted_video_dims = None;
                     let msg = if enabled {
-                        "Auto-rapikan bingkai hitam aktif"
+                        t.toast_auto_trim_on
                     } else {
-                        "Kanvas HDMI utuh aktif"
+                        t.toast_auto_trim_off
                     };
                     self.toast = Some((msg.to_string(), Instant::now()));
                 }
@@ -2122,11 +2158,9 @@ impl eframe::App for ScreenXApp {
                     self.pick_recordings_folder();
                 }
                 if reset_recording_dir {
+                    let t = self.settings.language.strings();
                     self.settings.record_output_dir.clear();
-                    self.toast = Some((
-                        "Folder rekaman dikembalikan ke Videos\\ScreenX".to_string(),
-                        Instant::now(),
-                    ));
+                    self.toast = Some((t.toast_folder_reset.to_string(), Instant::now()));
                 }
                 if self.settings != self.last_saved_settings {
                     self.settings.save();
@@ -2139,11 +2173,15 @@ impl eframe::App for ScreenXApp {
                     self.trigger_ocr();
                 }
                 if restart_airplay {
+                    let t = self.settings.language.strings();
                     let _ = self.backend.cmd_tx.send(BackendCommand::RestartAirPlay(
                         self.settings.airplay_name.clone(),
                     ));
                     self.toast = Some((
-                        format!("Nama AirPlay diubah ke '{}'", self.settings.airplay_name),
+                        format!(
+                            "{} '{}'",
+                            t.toast_airplay_renamed_prefix, self.settings.airplay_name
+                        ),
                         Instant::now(),
                     ));
                 }
@@ -2714,5 +2752,23 @@ mod tests {
         );
         assert!(pos.x >= work.left() && pos.x + 1400.0 <= work.right() + 0.1);
         assert!(pos.y >= work.top() && pos.y + 680.0 <= work.bottom() + 0.1);
+    }
+
+    #[test]
+    fn test_i18n_defaults_to_english_and_all_languages_complete() {
+        use crate::i18n::AppLanguage;
+        let def = DisplaySettings::default();
+        assert_eq!(def.language, AppLanguage::English);
+        assert_eq!(def.language.strings().connect_btn, "Connect");
+        assert_eq!(def.language.strings().settings_title, "Settings");
+
+        for lang in AppLanguage::ALL {
+            let s = lang.strings();
+            assert!(!lang.native_name().is_empty());
+            assert!(!s.connect_btn.is_empty());
+            assert!(!s.settings_title.is_empty());
+            assert!(!s.ocr_title.is_empty());
+            assert!(!s.language.is_empty());
+        }
     }
 }

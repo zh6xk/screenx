@@ -153,6 +153,34 @@ if (Test-Path $VcamInBin) {
     Write-Host "    (screenx_vcam.dll not present in $BinDir; skipped cleanly)" -ForegroundColor DarkGray
 }
 
+# Ensure official LGPL-2.1 FFmpeg 7.1.5 shared decoder DLLs are staged for standalone zero-delay installs
+$FfmpegLgplDir = Join-Path $RepoRoot "third_party\ffmpeg-lgpl"
+$NeededDlls = @("avcodec-61.dll", "avutil-59.dll", "swresample-5.dll")
+$MissingDll = $NeededDlls | Where-Object { -not (Test-Path (Join-Path $FfmpegLgplDir $_)) }
+if ($MissingDll) {
+    Write-Host "==> Downloading official BtbN FFmpeg 7.1.5 LGPL-2.1 shared DLLs..." -ForegroundColor Cyan
+    $ffUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-win64-lgpl-shared-7.1.zip"
+    $ffExpectedSha = "0F376F96FB38554CCEFB1B2AE9C7C6A7B351F0E60A372B38262C320E8392C5D0"
+    $tmpZip = Join-Path $env:TEMP "screenx-ffmpeg-7.1.5-lgpl.zip"
+    $tmpExt = Join-Path $env:TEMP "screenx-ffmpeg-7.1.5-lgpl-ext"
+    Invoke-WebRequest -Uri $ffUrl -OutFile $tmpZip -UseBasicParsing
+    $actualSha = (Get-FileHash -Path $tmpZip -Algorithm SHA256).Hash
+    if ($actualSha -ne $ffExpectedSha) {
+        throw "FFmpeg LGPL archive SHA-256 mismatch! Expected $ffExpectedSha, got $actualSha"
+    }
+    if (Test-Path $tmpExt) { Remove-Item -Recurse -Force $tmpExt }
+    Expand-Archive -Path $tmpZip -DestinationPath $tmpExt -Force
+    $innerRoot = (Get-ChildItem $tmpExt -Directory | Select-Object -First 1).FullName
+    New-Item -ItemType Directory -Force -Path $FfmpegLgplDir | Out-Null
+    foreach ($dll in $NeededDlls) {
+        Copy-Item -Force (Join-Path $innerRoot "bin\$dll") (Join-Path $FfmpegLgplDir $dll)
+    }
+    Copy-Item -Force (Join-Path $innerRoot "LICENSE.txt") (Join-Path $FfmpegLgplDir "FFMPEG-LICENSE.txt")
+    Remove-Item -Recurse -Force $tmpExt -ErrorAction SilentlyContinue
+    Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+    Write-Host "    + Official LGPL-2.1 avcodec-61 / avutil-59 / swresample-5 staged." -ForegroundColor DarkGray
+}
+
 # Ensure dist/ exists
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 

@@ -2,7 +2,7 @@
 ; Build via: .\scripts\build-installer.ps1  (or: ISCC.exe installer\ScreenX.iss)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.3"
+  #define MyAppVersion "0.0.4"
 #endif
 
 #ifndef BinDir
@@ -80,6 +80,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#BinDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; Signed libusb-win32 runtime DLL (also embedded in binary as fallback)
 Source: "..\assets\libusb0\amd64\libusb0.dll"; DestDir: "{app}"; Flags: ignoreversion
+; Official LGPL-2.1 FFmpeg 7.1 shared decoder runtime (standalone zero-delay 4:4:4 H.264/HEVC on clean PCs)
+Source: "..\third_party\ffmpeg-lgpl\avutil-59.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg-lgpl\swresample-5.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg-lgpl\avcodec-61.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg-lgpl\FFMPEG-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Optional pure-Rust DirectShow Virtual Camera & Virtual Audio filter (OBS / Discord)
 Source: "{#BinDir}\screenx_vcam.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; App icon, license, and documentation

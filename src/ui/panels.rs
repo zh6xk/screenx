@@ -2,6 +2,7 @@ use std::time::Instant;
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2};
 
+use crate::i18n::AppLanguage;
 use crate::ocr;
 use crate::state::{
     DisplaySettings, HwDecoderMode, OcrResult, RecordMicMode, VSyncMode, VideoColorSpace,
@@ -32,11 +33,12 @@ pub struct SettingsActions {
     pub close: bool,
 }
 
-/// Panel WinRT OCR untuk menyalin teks langsung dari layar iPhone / iPad.
+/// WinRT OCR panel for copying text directly from the mirrored iPhone / iPad screen.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_ocr_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
+    lang: AppLanguage,
     ocr_result: &Option<OcrResult>,
     ocr_busy: bool,
     show_overlay: &mut bool,
@@ -45,7 +47,8 @@ pub fn draw_ocr_drawer(
     on_close: &mut bool,
     toast: &mut Option<(String, Instant)>,
 ) {
-    drawer_header(ui, palette, "Salin Teks (OCR)", "", show_close, on_close);
+    let t = lang.strings();
+    drawer_header(ui, palette, t.ocr_title, "", show_close, on_close);
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -55,14 +58,14 @@ pub fn draw_ocr_drawer(
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
-                            RichText::new("Memindai layar...")
+                            RichText::new(t.ocr_scanning)
                                 .size(tokens::text::BODY)
                                 .color(palette.text_secondary),
                         );
                     });
                 } else if ink_pill_button(
                     ui,
-                    "Pindai Layar (Ctrl+Shift+O)",
+                    t.ocr_scan_btn,
                     palette,
                     Vec2::new(ui.available_width(), 32.0),
                 )
@@ -72,14 +75,14 @@ pub fn draw_ocr_drawer(
                 }
 
                 ui.add_space(tokens::space::XS);
-                ui.checkbox(show_overlay, "Sorot kotak teks di layar");
+                ui.checkbox(show_overlay, t.ocr_highlight);
             });
 
             ui.add_space(tokens::space::SM);
 
             let Some(res) = ocr_result else {
                 ui.label(
-                    RichText::new("Klik Pindai Layar untuk mendeteksi teks dari perangkat.")
+                    RichText::new(t.ocr_empty_hint)
                         .size(tokens::text::CAPTION)
                         .color(palette.text_muted),
                 );
@@ -89,8 +92,9 @@ pub fn draw_ocr_drawer(
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "{} baris • {} • {} ms",
+                        "{} {} • {} • {} ms",
                         res.lines.len(),
+                        t.ocr_lines_unit,
                         res.language,
                         res.duration_ms
                     ))
@@ -102,7 +106,7 @@ pub fn draw_ocr_drawer(
                         && ui
                             .add(
                                 egui::Button::new(semibold(
-                                    "Salin Semua",
+                                    t.ocr_copy_all,
                                     tokens::text::CAPTION,
                                     palette.accent,
                                 ))
@@ -115,7 +119,7 @@ pub fn draw_ocr_drawer(
                             .clicked()
                         && ocr::copy_to_clipboard(&res.full_text).is_ok()
                     {
-                        *toast = Some(("Semua teks OCR berhasil disalin".into(), Instant::now()));
+                        *toast = Some((t.ocr_copied_all.into(), Instant::now()));
                     }
                 });
             });
@@ -124,7 +128,7 @@ pub fn draw_ocr_drawer(
 
             if res.lines.is_empty() {
                 ui.label(
-                    RichText::new("Tidak ada teks yang terdeteksi.")
+                    RichText::new(t.ocr_no_text)
                         .size(tokens::text::CAPTION)
                         .color(palette.text_muted),
                 );
@@ -151,7 +155,7 @@ pub fn draw_ocr_drawer(
                                 if ui
                                     .add(
                                         egui::Button::new(semibold(
-                                            "Salin",
+                                            t.ocr_copy,
                                             tokens::text::MICRO,
                                             palette.text_primary,
                                         ))
@@ -165,7 +169,7 @@ pub fn draw_ocr_drawer(
                                     && ocr::copy_to_clipboard(&line.text).is_ok()
                                 {
                                     *toast = Some((
-                                        format!("Disalin: {}", line.text),
+                                        format!("{} {}", t.ocr_copied_prefix, line.text),
                                         Instant::now(),
                                     ));
                                 }
@@ -188,7 +192,8 @@ fn left_field_label(ui: &mut Ui, width: f32, height: f32, text: &str, color: Col
     );
 }
 
-/// Panel Pengaturan minimalis gaya macOS (Video, Tampilan, Audio & Rekaman).
+/// Minimalist macOS-style Settings inspector (Video, Appearance & Language, Audio & Recording).
+#[allow(clippy::too_many_arguments)]
 pub fn draw_display_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
@@ -200,11 +205,13 @@ pub fn draw_display_drawer(
     show_close: bool,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
+    let lang = settings.language;
+    let t = lang.strings();
 
     drawer_header(
         ui,
         palette,
-        "Pengaturan",
+        t.settings_title,
         "",
         show_close,
         &mut actions.close,
@@ -214,13 +221,13 @@ pub fn draw_display_drawer(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             // 1. VIDEO
-            section_card(ui, palette, Some("VIDEO"), |ui| {
+            section_card(ui, palette, Some(t.section_video), |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 let label_w = 88.0;
                 let combo_w = (ui.available_width() - label_w - 8.0).max(115.0);
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, "Render Engine", palette.text_secondary);
+                    left_field_label(ui, label_w, 22.0, t.render_engine, palette.text_secondary);
                     egui::ComboBox::from_id_salt("video-render-engine")
                         .width(combo_w)
                         .selected_text(settings.render_engine.label())
@@ -232,7 +239,7 @@ pub fn draw_display_drawer(
                 });
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, "VSync", palette.text_secondary);
+                    left_field_label(ui, label_w, 22.0, t.vsync, palette.text_secondary);
                     egui::ComboBox::from_id_salt("video-vsync-mode")
                         .width(combo_w)
                         .selected_text(settings.vsync_mode.label())
@@ -244,7 +251,7 @@ pub fn draw_display_drawer(
                 });
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, "Decoder", palette.text_secondary);
+                    left_field_label(ui, label_w, 22.0, t.decoder, palette.text_secondary);
                     egui::ComboBox::from_id_salt("video-hw-decoder")
                         .width(combo_w)
                         .selected_text(settings.hw_decoder.label())
@@ -256,7 +263,7 @@ pub fn draw_display_drawer(
                 });
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 24.0, "Color Space", palette.text_secondary);
+                    left_field_label(ui, label_w, 24.0, t.color_space, palette.text_secondary);
                     let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
                     for cs in VideoColorSpace::ALL {
@@ -269,12 +276,9 @@ pub fn draw_display_drawer(
                 });
 
                 ui.add_space(1.0);
-                ui.checkbox(&mut settings.anti_aliasing, "Anti-Aliasing");
+                ui.checkbox(&mut settings.anti_aliasing, t.anti_aliasing);
                 if ui
-                    .checkbox(
-                        &mut settings.dock_auto_trim_bars,
-                        "Rapikan bingkai hitam otomatis",
-                    )
+                    .checkbox(&mut settings.dock_auto_trim_bars, t.auto_trim_bars)
                     .changed()
                 {
                     actions.auto_trim_changed = Some(settings.dock_auto_trim_bars);
@@ -283,20 +287,22 @@ pub fn draw_display_drawer(
 
             ui.add_space(6.0);
 
-            // 2. TAMPILAN
-            section_card(ui, palette, Some("TAMPILAN"), |ui| {
+            // 2. APPEARANCE & LANGUAGE
+            section_card(ui, palette, Some(t.section_appearance), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
 
                 ui.horizontal(|ui| {
                     let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if segment_button(ui, "Gelap", settings.dark_mode, palette, half_w).clicked()
+                    if segment_button(ui, t.theme_dark, settings.dark_mode, palette, half_w)
+                        .clicked()
                         && !settings.dark_mode
                     {
                         settings.dark_mode = true;
                         actions.effects_dirty = true;
                     }
-                    if segment_button(ui, "Terang", !settings.dark_mode, palette, half_w).clicked()
+                    if segment_button(ui, t.theme_light, !settings.dark_mode, palette, half_w)
+                        .clicked()
                         && settings.dark_mode
                     {
                         settings.dark_mode = false;
@@ -304,18 +310,36 @@ pub fn draw_display_drawer(
                     }
                 });
 
-                ui.checkbox(&mut settings.show_stream_info, "Info layar (FPS & Bitrate)");
-                ui.checkbox(&mut settings.always_on_top, "Selalu di atas (Always on Top)");
+                let label_w = 88.0;
+                let combo_w = (ui.available_width() - label_w - 8.0).max(115.0);
+                ui.horizontal(|ui| {
+                    left_field_label(ui, label_w, 22.0, t.language, palette.text_secondary);
+                    egui::ComboBox::from_id_salt("app-language-select")
+                        .width(combo_w)
+                        .selected_text(settings.language.native_name())
+                        .show_ui(ui, |ui| {
+                            for option in AppLanguage::ALL {
+                                ui.selectable_value(
+                                    &mut settings.language,
+                                    option,
+                                    option.native_name(),
+                                );
+                            }
+                        });
+                });
+
+                ui.checkbox(&mut settings.show_stream_info, t.show_stream_info);
+                ui.checkbox(&mut settings.always_on_top, t.always_on_top);
             });
 
             ui.add_space(6.0);
 
-            // 3. AUDIO & REKAMAN
-            section_card(ui, palette, Some("AUDIO & REKAMAN"), |ui| {
+            // 3. AUDIO & RECORDING
+            section_card(ui, palette, Some(t.section_audio_recording), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
 
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut settings.audio_muted, "Bisukan audio");
+                    ui.checkbox(&mut settings.audio_muted, t.mute_audio);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(semibold(
                             format!("{:.0}%", settings.audio_volume * 100.0),
@@ -342,12 +366,12 @@ pub fn draw_display_drawer(
                     ] {
                         if segment_button(
                             ui,
-                            mode.short_label(),
+                            lang.mic_short_label(mode),
                             settings.record_mic_mode == mode,
                             palette,
                             third_w,
                         )
-                        .on_hover_text(mode.label())
+                        .on_hover_text(lang.mic_label(mode))
                         .clicked()
                         {
                             settings.record_mic_mode = mode;
@@ -374,7 +398,7 @@ pub fn draw_display_drawer(
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Folder rekaman")
+                        RichText::new(t.recording_folder)
                             .size(tokens::text::MICRO)
                             .color(palette.text_muted),
                     );
@@ -383,14 +407,14 @@ pub fn draw_display_drawer(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Reset")
+                                        RichText::new(t.reset)
                                             .size(tokens::text::MICRO)
                                             .color(palette.accent),
                                     )
                                     .frame(false),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text("Kembalikan ke folder bawaan (Videos\\ScreenX)")
+                                .on_hover_text(t.reset_folder_tip)
                                 .clicked()
                             {
                                 actions.reset_recording_dir = true;
@@ -414,7 +438,7 @@ pub fn draw_display_drawer(
                     if ui
                         .add(
                             egui::Button::new(semibold(
-                                "Pilih Folder...",
+                                t.choose_folder,
                                 tokens::text::CAPTION,
                                 palette.text_primary,
                             ))
@@ -424,7 +448,7 @@ pub fn draw_display_drawer(
                             .min_size(Vec2::new(half_w, 26.0)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Pilih folder tujuan penyimpanan video MP4")
+                        .on_hover_text(t.choose_folder_tip)
                         .clicked()
                     {
                         actions.pick_recording_dir = true;
@@ -432,7 +456,7 @@ pub fn draw_display_drawer(
                     if ui
                         .add(
                             egui::Button::new(semibold(
-                                "Buka Folder",
+                                t.open_folder,
                                 tokens::text::CAPTION,
                                 palette.text_primary,
                             ))
@@ -459,14 +483,14 @@ pub fn draw_display_drawer(
                             palette.success,
                             Stroke::new(1.0, palette.success),
                             Color32::WHITE,
-                            "Virtual Cam: ON",
+                            t.vcam_on,
                         )
                     } else {
                         (
                             palette.control_bg,
                             Stroke::new(1.0, palette.border),
                             palette.text_primary,
-                            "Virtual Cam",
+                            t.vcam_off,
                         )
                     };
                     if ui
@@ -478,7 +502,7 @@ pub fn draw_display_drawer(
                                 .min_size(Vec2::new(half_w, 26.0)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Virtual Camera untuk OBS/Discord (Ctrl+Shift+V)")
+                        .on_hover_text(t.vcam_tip)
                         .clicked()
                     {
                         actions.toggle_vcam = true;
@@ -488,7 +512,7 @@ pub fn draw_display_drawer(
                         .add_enabled(
                             has_video,
                             egui::Button::new(semibold(
-                                "Salin Teks (OCR)",
+                                t.copy_text_ocr,
                                 tokens::text::CAPTION,
                                 if has_video {
                                     palette.text_primary
@@ -501,7 +525,7 @@ pub fn draw_display_drawer(
                             .corner_radius(CornerRadius::same(tokens::radius::MD))
                             .min_size(Vec2::new(half_w, 26.0)),
                         )
-                        .on_hover_text("Pindai teks dari layar (Ctrl+Shift+O)");
+                        .on_hover_text(t.ocr_tip);
                     if ocr_btn.clicked() {
                         actions.run_ocr = true;
                     }
@@ -512,7 +536,7 @@ pub fn draw_display_drawer(
 
             // Compact collapsible AirPlay receiver name (unobtrusive)
             egui::CollapsingHeader::new(
-                RichText::new("Wi-Fi AirPlay")
+                RichText::new(t.wifi_airplay)
                     .size(tokens::text::CAPTION)
                     .color(palette.text_muted),
             )
@@ -527,7 +551,7 @@ pub fn draw_display_drawer(
                     if ui
                         .add(
                             egui::Button::new(semibold(
-                                "Simpan",
+                                t.save,
                                 tokens::text::CAPTION,
                                 Color32::WHITE,
                             ))

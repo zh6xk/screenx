@@ -126,6 +126,13 @@ fn candidate_dll_dirs() -> Vec<PathBuf> {
         && let Some(p) = exe.parent()
     {
         dirs.push(p.to_path_buf());
+        // Local dev tree fallback when running from target/release or target/debug
+        if let Some(root) = p.parent().and_then(|d| d.parent()) {
+            let local_lgpl = root.join("third_party").join("ffmpeg-lgpl");
+            if local_lgpl.is_dir() && !dirs.contains(&local_lgpl) {
+                dirs.push(local_lgpl);
+            }
+        }
     }
     dirs.push(PathBuf::from(r"C:\Program Files\douwan"));
     if let Some(path_os) = std::env::var_os("PATH") {
@@ -149,16 +156,17 @@ fn candidate_dll_dirs() -> Vec<PathBuf> {
 }
 
 fn try_load_from_dir(dir: &Path) -> Option<AvCodecApi> {
-    const PAIRS: &[(&str, &str)] = &[
-        ("avutil-59.dll", "avcodec-61.dll"),
-        ("avutil-60.dll", "avcodec-62.dll"),
-        ("avutil-61.dll", "avcodec-63.dll"),
-        ("avutil-58.dll", "avcodec-60.dll"),
-        ("avutil-57.dll", "avcodec-59.dll"),
+    const PAIRS: &[(&str, &str, &str)] = &[
+        ("avutil-59.dll", "swresample-5.dll", "avcodec-61.dll"),
+        ("avutil-60.dll", "swresample-6.dll", "avcodec-62.dll"),
+        ("avutil-61.dll", "swresample-7.dll", "avcodec-63.dll"),
+        ("avutil-58.dll", "swresample-4.dll", "avcodec-60.dll"),
+        ("avutil-57.dll", "swresample-4.dll", "avcodec-59.dll"),
     ];
 
-    for &(avu_name, avc_name) in PAIRS {
+    for &(avu_name, swr_name, avc_name) in PAIRS {
         let avu_path = dir.join(avu_name);
+        let swr_path = dir.join(swr_name);
         let avc_path = dir.join(avc_name);
         if !avu_path.is_file() || !avc_path.is_file() {
             continue;
@@ -166,6 +174,9 @@ fn try_load_from_dir(dir: &Path) -> Option<AvCodecApi> {
         #[cfg(windows)]
         {
             preload_dll_with_altered_path(&avu_path);
+            if swr_path.is_file() {
+                preload_dll_with_altered_path(&swr_path);
+            }
             preload_dll_with_altered_path(&avc_path);
         }
         let Ok(avu) = (unsafe { libloading::Library::new(&avu_path) }) else {

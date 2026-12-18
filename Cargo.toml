@@ -1,6 +1,6 @@
 [package]
 name = "screenx"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "Fast, ultra-lightweight native Rust iOS & iPadOS Pure USB Dock Connector screen mirroring for Windows 10 & 11"
 license = "MIT"
@@ -8,12 +8,8 @@ repository = "https://github.com/zh6xk/screenx"
 homepage = "https://github.com/zh6xk/screenx"
 
 [dependencies]
-# Native GUI & GPU rendering (zero bundled fonts/WebView; uses native Windows Segoe UI)
-eframe = { version = "0.38", default-features = false, features = ["wgpu"] }
+# Native GUI core (Pure Rust Win32 + Direct3D 11 host; zero eframe/wgpu/OpenGL/WebView/bundled fonts)
 egui = { version = "0.38", default-features = false }
-window-vibrancy = "0.8"
-raw-window-handle = "0.6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff"] }
 
 # Lean async runtime & networking (only required modules)
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
@@ -22,8 +18,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1.10"
 
-# iOS USB communication (usbmuxd, lockdown, CoreDevice, DDI mounter, AMFI, screenshotr, WDA)
-idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "pair", "heartbeat", "syslog_relay", "remote_pairing", "rsd", "core_device", "core_device_proxy", "display_stream", "screenshotr", "springboardservices", "tunnel_tcp_stack", "wda", "mobile_image_mounter", "amfi", "tss"] }
+# iOS USB communication (only active Pure Dock Connector & pairing modules)
+idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "pair", "heartbeat", "syslog_relay", "remote_pairing", "springboardservices"] }
 
 # AirPlay mDNS announcement & crypto
 mdns-sd = "0.23"
@@ -41,8 +37,7 @@ rand = "0.9"
 hex = "0.4"
 base64 = "0.22"
 
-# Video decoding (bundled OpenH264) & audio playback (WASAPI via cpal)
-openh264 = "0.9"
+# Audio playback (WASAPI via cpal)
 cpal = "0.18"
 
 # Clipboard & utilities
@@ -68,14 +63,19 @@ windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
-    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

@@ -2,44 +2,45 @@
 
 **Fast, ultra-lightweight native Rust iPhone & iPad USB Dock Connector screen mirroring for Windows 10 & 11.**
 
-No Electron. No WebView2. Pure native Rust, Direct3D 11 Flip Model rendering, and 48 kHz lossless audio.
+No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3D 11 Flip Model rendering, bundled LGPL-2.1 in-process video decoding, and 48 kHz lossless audio.
 
 ---
 
-## Features (v0.0.3)
+## Features (v0.0.4)
 
-- **Pure USB Dock Connector Mirroring**:
-  - Plug-and-play wired mirroring for iOS & iPadOS over Apple's native USB Dock Connector protocol (`APValeria` USB CDC-NCM DirectLink + legacy `0xFF/0x2A` support) with zero purple Developer Mode indicator.
-  - Built-in zero-reboot `libusb-win32` Composite Parent driver setup — no manual driver hunting required.
-- **Direct3D 11 Flip Model + Native Hardware VSync**:
-  - Dedicated child-HWND **Direct3D 11** Flip Model renderer with DWM VBlank PLL pacing, MMCSS multimedia thread scheduling, and HLSL 5.0 Catmull-Rom bicubic scaling.
-  - Hardware-accelerated in-process video decoding (`D3D11VA` / `avcodec`) with zero-copy GPU texture uploads, plus selectable `D3D11` / `D3D9` / `OpenGL` engines and `BT.601` / `BT.709` color space switching.
-- **Zero Black Bars & Clean Desktop UI**:
-  - Adaptive device-aspect window sizing automatically matches portrait, landscape, and rotated iPhone/iPad ratios with zero pillarbox or letterbox bars.
-  - Minimal macOS-inspired Dark & Light interface with stream telemetry (FPS/bitrate) hidden by default and toggleable in Settings.
-- **48 kHz Lossless Stereo Audio**:
-  - Native Windows **WASAPI** (`cpal`) playback at 48 kHz stereo with live volume and mute controls.
-- **MP4 Screen Recording (`Ctrl+R`)**:
-  - Record mirrored video and audio directly to `%USERPROFILE%\Videos\ScreenX` in playable `.mp4` format (H.264 + AAC) with selectable iPhone audio or microphone input.
-- **Built-in Utilities**:
-  - **Screen OCR (`Ctrl+Shift+O`)**: Native Windows WinRT `OcrEngine` text detection & one-click copy directly from the mirrored screen.
-  - **Virtual Camera & Virtual Audio (`Ctrl+Shift+V`)**: Lightweight DirectShow bridge (`ScreenX Virtual Camera` & `ScreenX Virtual Audio`) for OBS Studio and Discord.
+- **Pure Rust Win32 + Direct3D 11 Architecture**:
+  - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL driver overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
+  - Dedicated child-HWND **Direct3D 11 Flip Model** triple-buffered video renderer with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom bicubic scaling.
+- **Standalone Zero-Delay Mirroring on Clean PCs**:
+  - Bundles official **FFmpeg 7.1.5 LGPL-2.1** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) so fresh Windows 10/11 PCs get full zero-copy 3-thread 60fps native decoding right out of the box — no third-party mirroring software required.
+  - Built-in zero-reboot `libusb-win32` Composite Parent driver setup with clean public-DER certificate installation — works on fresh PCs without iTunes or 3uTools.
+- **Multi-Language UI (English Default)**:
+  - Launches in **English** by default with instant 1-click switching to **Bahasa Indonesia**, **Español**, **Français**, **Deutsch**, **Português**, and **Tiếng Việt** from the Home card or **Settings → Appearance → Language**.
+- **Zero Black Bars & Long-Session Stability**:
+  - Adaptive aspect-ratio window sizing matches portrait, landscape, and rotated iPhone/iPad screens with zero black bars.
+  - Self-healing USB heartbeat, 20-second lockdown keep-alive, 8-URB ring recovery, Windows keep-awake, and automatic mid-session reconnect keep streams running for hours without drops.
+- **Zero-Delay MP4 Recording (`Ctrl+R`) & Custom Output Folder**:
+  - Zero-copy planar YUV recording pipeline (`h264_nvenc` / `libx264` + AAC) adds 0 ms mirroring delay, with a native Explorer folder picker and one-click Open Folder in Settings.
+- **48 kHz Lossless Stereo Audio & Built-in Utilities**:
+  - Native Windows **WASAPI** (`cpal`) playback at 48 kHz stereo with live volume & mute controls.
+  - **Screen OCR (`Ctrl+Shift+O`)**: Native Windows WinRT `OcrEngine` text detection & one-click copy.
+  - **Virtual Camera & Virtual Audio (`Ctrl+Shift+V`)**: Pure Rust DirectShow bridge (`ScreenX Virtual Camera` & `ScreenX Virtual Audio`) for OBS Studio and Discord.
 
 ---
 
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.3-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
-2. Run the setup wizard (installs cleanly per-user or for all users with Start Menu shortcut and clean uninstaller).
-3. Launch **ScreenX** and connect your iPhone or iPad via USB.
+1. Download **`ScreenX-Setup-0.0.4-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
+3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
 ### Optional Prerequisites
-- **FFmpeg** (recommended for hardware/in-process HEVC decoding & MP4 screen recording):
+- **FFmpeg CLI** (optional — only needed if you want to use built-in MP4 screen recording; live mirroring already works out of the box with the bundled LGPL decoder DLLs):
   ```powershell
   winget install Gyan.FFmpeg
   ```
-- **USB Driver**: ScreenX automatically configures the signed `libusb-win32` USB driver on first device connection (no reboot required).
+- **USB Driver**: ScreenX automatically configures the signed `libusb-win32` USB driver on first device connection (no reboot, no iTunes required).
 
 ---
 
@@ -64,7 +65,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The compiled installer and its SHA-256 checksum are written to `dist\ScreenX-Setup-0.0.3-x64.exe`.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.4-x64.exe` with its `.sha256` checksum.
 
 ---
 
@@ -72,11 +73,12 @@ The compiled installer and its SHA-256 checksum are written to `dist\ScreenX-Set
 
 | Shortcut | Action |
 | --- | --- |
-| `Ctrl+R` | Start / stop MP4 screen recording (`Videos\ScreenX`) |
+| `Ctrl+R` | Start / stop MP4 screen recording |
 | `Ctrl+Shift+O` | Scan mirrored screen text with Windows OCR |
 | `Ctrl+Shift+V` | Toggle Virtual Camera & Virtual Audio (OBS / Discord) |
+| `Ctrl+,` | Toggle Settings inspector |
 | `F11` | Toggle fullscreen |
-| `Esc` | Exit fullscreen or close OCR overlay |
+| `Esc` | Exit fullscreen or close Settings / OCR panel |
 
 ---
 
@@ -84,4 +86,6 @@ The compiled installer and its SHA-256 checksum are written to `dist\ScreenX-Set
 
 ScreenX is open-source software licensed under the **[MIT License](LICENSE)**.
 
-> **Third-Party Notice**: Bundled `libusb-win32` driver binaries under `assets/libusb0/` are distributed under the GNU Lesser General Public License v2.1 (LGPL-2.1).
+> **Third-Party Notices**:
+> - Bundled `libusb-win32` driver binaries under `assets/libusb0/` are distributed under the GNU Lesser General Public License v2.1 (LGPL-2.1).
+> - Bundled FFmpeg 7.1.5 shared decoder libraries (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) are official BtbN LGPL-2.1 builds distributed under the GNU Lesser General Public License v2.1 (`FFMPEG-LICENSE.txt`).

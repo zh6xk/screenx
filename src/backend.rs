@@ -117,7 +117,7 @@ pub fn start_backend(
                 Err(e) => {
                     warn!("Failed to start Tokio runtime: {e}");
                     let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                        "Gagal memulai layanan backend: {e}"
+                        "Failed to start backend service: {e}"
                     )));
                     return;
                 }
@@ -204,7 +204,7 @@ async fn run_driver_install_flow(
         device_name: device_name.clone(),
     });
     let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-        "Menginstal driver USB otomatis ({device_name}) tanpa restart..."
+        "Installing USB driver automatically ({device_name})..."
     )));
     frames.request_repaint();
 
@@ -221,7 +221,7 @@ async fn run_driver_install_flow(
             info!("Auto-install driver USB berhasil untuk {device_name} (PID=0x{pid:04X})");
             let _ = event_tx.send(BackendEvent::DriverInstallFinished {
                 ok: true,
-                message: format!("Driver {device_name} terpasang otomatis! Menyambungkan..."),
+                message: format!("{device_name} driver installed automatically! Connecting..."),
             });
         }
         Ok(Err(e)) => {
@@ -234,7 +234,7 @@ async fn run_driver_install_flow(
         Err(e) => {
             let _ = event_tx.send(BackendEvent::DriverInstallFinished {
                 ok: false,
-                message: format!("Proses instalasi driver terhenti: {e}"),
+                message: format!("Driver installation interrupted: {e}"),
             });
         }
     }

@@ -4,8 +4,6 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
-use openh264::decoder::Decoder;
-use openh264::formats::YUVSource;
 use tracing::{debug, info};
 
 use crate::state::{
@@ -811,58 +809,329 @@ fn classify_dock_matte_luma(
     }
 }
 
-/// Zero-dependency native H.264 Annex-B decoder powered by bundled Cisco OpenH264.
+/// Zero-C++ native H.264 Annex-B fallback decoder powered by Windows Media Foundation
+/// (`CLSID_CMSH264DecoderMFT`, dynamically loaded from `mfplat.dll` only on fallback).
+#[cfg(windows)]
 pub struct H264Decoder {
-    decoder: Decoder,
+    _mfplat: libloading::Library,
+    fn_create_sample: unsafe extern "system" fn(*mut *mut std::ffi::c_void) -> i32,
+    fn_create_mem_buf: unsafe extern "system" fn(u32, *mut *mut std::ffi::c_void) -> i32,
+    mft: windows::Win32::Media::MediaFoundation::IMFTransform,
+    out_w: usize,
+    out_h: usize,
+    out_stride: usize,
+    out_buf_size: u32,
+    mft_provides_samples: bool,
     seq: u64,
     matte_trimmer: Option<DockMatteTrimmer>,
 }
 
+#[cfg(windows)]
+unsafe impl Send for H264Decoder {}
+
+#[cfg(windows)]
 impl H264Decoder {
     pub fn new() -> Result<Self> {
         Self::with_matte(None)
     }
 
     pub fn with_matte(matte_cfg: Option<Arc<DockMatteConfig>>) -> Result<Self> {
-        let decoder = Decoder::new().context("Failed to initialize OpenH264 decoder")?;
-        Ok(Self {
-            decoder,
-            seq: 0,
-            matte_trimmer: matte_cfg.map(DockMatteTrimmer::new),
-        })
+        use std::ffi::c_void;
+        use windows::Win32::Media::MediaFoundation::{
+            IMFMediaType, IMFTransform, MF_LOW_LATENCY, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+            MFMediaType_Video, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFVideoFormat_H264,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::core::{GUID, Interface};
+
+        const CLSID_CMS_H264_DECODER_MFT: GUID =
+            GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
+        const MF_VERSION_WIN7_PLUS: u32 = 0x0002_0070;
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+
+            let mfplat = libloading::Library::new("mfplat.dll")
+                .context("Gagal memuat mfplat.dll (Windows Media Foundation)")?;
+            type FnMfStartup = unsafe extern "system" fn(u32, u32) -> i32;
+            type FnMfCreateMediaType = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+            type FnMfCreateSample = unsafe extern "system" fn(*mut *mut c_void) -> i32;
+            type FnMfCreateMemBuf = unsafe extern "system" fn(u32, *mut *mut c_void) -> i32;
+
+            let fn_startup: FnMfStartup = *mfplat
+                .get(b"MFStartup\0")
+                .context("MFStartup missing in mfplat.dll")?;
+            let fn_create_mt: FnMfCreateMediaType = *mfplat
+                .get(b"MFCreateMediaType\0")
+                .context("MFCreateMediaType missing in mfplat.dll")?;
+            let fn_create_sample: FnMfCreateSample = *mfplat
+                .get(b"MFCreateSample\0")
+                .context("MFCreateSample missing in mfplat.dll")?;
+            let fn_create_mem_buf: FnMfCreateMemBuf = *mfplat
+                .get(b"MFCreateMemoryBuffer\0")
+                .context("MFCreateMemoryBuffer missing in mfplat.dll")?;
+
+            let hr_up = fn_startup(MF_VERSION_WIN7_PLUS, 0);
+            if hr_up < 0 {
+                anyhow::bail!("MFStartup gagal: 0x{:08X}", hr_up as u32);
+            }
+
+            let mft: IMFTransform =
+                CoCreateInstance(&CLSID_CMS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
+                    .context("CoCreateInstance(CMSH264DecoderMFT) gagal")?;
+
+            if let Ok(attrs) = mft.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+
+            let mut in_mt_raw: *mut c_void = std::ptr::null_mut();
+            let hr_mt = fn_create_mt(&mut in_mt_raw);
+            if hr_mt < 0 || in_mt_raw.is_null() {
+                anyhow::bail!("MFCreateMediaType gagal: 0x{:08X}", hr_mt as u32);
+            }
+            let in_mt = IMFMediaType::from_raw(in_mt_raw);
+            in_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .context("SetGUID(MF_MT_MAJOR_TYPE)")?;
+            in_mt
+                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                .context("SetGUID(MF_MT_SUBTYPE=H264)")?;
+            mft.SetInputType(0, &in_mt, 0)
+                .context("MFT SetInputType(H264) gagal")?;
+
+            let mut dec = Self {
+                _mfplat: mfplat,
+                fn_create_sample,
+                fn_create_mem_buf,
+                mft,
+                out_w: 0,
+                out_h: 0,
+                out_stride: 0,
+                out_buf_size: 0,
+                mft_provides_samples: false,
+                seq: 0,
+                matte_trimmer: matte_cfg.map(DockMatteTrimmer::new),
+            };
+            let _ = dec.configure_nv12_output();
+            let _ = dec
+                .mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = dec
+                .mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            Ok(dec)
+        }
     }
 
-    /// Decode an Annex-B H.264 NAL buffer directly into a zero-copy `egui::ColorImage` buffer.
-    pub fn decode_annex_b(&mut self, annex_b: &[u8]) -> Option<VideoFrame> {
-        match self.decoder.decode(annex_b) {
-            Ok(Some(yuv)) => {
-                let (w, h) = yuv.dimensions();
-                if w == 0 || h == 0 {
-                    return None;
+    fn configure_nv12_output(&mut self) -> Result<()> {
+        use windows::Win32::Media::MediaFoundation::{
+            MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE,
+            MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFVideoFormat_NV12,
+        };
+        unsafe {
+            let mut idx = 0u32;
+            while let Ok(mt) = self.mft.GetOutputAvailableType(0, idx) {
+                idx += 1;
+                if mt.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFVideoFormat_NV12) {
+                    self.mft.SetOutputType(0, &mt, 0)?;
+                    if let Ok(packed) = mt.GetUINT64(&MF_MT_FRAME_SIZE) {
+                        self.out_w = (packed >> 32) as usize;
+                        self.out_h = (packed & 0xFFFF_FFFF) as usize;
+                    }
+                    let stride_raw = mt
+                        .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                        .map(|v| (v as i32).unsigned_abs() as usize)
+                        .unwrap_or(self.out_w);
+                    self.out_stride = stride_raw.max(self.out_w);
+                    if let Ok(info) = self.mft.GetOutputStreamInfo(0) {
+                        self.out_buf_size = info.cbSize;
+                        self.mft_provides_samples =
+                            (info.dwFlags & (MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32)) != 0;
+                    }
+                    return Ok(());
                 }
-                let mut pixels = alloc_zeroed_pixels(w * h);
-                const _: () = assert!(std::mem::size_of::<egui::Color32>() == 4);
-                let raw_dst = unsafe {
-                    std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), pixels.len() * 4)
-                };
-                yuv.write_rgba8(raw_dst);
-                let (final_pixels, fw, fh) = if let Some(ref mut trimmer) = self.matte_trimmer {
-                    trimmer.process(pixels, w, h)
-                } else {
-                    (pixels, w, h)
-                };
-                self.seq += 1;
-                Some(VideoFrame::from_color_image(
-                    egui::ColorImage::new([fw, fh], final_pixels),
-                    self.seq,
-                ))
             }
-            Ok(None) => None,
-            Err(e) => {
-                debug!("OpenH264 decode skip: {e:?}");
-                None
+            anyhow::bail!("MFVideoFormat_NV12 tidak tersedia pada CMSH264DecoderMFT");
+        }
+    }
+
+    fn create_sample_with_bytes(&self, bytes: Option<&[u8]>, capacity: u32) -> Result<windows::Win32::Media::MediaFoundation::IMFSample> {
+        use std::ffi::c_void;
+        use windows::Win32::Media::MediaFoundation::{IMFMediaBuffer, IMFSample};
+        use windows::core::Interface;
+        unsafe {
+            let mut sample_raw: *mut c_void = std::ptr::null_mut();
+            let hr_s = (self.fn_create_sample)(&mut sample_raw);
+            if hr_s < 0 || sample_raw.is_null() {
+                anyhow::bail!("MFCreateSample failed: 0x{:08X}", hr_s as u32);
+            }
+            let sample = IMFSample::from_raw(sample_raw);
+
+            let mut buf_raw: *mut c_void = std::ptr::null_mut();
+            let hr_b = (self.fn_create_mem_buf)(capacity.max(1), &mut buf_raw);
+            if hr_b < 0 || buf_raw.is_null() {
+                anyhow::bail!("MFCreateMemoryBuffer failed: 0x{:08X}", hr_b as u32);
+            }
+            let buf = IMFMediaBuffer::from_raw(buf_raw);
+
+            if let Some(src) = bytes {
+                let mut ptr_dst: *mut u8 = std::ptr::null_mut();
+                buf.Lock(&mut ptr_dst, None, None)?;
+                std::ptr::copy_nonoverlapping(src.as_ptr(), ptr_dst, src.len());
+                buf.Unlock()?;
+                buf.SetCurrentLength(src.len() as u32)?;
+            }
+            sample.AddBuffer(&buf)?;
+            Ok(sample)
+        }
+    }
+
+    /// Decode an Annex-B H.264 NAL buffer directly into a `VideoFrame` via Media Foundation MFT.
+    pub fn decode_annex_b(&mut self, annex_b: &[u8]) -> Option<VideoFrame> {
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Media::MediaFoundation::{
+            MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MFT_OUTPUT_DATA_BUFFER,
+        };
+
+        if annex_b.is_empty() {
+            return None;
+        }
+        let in_sample = self
+            .create_sample_with_bytes(Some(annex_b), annex_b.len() as u32)
+            .ok()?;
+        unsafe {
+            if let Err(e) = self.mft.ProcessInput(0, &in_sample, 0) {
+                debug!("MF H.264 ProcessInput skip: {e:?}");
             }
         }
+
+        let mut latest_frame: Option<VideoFrame> = None;
+        for _ in 0..4 {
+            let pre_sample = if self.mft_provides_samples {
+                None
+            } else {
+                let cap = self
+                    .out_buf_size
+                    .max((self.out_stride.max(16) * self.out_h.max(16) * 3 / 2) as u32);
+                self.create_sample_with_bytes(None, cap).ok()
+            };
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(pre_sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let res = unsafe { self.mft.ProcessOutput(0, &mut out_buf, &mut status) };
+            let [first_buf] = out_buf;
+            let out_sample = ManuallyDrop::into_inner(first_buf.pSample);
+            let _out_events = ManuallyDrop::into_inner(first_buf.pEvents);
+
+            match res {
+                Ok(()) => {
+                    if let Some(sample) = out_sample
+                        && self.out_w > 0
+                        && self.out_h > 0
+                        && let Ok(media_buf) = unsafe { sample.ConvertToContiguousBuffer() }
+                    {
+                        let mut ptr_src: *mut u8 = std::ptr::null_mut();
+                        let mut cur_len = 0u32;
+                        if unsafe { media_buf.Lock(&mut ptr_src, None, Some(&mut cur_len)) }.is_ok()
+                        {
+                            let stride = self.out_stride.max(self.out_w);
+                            let y_plane_bytes = stride * self.out_h;
+                            let uv_plane_bytes = stride * (self.out_h / 2);
+                            if !ptr_src.is_null()
+                                && (cur_len as usize) >= y_plane_bytes + uv_plane_bytes
+                            {
+                                let raw = unsafe {
+                                    std::slice::from_raw_parts(ptr_src, cur_len as usize)
+                                };
+                                let pixels = nv12_strided_to_rgba_pixels(
+                                    raw,
+                                    self.out_w,
+                                    self.out_h,
+                                    stride,
+                                );
+                                let (final_pixels, fw, fh) =
+                                    if let Some(ref mut trimmer) = self.matte_trimmer {
+                                        trimmer.process(pixels, self.out_w, self.out_h)
+                                    } else {
+                                        (pixels, self.out_w, self.out_h)
+                                    };
+                                self.seq += 1;
+                                latest_frame = Some(VideoFrame::from_color_image(
+                                    egui::ColorImage::new([fw, fh], final_pixels),
+                                    self.seq,
+                                ));
+                            }
+                            let _ = unsafe { media_buf.Unlock() };
+                        }
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    if self.configure_nv12_output().is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    break;
+                }
+                Err(e) => {
+                    debug!("MF H.264 ProcessOutput skip: {e:?}");
+                    break;
+                }
+            }
+        }
+        latest_frame
+    }
+}
+
+#[cfg(windows)]
+fn nv12_strided_to_rgba_pixels(
+    src: &[u8],
+    w: usize,
+    h: usize,
+    stride: usize,
+) -> Vec<egui::Color32> {
+    let mut pixels = alloc_zeroed_pixels(w * h);
+    let uv_base = stride * h;
+    for y in 0..h {
+        let y_row = &src[y * stride..y * stride + w];
+        let uv_row = &src[uv_base + (y / 2) * stride..uv_base + (y / 2) * stride + (w & !1)];
+        let dst_row = &mut pixels[y * w..(y + 1) * w];
+        for x in 0..w {
+            let yv = y_row[x] as i32;
+            let uv_idx = (x & !1).min(uv_row.len().saturating_sub(2));
+            let u = uv_row.get(uv_idx).copied().unwrap_or(128) as i32 - 128;
+            let v = uv_row.get(uv_idx + 1).copied().unwrap_or(128) as i32 - 128;
+            let c = (yv - 16).max(0);
+            let r = ((298 * c + 409 * v + 128) >> 8).clamp(0, 255) as u8;
+            let g = ((298 * c - 100 * u - 208 * v + 128) >> 8).clamp(0, 255) as u8;
+            let b = ((298 * c + 516 * u + 128) >> 8).clamp(0, 255) as u8;
+            dst_row[x] = egui::Color32::from_rgba_unmultiplied(r, g, b, 255);
+        }
+    }
+    pixels
+}
+
+#[cfg(not(windows))]
+pub struct H264Decoder;
+
+#[cfg(not(windows))]
+impl H264Decoder {
+    pub fn new() -> Result<Self> {
+        anyhow::bail!("Media Foundation H.264 fallback only available on Windows")
+    }
+    pub fn with_matte(_matte_cfg: Option<Arc<DockMatteConfig>>) -> Result<Self> {
+        Self::new()
+    }
+    pub fn decode_annex_b(&mut self, _annex_b: &[u8]) -> Option<VideoFrame> {
+        None
     }
 }
 
@@ -2090,7 +2359,7 @@ mod tests {
     }
 
     #[test]
-    fn test_openh264_initializes() {
+    fn test_mf_h264_fallback_initializes() {
         assert!(H264Decoder::new().is_ok());
     }
 

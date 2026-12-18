@@ -402,12 +402,20 @@ mod win_impl {
 
     const CERT_STORE_PROV_MEMORY: *const u8 = 2 as *const u8;
     const CERT_STORE_PROV_SYSTEM_W: *const u8 = 10 as *const u8;
-    const CERT_SYSTEM_STORE_CURRENT_USER: DWORD = 0x0001_0000;
     const CERT_SYSTEM_STORE_LOCAL_MACHINE: DWORD = 0x0002_0000;
-    const CERT_STORE_OPEN_EXISTING_FLAG: DWORD = 0x0000_4000;
+    const CERT_STORE_MAXIMUM_ALLOWED_FLAG: DWORD = 0x0000_1000;
     const CERT_STORE_ADD_REPLACE_EXISTING: DWORD = 3;
     const CERT_KEY_PROV_INFO_PROP_ID: DWORD = 2;
     const CERT_FRIENDLY_NAME_PROP_ID: DWORD = 11;
+
+    #[repr(C)]
+    struct CERT_CONTEXT {
+        dw_cert_encoding_type: DWORD,
+        pb_cert_encoded: *const u8,
+        cb_cert_encoded: DWORD,
+        p_cert_info: *mut c_void,
+        h_cert_store: HCERTSTORE,
+    }
 
     const CRYPTCAT_OPEN_CREATENEW: DWORD = 0x0000_0001;
     const CRYPTCAT_VERSION_1: DWORD = 0x0000_0100;
@@ -761,6 +769,14 @@ mod win_impl {
         fn CertAddCertificateContextToStore(
             store: HCERTSTORE,
             cert: PCCERT_CONTEXT,
+            add_disp: DWORD,
+            store_context: *mut PCCERT_CONTEXT,
+        ) -> BOOL;
+        fn CertAddEncodedCertificateToStore(
+            store: HCERTSTORE,
+            encoding: DWORD,
+            cert_encoded: *const u8,
+            cb_cert_encoded: DWORD,
             add_disp: DWORD,
             store_context: *mut PCCERT_CONTEXT,
         ) -> BOOL;
@@ -1503,57 +1519,134 @@ mod win_impl {
             );
         }
 
-        // Install certificate into Root + TrustedPublisher so Windows accepts the signed .cat
+        // Extract public X.509 DER bytes (never leak private-key CERT_KEY_PROV_INFO into LocalMachine stores!).
+        let cert_ctx = unsafe { &*(cert as *const CERT_CONTEXT) };
+        if cert_ctx.pb_cert_encoded.is_null() || cert_ctx.cb_cert_encoded == 0 {
+            bail!("CertCreateSelfSignCertificate menghasilkan DER kosong");
+        }
+        let der_bytes = unsafe {
+            std::slice::from_raw_parts(cert_ctx.pb_cert_encoded, cert_ctx.cb_cert_encoded as usize)
+        };
+
+        // Install public certificate into LocalMachine\Root + LocalMachine\TrustedPublisher so Windows
+        // trusts the signed .cat on fresh PCs (without CERT_STORE_OPEN_EXISTING_FLAG which fails with
+        // 0x80070005 on uninitialized TrustedPublisher stores before iTunes/3uTools has ever run!).
         if install_to_local_machine {
             for store_name in ["Root", "TrustedPublisher"] {
                 let s_w = to_wide(store_name);
-                let store = unsafe {
+                let mut store = unsafe {
                     CertOpenStore(
                         CERT_STORE_PROV_SYSTEM_W,
                         0,
                         0,
-                        CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_OPEN_EXISTING_FLAG,
+                        CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_MAXIMUM_ALLOWED_FLAG,
                         s_w.as_ptr().cast::<c_void>(),
                     )
                 };
                 if store.is_null() {
-                    bail!(
-                        "Gagal membuka LocalMachine\\{store_name} (err={})",
-                        unsafe { GetLastError() }
-                    );
+                    store = unsafe {
+                        CertOpenStore(
+                            CERT_STORE_PROV_SYSTEM_W,
+                            0,
+                            0,
+                            CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                            s_w.as_ptr().cast::<c_void>(),
+                        )
+                    };
                 }
-                let ok_add = unsafe {
-                    CertAddCertificateContextToStore(
-                        store,
-                        cert,
+
+                let mut added_ok = false;
+                let mut last_err: DWORD = 0;
+                if !store.is_null() {
+                    let ok_add = unsafe {
+                        CertAddEncodedCertificateToStore(
+                            store,
+                            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                            der_bytes.as_ptr(),
+                            der_bytes.len() as DWORD,
+                            CERT_STORE_ADD_REPLACE_EXISTING,
+                            ptr::null_mut(),
+                        )
+                    };
+                    if ok_add != 0 {
+                        added_ok = true;
+                    } else {
+                        last_err = unsafe { GetLastError() };
+                    }
+                    unsafe {
+                        let _ = CertCloseStore(store, 0);
+                    }
+                } else {
+                    last_err = unsafe { GetLastError() };
+                }
+
+                // Fallback via `certutil -addstore -f` (initializes virgin registry stores cleanly)
+                if !added_ok {
+                    let cer_tmp = cat_path.with_extension("cer");
+                    if fs::write(&cer_tmp, der_bytes).is_ok() {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        let out = std::process::Command::new("certutil")
+                            .args(["-addstore", "-f", store_name])
+                            .arg(&cer_tmp)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output();
+                        let _ = fs::remove_file(&cer_tmp);
+                        if let Ok(o) = out
+                            && o.status.success()
+                        {
+                            info!(
+                                "Sertifikat berhasil ditambahkan ke LocalMachine\\{store_name} via certutil"
+                            );
+                            added_ok = true;
+                        }
+                    }
+                }
+
+                if !added_ok {
+                    // On locked-down campus/enterprise GPO machines where TrustedPublisher is read-only
+                    // (0x80070005 / ERROR_ACCESS_DENIED), continue since LocalMachine\Root + signed .cat
+                    // still lets PnP driver installation proceed.
+                    if store_name == "TrustedPublisher"
+                        && (last_err == 5 || last_err == 0x8007_0005)
+                    {
+                        warn!(
+                            "LocalMachine\\TrustedPublisher dibatasi policy (err=0x{last_err:08X}); melanjutkan dengan LocalMachine\\Root"
+                        );
+                    } else {
+                        bail!(
+                            "Gagal menambahkan sertifikat ke LocalMachine\\{store_name} (err=0x{last_err:08X})"
+                        );
+                    }
+                }
+            }
+        } else {
+            // Test mode: verify CertAddEncodedCertificateToStore against an in-memory store
+            let test_store = unsafe {
+                CertOpenStore(
+                    CERT_STORE_PROV_MEMORY,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    0,
+                    0,
+                    ptr::null(),
+                )
+            };
+            if !test_store.is_null() {
+                let ok = unsafe {
+                    CertAddEncodedCertificateToStore(
+                        test_store,
+                        X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                        der_bytes.as_ptr(),
+                        der_bytes.len() as DWORD,
                         CERT_STORE_ADD_REPLACE_EXISTING,
                         ptr::null_mut(),
                     )
                 };
                 unsafe {
-                    let _ = CertCloseStore(store, 0);
+                    let _ = CertCloseStore(test_store, 0);
                 }
-                if ok_add == 0 {
-                    bail!(
-                        "Gagal menambahkan sertifikat ke LocalMachine\\{store_name} (err={})",
-                        unsafe { GetLastError() }
-                    );
-                }
-            }
-        } else {
-            let s_w = to_wide("My");
-            let store = unsafe {
-                CertOpenStore(
-                    CERT_STORE_PROV_SYSTEM_W,
-                    0,
-                    0,
-                    CERT_SYSTEM_STORE_CURRENT_USER,
-                    s_w.as_ptr().cast::<c_void>(),
-                )
-            };
-            if !store.is_null() {
-                unsafe {
-                    let _ = CertCloseStore(store, 0);
+                if ok == 0 {
+                    bail!("CertAddEncodedCertificateToStore (test memory store) gagal");
                 }
             }
         }

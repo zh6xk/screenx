@@ -966,19 +966,21 @@ impl RecordMicMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
-            Self::PhoneOnly => "Audio Perangkat Saja",
-            Self::LaptopMic => "+ Mic Laptop",
-            Self::PhoneMic => "+ Mic Eksternal",
+            Self::PhoneOnly => "Device Audio Only",
+            Self::LaptopMic => "+ PC Microphone",
+            Self::PhoneMic => "+ External Microphone",
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
         match self {
-            Self::PhoneOnly => "Audio HP",
-            Self::LaptopMic => "Mic Laptop",
-            Self::PhoneMic => "Mic HP",
+            Self::PhoneOnly => "Device",
+            Self::LaptopMic => "PC Mic",
+            Self::PhoneMic => "Ext Mic",
         }
     }
 }
@@ -1009,6 +1011,7 @@ impl HwDecoderMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
@@ -1040,6 +1043,7 @@ pub enum VideoRenderEngine {
 }
 
 impl VideoRenderEngine {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Direct3D11 => "Direct3D 11 (Flip)",
@@ -1076,6 +1080,7 @@ impl VideoColorSpace {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Bt601 => "BT.601",
@@ -1101,6 +1106,7 @@ pub enum VSyncMode {
 }
 
 impl VSyncMode {
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::NativeSmooth => "Native VSync",
@@ -1149,6 +1155,8 @@ pub struct DisplaySettings {
     pub anti_aliasing: bool,
     #[serde(default)]
     pub show_stream_info: bool,
+    #[serde(default)]
+    pub language: crate::i18n::AppLanguage,
 }
 
 impl Default for DisplaySettings {
@@ -1172,6 +1180,7 @@ impl Default for DisplaySettings {
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
             show_stream_info: false,
+            language: crate::i18n::AppLanguage::English,
         }
     }
 }

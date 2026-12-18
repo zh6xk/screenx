@@ -243,6 +243,7 @@ impl ScreenRecorder {
         self.started_at.elapsed()
     }
 
+    #[allow(dead_code)]
     pub fn mic_label(&self) -> &str {
         &self.mic_label
     }

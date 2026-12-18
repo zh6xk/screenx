@@ -1140,6 +1140,8 @@ pub struct DisplaySettings {
     pub airplay_enabled: bool,
     #[serde(default = "default_true")]
     pub dock_auto_trim_bars: bool,
+    #[serde(default = "default_true")]
+    pub usb_fast_charge: bool,
     #[serde(default)]
     pub record_mic_mode: RecordMicMode,
     #[serde(default)]
@@ -1173,6 +1175,7 @@ impl Default for DisplaySettings {
             airplay_name: "ScreenX".to_string(),
             airplay_enabled: true,
             dock_auto_trim_bars: true,
+            usb_fast_charge: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
             record_output_dir: String::new(),
             hw_decoder: HwDecoderMode::Auto,
@@ -1245,6 +1248,7 @@ pub struct OcrResult {
 #[derive(Debug, Clone)]
 pub enum InputCommand {
     SetAutoTrimBars(bool),
+    SetFastCharge(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -1276,6 +1280,7 @@ pub enum BackendCommand {
     ConnectUsb(String),
     InstallUsbDriver { pid: u16, device_name: String },
     SetAutoTrimBars(bool),
+    SetFastCharge(bool),
     Disconnect,
     RestartAirPlay(String),
 }

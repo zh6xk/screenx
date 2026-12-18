@@ -116,6 +116,8 @@ pub struct Strings {
     pub color_space: &'static str,
     pub anti_aliasing: &'static str,
     pub auto_trim_bars: &'static str,
+    pub usb_fast_charge: &'static str,
+    pub usb_fast_charge_tip: &'static str,
     pub section_appearance: &'static str,
     pub theme_dark: &'static str,
     pub theme_light: &'static str,
@@ -177,6 +179,8 @@ pub struct Strings {
     pub toast_folder_reset: &'static str,
     pub toast_auto_trim_on: &'static str,
     pub toast_auto_trim_off: &'static str,
+    pub toast_fast_charge_on: &'static str,
+    pub toast_fast_charge_off: &'static str,
     pub toast_airplay_renamed_prefix: &'static str,
 }
 
@@ -220,6 +224,8 @@ static EN: Strings = Strings {
     color_space: "Color Space",
     anti_aliasing: "Anti-Aliasing",
     auto_trim_bars: "Auto-trim black bars",
+    usb_fast_charge: "USB Fast Charge",
+    usb_fast_charge_tip: "Unlock Apple USB high-current charging while plugged in (Ctrl+Shift+F)",
     section_appearance: "APPEARANCE",
     theme_dark: "Dark",
     theme_light: "Light",
@@ -279,6 +285,8 @@ static EN: Strings = Strings {
     toast_folder_reset: "Recording folder reset to Videos\\ScreenX",
     toast_auto_trim_on: "Auto-trim black bars enabled",
     toast_auto_trim_off: "Full HDMI canvas enabled",
+    toast_fast_charge_on: "USB Fast Charge enabled",
+    toast_fast_charge_off: "USB Fast Charge disabled (standard 500 mA)",
     toast_airplay_renamed_prefix: "AirPlay name changed to",
 };
 
@@ -322,6 +330,8 @@ static ID: Strings = Strings {
     color_space: "Color Space",
     anti_aliasing: "Anti-Aliasing",
     auto_trim_bars: "Rapikan bingkai hitam otomatis",
+    usb_fast_charge: "USB Fast Charge",
+    usb_fast_charge_tip: "Buka batas arus pengisian cepat USB Apple saat dicolok (Ctrl+Shift+F)",
     section_appearance: "TAMPILAN",
     theme_dark: "Gelap",
     theme_light: "Terang",
@@ -381,6 +391,8 @@ static ID: Strings = Strings {
     toast_folder_reset: "Folder rekaman dikembalikan ke Videos\\ScreenX",
     toast_auto_trim_on: "Auto-rapikan bingkai hitam aktif",
     toast_auto_trim_off: "Kanvas HDMI utuh aktif",
+    toast_fast_charge_on: "USB Fast Charge diaktifkan",
+    toast_fast_charge_off: "USB Fast Charge dimatikan (standar 500 mA)",
     toast_airplay_renamed_prefix: "Nama AirPlay diubah ke",
 };
 
@@ -424,6 +436,8 @@ static ES: Strings = Strings {
     color_space: "Espacio Color",
     anti_aliasing: "Antialiasing",
     auto_trim_bars: "Recortar bordes negros automáticamente",
+    usb_fast_charge: "Carga rápida USB",
+    usb_fast_charge_tip: "Habilita la carga USB de alta corriente para Apple (Ctrl+Shift+F)",
     section_appearance: "APARIENCIA",
     theme_dark: "Oscuro",
     theme_light: "Claro",
@@ -483,6 +497,8 @@ static ES: Strings = Strings {
     toast_folder_reset: "Carpeta restablecida a Videos\\ScreenX",
     toast_auto_trim_on: "Recorte automático de bordes negros activado",
     toast_auto_trim_off: "Lienzo HDMI completo activado",
+    toast_fast_charge_on: "Carga rápida USB activada",
+    toast_fast_charge_off: "Carga rápida USB desactivada (estándar 500 mA)",
     toast_airplay_renamed_prefix: "Nombre AirPlay cambiado a",
 };
 
@@ -526,6 +542,8 @@ static FR: Strings = Strings {
     color_space: "Espace Couleur",
     anti_aliasing: "Anticrénelage",
     auto_trim_bars: "Rogner les bandes noires automatiquement",
+    usb_fast_charge: "Charge rapide USB",
+    usb_fast_charge_tip: "Débloque la charge USB haute intensité Apple (Ctrl+Shift+F)",
     section_appearance: "APPARENCE",
     theme_dark: "Sombre",
     theme_light: "Clair",
@@ -585,6 +603,8 @@ static FR: Strings = Strings {
     toast_folder_reset: "Dossier réinitialisé sur Videos\\ScreenX",
     toast_auto_trim_on: "Rognage auto des bandes noires activé",
     toast_auto_trim_off: "Canevas HDMI complet activé",
+    toast_fast_charge_on: "Charge rapide USB activée",
+    toast_fast_charge_off: "Charge rapide USB désactivée (500 mA standard)",
     toast_airplay_renamed_prefix: "Nom AirPlay changé en",
 };
 
@@ -628,6 +648,8 @@ static DE: Strings = Strings {
     color_space: "Farbraum",
     anti_aliasing: "Anti-Aliasing",
     auto_trim_bars: "Schwarze Balken automatisch entfernen",
+    usb_fast_charge: "USB-Schnellladen",
+    usb_fast_charge_tip: "Apple-USB-Schnellladen mit höherem Ladestrom aktivieren (Ctrl+Shift+F)",
     section_appearance: "DARSTELLUNG",
     theme_dark: "Dunkel",
     theme_light: "Hell",
@@ -687,6 +709,8 @@ static DE: Strings = Strings {
     toast_folder_reset: "Aufnahmeordner zurückgesetzt auf Videos\\ScreenX",
     toast_auto_trim_on: "Auto-Beschnitt schwarzer Balken aktiv",
     toast_auto_trim_off: "Volles HDMI-Bild aktiv",
+    toast_fast_charge_on: "USB-Schnellladen aktiviert",
+    toast_fast_charge_off: "USB-Schnellladen deaktiviert (Standard 500 mA)",
     toast_airplay_renamed_prefix: "AirPlay-Name geändert zu",
 };
 
@@ -730,6 +754,8 @@ static PT: Strings = Strings {
     color_space: "Espaço de Cor",
     anti_aliasing: "Anti-Aliasing",
     auto_trim_bars: "Remover bordas pretas automaticamente",
+    usb_fast_charge: "Carregamento rápido USB",
+    usb_fast_charge_tip: "Libera o carregamento USB de alta corrente da Apple (Ctrl+Shift+F)",
     section_appearance: "APARÊNCIA",
     theme_dark: "Escuro",
     theme_light: "Claro",
@@ -789,6 +815,8 @@ static PT: Strings = Strings {
     toast_folder_reset: "Pasta redefinida para Videos\\ScreenX",
     toast_auto_trim_on: "Recorte automático de bordas pretas ativado",
     toast_auto_trim_off: "Tela HDMI completa ativada",
+    toast_fast_charge_on: "Carregamento rápido USB ativado",
+    toast_fast_charge_off: "Carregamento rápido USB desativado (padrão 500 mA)",
     toast_airplay_renamed_prefix: "Nome do AirPlay alterado para",
 };
 
@@ -832,6 +860,8 @@ static VI: Strings = Strings {
     color_space: "Không gian màu",
     anti_aliasing: "Khử răng cưa",
     auto_trim_bars: "Tự cắt viền đen",
+    usb_fast_charge: "Sạc nhanh USB",
+    usb_fast_charge_tip: "Mở khóa dòng sạc nhanh USB của Apple khi cắm cáp (Ctrl+Shift+F)",
     section_appearance: "GIAO DIỆN",
     theme_dark: "Tối",
     theme_light: "Sáng",
@@ -891,5 +921,7 @@ static VI: Strings = Strings {
     toast_folder_reset: "Đã đặt lại thư mục về Videos\\ScreenX",
     toast_auto_trim_on: "Đã bật tự cắt viền đen",
     toast_auto_trim_off: "Đã bật toàn khung hình HDMI",
+    toast_fast_charge_on: "Đã bật Sạc nhanh USB",
+    toast_fast_charge_off: "Đã tắt Sạc nhanh USB (tiêu chuẩn 500 mA)",
     toast_airplay_renamed_prefix: "Đã đổi tên AirPlay thành",
 };

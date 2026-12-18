@@ -94,6 +94,7 @@ fn main() -> anyhow::Result<()> {
         settings.airplay_name.clone(),
         settings.airplay_enabled,
         settings.dock_auto_trim_bars,
+        settings.usb_fast_charge,
     );
 
     #[cfg(windows)]

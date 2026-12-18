@@ -41,6 +41,101 @@ const USB_ENDPOINT_TYPE_BULK: u8 = 0x02;
 const USB_ENDPOINT_DIR_IN: u8 = 0x80;
 pub(crate) const LIBUSB0_ETIMEDOUT: c_int = -116;
 
+/// Apple MFi / USB Extra-Current vendor control request (`ipad_charge` / macOS / DouWan protocol):
+/// `bmRequestType = 0x40` (Host-to-Device | Vendor | Device), `bRequest = 0x40`,
+/// `wValue = 0x6400`, `wIndex = 0x6400` (Fast Charge ON) or `0x0000` (standard 500 mA limit).
+pub const APPLE_USB_CTRL_VENDOR_OUT: c_int = 0x40;
+pub const APPLE_VEND_SET_EXTRA_CURRENT: c_int = 0x40;
+pub const APPLE_EXTRA_CURRENT_WVALUE: c_int = 0x6400;
+pub const APPLE_EXTRA_CURRENT_ENABLE_WINDEX: c_int = 0x6400;
+pub const APPLE_EXTRA_CURRENT_DISABLE_WINDEX: c_int = 0x0000;
+
+#[inline]
+pub const fn apple_fast_charge_ctrl_params(enabled: bool) -> (c_int, c_int, c_int, c_int) {
+    (
+        APPLE_USB_CTRL_VENDOR_OUT,
+        APPLE_VEND_SET_EXTRA_CURRENT,
+        APPLE_EXTRA_CURRENT_WVALUE,
+        if enabled {
+            APPLE_EXTRA_CURRENT_ENABLE_WINDEX
+        } else {
+            APPLE_EXTRA_CURRENT_DISABLE_WINDEX
+        },
+    )
+}
+
+#[inline]
+pub(crate) unsafe fn send_apple_usb_fast_charge_raw(
+    api: &LibUsb0,
+    handle: *mut c_void,
+    enabled: bool,
+    timeout_ms: c_int,
+) -> c_int {
+    if handle.is_null() {
+        return -22;
+    }
+    let (req_type, req, w_value, w_index) = apple_fast_charge_ctrl_params(enabled);
+    unsafe {
+        (api.usb_control_msg)(
+            handle,
+            req_type,
+            req,
+            w_value,
+            w_index,
+            ptr::null_mut(),
+            0,
+            timeout_ms,
+        )
+    }
+}
+
+/// Applies Apple USB Fast Charge (`0x40 / 0x40 / 0x6400 / enable?0x6400:0`) to attached Apple USB
+/// devices when NO active USB Dock Connector mirroring session owns the USB handle.
+/// Opens EP0 briefly under `LIBUSB0_SCAN_LOCK` and closes immediately so auto-connect is never blocked.
+pub fn apply_idle_usb_fast_charge(enabled: bool) -> usize {
+    if DOCK_SESSION_ACTIVE.load(Ordering::Acquire) {
+        return 0;
+    }
+    let Ok(api) = libusb0() else {
+        return 0;
+    };
+    let _guard = LIBUSB0_SCAN_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if DOCK_SESSION_ACTIVE.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut count = 0usize;
+    unsafe {
+        (api.usb_find_busses)();
+        (api.usb_find_devices)();
+        let mut bus_ptr = (api.usb_get_busses)();
+        while !bus_ptr.is_null() {
+            let mut dev_ptr = ptr::addr_of!((*bus_ptr).devices).read_unaligned();
+            while !dev_ptr.is_null() {
+                let desc = ptr::addr_of!((*dev_ptr).descriptor).read_unaligned();
+                if desc.idVendor == APPLE_VID {
+                    let pid = desc.idProduct;
+                    let h = (api.usb_open)(dev_ptr);
+                    if !h.is_null() {
+                        let rc = send_apple_usb_fast_charge_raw(api, h, enabled, 600);
+                        let _ = (api.usb_close)(h);
+                        info!(
+                            "USB Fast Charge idle-applied (PID=0x{pid:04X}, enabled={enabled}, rc={rc})"
+                        );
+                        if rc >= 0 {
+                            count += 1;
+                        }
+                    }
+                }
+                dev_ptr = ptr::addr_of!((*dev_ptr).next).read_unaligned();
+            }
+            bus_ptr = ptr::addr_of!((*bus_ptr).next).read_unaligned();
+        }
+    }
+    count
+}
+
 #[repr(C, packed)]
 #[allow(non_camel_case_types, non_snake_case)]
 struct usb_endpoint_descriptor {
@@ -3816,6 +3911,7 @@ impl Drop for UsbDockHandleGuard {
 fn activate_douwan_valeria_session(
     api: &'static LibUsb0,
     target_udid: &str,
+    initial_fast_charge: bool,
     event_tx: &Sender<BackendEvent>,
     stop: &AtomicBool,
 ) -> Result<(
@@ -3826,6 +3922,7 @@ fn activate_douwan_valeria_session(
     String,
     Option<(u32, u32)>,
     PairingFile,
+    bool,
 )> {
     let mut base_dev = find_target_device(api, target_udid).ok_or_else(|| {
         anyhow!(
@@ -4123,18 +4220,9 @@ fn activate_douwan_valeria_session(
             let h = shared_handle.raw();
             let rep_in = (api.usb_resetep)(h, qt.ep_in as c_uint);
             let rep_out = (api.usb_resetep)(h, qt.ep_out as c_uint);
-            let wake_rc = (api.usb_control_msg)(
-                h,
-                0x40,
-                0x40,
-                0x6400,
-                0x6400,
-                ptr::null_mut(),
-                0,
-                1000,
-            );
+            let wake_rc = send_apple_usb_fast_charge_raw(api, h, initial_fast_charge, 1000);
             info!(
-                "USB 0x2A cold-armed: cfg={}, qt_iface={} (alt={}), ep_in=0x{:02X} (reset={rep_in}), ep_out=0x{:02X} (reset={rep_out}), wake_0x40={wake_rc}",
+                "USB 0x2A cold-armed: cfg={}, qt_iface={} (alt={}), ep_in=0x{:02X} (reset={rep_in}), ep_out=0x{:02X} (reset={rep_out}), fast_charge={initial_fast_charge} (rc={wake_rc})",
                 qt.config_value, qt.interface_number, qt.alt_setting, qt.ep_in, qt.ep_out
             );
         }
@@ -4156,7 +4244,16 @@ fn activate_douwan_valeria_session(
         graceful_closed: false,
     };
 
-    Ok((guard, qt, resolved_name, major_ios, product_type, native_dims, trusted_pf))
+    Ok((
+        guard,
+        qt,
+        resolved_name,
+        major_ios,
+        product_type,
+        native_dims,
+        trusted_pf,
+        newly_configured_cfg5,
+    ))
 }
 
 /// Fallback USB discovery via `libusb0.dll` in case an iPhone is already in QuickTime/Dock config
@@ -4392,6 +4489,7 @@ pub fn run_usb_dock_session(
     udid: String,
     device_name: String,
     auto_trim_bars: bool,
+    fast_charge: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     event_tx: Sender<BackendEvent>,
@@ -4441,8 +4539,16 @@ pub fn run_usb_dock_session(
     };
     let mut resolved_name = device_name.clone();
 
-    let (mut guard, qt, real_name, major_ios, mut product_type, native_dims, pf_active) =
-        activate_douwan_valeria_session(api, &eff_udid, &event_tx, &stop)?;
+    let (
+        mut guard,
+        qt,
+        real_name,
+        major_ios,
+        mut product_type,
+        native_dims,
+        pf_active,
+        newly_configured_cfg5,
+    ) = activate_douwan_valeria_session(api, &eff_udid, fast_charge, &event_tx, &stop)?;
     if let Some(n) = real_name
         && !n.trim().is_empty()
     {
@@ -4468,6 +4574,8 @@ pub fn run_usb_dock_session(
         major_ios,
         native_dims,
         auto_trim_bars,
+        fast_charge,
+        newly_configured_cfg5,
         &event_tx,
         &frames,
         &audio,
@@ -5542,6 +5650,8 @@ fn run_dock_protocol_loop(
     major_ios: u32,
     native_dims: Option<(u32, u32)>,
     initial_auto_trim_bars: bool,
+    initial_fast_charge: bool,
+    newly_configured_cfg5: bool,
     event_tx: &Sender<BackendEvent>,
     frames: &Arc<FrameStore>,
     audio: &Arc<AudioPlayer>,
@@ -5573,10 +5683,21 @@ fn run_dock_protocol_loop(
     let mut rx_buf: Vec<u8> = Vec::with_capacity(512 * 1024);
     let mut rx_pos: usize = 0;
 
+    let cur_fast_charge = std::cell::Cell::new(initial_fast_charge);
     let poll_dock_inputs = |st: &mut DockProtocolState| {
         while let Ok(cmd) = input_rx.try_recv() {
-            let InputCommand::SetAutoTrimBars(enabled) = cmd;
-            st.set_auto_trim_bars(enabled);
+            match cmd {
+                InputCommand::SetAutoTrimBars(enabled) => {
+                    st.set_auto_trim_bars(enabled);
+                }
+                InputCommand::SetFastCharge(enabled) => {
+                    cur_fast_charge.set(enabled);
+                    let rc = unsafe { send_apple_usb_fast_charge_raw(api, h_raw, enabled, 600) };
+                    info!(
+                        "USB Fast Charge live-updated during mirroring: enabled={enabled}, rc={rc}"
+                    );
+                }
+            }
         }
         st.sync_stevenote_orientation(frames, false);
     };
@@ -5622,21 +5743,11 @@ fn run_dock_protocol_loop(
             let elapsed = loop_start.elapsed();
             if !st.handshake_seen && !wake_retry_sent && elapsed >= Duration::from_millis(1200) {
                 wake_retry_sent = true;
-                let wake_rc = unsafe {
-                    (api.usb_control_msg)(
-                        h_raw,
-                        0x40,
-                        0x40,
-                        0x6400,
-                        0x6400,
-                        ptr::null_mut(),
-                        0,
-                        500,
-                    )
-                };
+                let fc = cur_fast_charge.get();
+                let wake_rc = unsafe { send_apple_usb_fast_charge_raw(api, h_raw, fc, 500) };
                 let ping = build_ping_packet();
                 let _ = bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &ping);
-                info!("USB 0x2A wakeup nudge (+1.2s): ctrl_0x40={wake_rc}");
+                info!("USB 0x2A wakeup nudge (+1.2s): ctrl_0x40={wake_rc}, fast_charge={fc}");
             }
             if !st.handshake_seen && elapsed >= Duration::from_millis(6500) {
                 return Err(anyhow::Error::new(DockPingTimeout));
@@ -5669,6 +5780,13 @@ fn run_dock_protocol_loop(
             &mut rx_pos,
         );
         return Ok(());
+    }
+
+    // On warm-adopted CFG=5 reconnects, apply the user's USB Fast Charge preference once handshake completes
+    if !newly_configured_cfg5 {
+        let fc = cur_fast_charge.get();
+        let rc = unsafe { send_apple_usb_fast_charge_raw(api, h_raw, fc, 600) };
+        info!("USB Fast Charge synced on warm-adopted CFG=5 session: enabled={fc}, rc={rc}");
     }
 
     // Phase 2: 4-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
@@ -6709,6 +6827,7 @@ mod tests {
                 udid.clone(),
                 "iPhone".into(),
                 true,
+                true,
                 frames_bg,
                 audio,
                 ev_tx,
@@ -7443,5 +7562,20 @@ mod tests {
         let t0 = Instant::now();
         assert!(!sleep_interruptible(Duration::from_secs(5), &stop));
         assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn test_apple_usb_fast_charge_ctrl_params() {
+        let (rt_on, req_on, val_on, idx_on) = apple_fast_charge_ctrl_params(true);
+        assert_eq!((rt_on, req_on, val_on, idx_on), (0x40, 0x40, 0x6400, 0x6400));
+        // Must NEVER send bRequest 0x52 (APPLE_VEND_SPECIFIC_SET_MODE), which resets USB configuration!
+        assert_ne!(req_on, 0x52);
+
+        let (rt_off, req_off, val_off, idx_off) = apple_fast_charge_ctrl_params(false);
+        assert_eq!(
+            (rt_off, req_off, val_off, idx_off),
+            (0x40, 0x40, 0x6400, 0x0000)
+        );
+        assert_ne!(req_off, 0x52);
     }
 }

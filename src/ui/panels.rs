@@ -9,8 +9,8 @@ use crate::state::{
     VideoRenderEngine,
 };
 use crate::ui::theme::{
-    MacPalette, drawer_header, ink_pill_button, section_card, segment_button, semibold,
-    tactile_pill_slider, tokens,
+    MacPalette, UiIcon, drawer_header, ink_pill_button, paint_icon, section_card, segment_button,
+    semibold, tactile_pill_slider, tokens,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,7 @@ pub struct SettingsActions {
     pub effects_dirty: bool,
     pub restart_airplay: bool,
     pub auto_trim_changed: Option<bool>,
+    pub fast_charge_changed: Option<bool>,
     pub open_recordings: bool,
     pub pick_recording_dir: bool,
     pub reset_recording_dir: bool,
@@ -283,6 +284,22 @@ pub fn draw_display_drawer(
                 {
                     actions.auto_trim_changed = Some(settings.dock_auto_trim_bars);
                 }
+                ui.horizontal(|ui| {
+                    let fc_resp = ui
+                        .checkbox(&mut settings.usb_fast_charge, t.usb_fast_charge)
+                        .on_hover_text(t.usb_fast_charge_tip);
+                    if fc_resp.changed() {
+                        actions.fast_charge_changed = Some(settings.usb_fast_charge);
+                    }
+                    let (bolt_r, _) =
+                        ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
+                    let bolt_col = if settings.usb_fast_charge {
+                        palette.amber_highlight
+                    } else {
+                        palette.text_muted
+                    };
+                    paint_icon(ui.painter(), bolt_r, UiIcon::Bolt, bolt_col);
+                });
             });
 
             ui.add_space(6.0);

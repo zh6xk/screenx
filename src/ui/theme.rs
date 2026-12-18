@@ -431,6 +431,7 @@ pub enum UiIcon {
     Mic,
     Fullscreen,
     Disconnect,
+    Bolt,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
@@ -748,6 +749,21 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
                 [Pos2::new(c.x, c.y - s * 0.36), Pos2::new(c.x, c.y - s * 0.04)],
                 stroke,
             );
+        }
+        UiIcon::Bolt => {
+            // Crisp geometric lightning bolt (two convex triangles, 0 texture allocations)
+            let top_tri = vec![
+                Pos2::new(c.x + s * 0.08, c.y - s * 0.38),
+                Pos2::new(c.x - s * 0.24, c.y + s * 0.04),
+                Pos2::new(c.x + s * 0.04, c.y + s * 0.04),
+            ];
+            let bot_tri = vec![
+                Pos2::new(c.x - s * 0.04, c.y - s * 0.04),
+                Pos2::new(c.x + s * 0.24, c.y - s * 0.04),
+                Pos2::new(c.x - s * 0.08, c.y + s * 0.38),
+            ];
+            painter.add(Shape::convex_polygon(top_tri, color, Stroke::NONE));
+            painter.add(Shape::convex_polygon(bot_tri, color, Stroke::NONE));
         }
     }
 }
@@ -1070,7 +1086,7 @@ pub fn drawer_header(
                             .min_size(Vec2::new(26.0, 26.0)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Tutup (Esc)");
+                    .on_hover_text("Esc");
                 if close_btn.clicked() {
                     *on_close = true;
                 }

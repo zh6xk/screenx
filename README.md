@@ -6,11 +6,13 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.5)
+## Features (v0.0.6)
 
 - **Pure Rust Win32 + Direct3D 11 Architecture**:
   - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL driver overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
-  - Dedicated child-HWND **Direct3D 11 Flip Model** triple-buffered video renderer with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom bicubic scaling.
+  - Dedicated child-HWND **Direct3D 11 Flip Model** double-buffered video renderer with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom bicubic scaling.
+- **Apple USB Fast Charge (`Ctrl+Shift+F`)**:
+  - Built-in Apple USB Extra-Current handshake (`0x40 / 0x6400`) unlocks high-current USB charging while gaming & mirroring (or while plugged in on the Home screen), with live ON/OFF toggling from the Home card or Settings.
 - **Standalone Zero-Delay Mirroring on Clean PCs**:
   - Bundles official **FFmpeg 7.1.5 LGPL-2.1** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) so fresh Windows 10/11 PCs get full zero-copy 3-thread 60fps native decoding right out of the box — no third-party mirroring software required.
   - Built-in zero-reboot `libusb-win32` Composite Parent driver setup with clean public-DER certificate installation — works on fresh PCs without iTunes or 3uTools.
@@ -31,7 +33,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.5-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.6-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -65,7 +67,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.5-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.6-x64.exe` with its `.sha256` checksum.
 
 ---
 
@@ -76,6 +78,7 @@ The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 
 | `Ctrl+R` | Start / stop MP4 screen recording |
 | `Ctrl+Shift+O` | Scan mirrored screen text with Windows OCR |
 | `Ctrl+Shift+V` | Toggle Virtual Camera & Virtual Audio (OBS / Discord) |
+| `Ctrl+Shift+F` | Toggle Apple USB Fast Charge |
 | `Ctrl+,` | Toggle Settings inspector |
 | `F11` | Toggle fullscreen |
 | `Esc` | Exit fullscreen or close Settings / OCR panel |

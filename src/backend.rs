@@ -15,7 +15,9 @@ use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
     FrameStore, InputCommand,
 };
-use crate::usb_dock::{discover_dock_usb_devices_fallback, run_usb_dock_session};
+use crate::usb_dock::{
+    apply_idle_usb_fast_charge, discover_dock_usb_devices_fallback, run_usb_dock_session,
+};
 use crate::usb_driver::{auto_install_composite_parent_driver, scan_apple_composite_parents};
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -95,6 +97,7 @@ pub fn start_backend(
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
+    initial_usb_fast_charge: bool,
 ) -> BackendChannels {
     install_panic_hook();
 
@@ -129,6 +132,7 @@ pub fn start_backend(
                 initial_airplay_name,
                 airplay_enabled,
                 initial_dock_auto_trim_bars,
+                initial_usb_fast_charge,
                 cmd_rx,
                 event_tx,
             ));
@@ -145,6 +149,7 @@ fn spawn_usb_dock_worker(
     udid: String,
     device_name: String,
     dock_auto_trim_bars: bool,
+    usb_fast_charge: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     input_rx: Receiver<InputCommand>,
@@ -161,6 +166,7 @@ fn spawn_usb_dock_worker(
                 udid,
                 device_name,
                 dock_auto_trim_bars,
+                usb_fast_charge,
                 Arc::clone(&frames),
                 Arc::clone(&audio),
                 event_tx.clone(),
@@ -241,18 +247,21 @@ async fn run_driver_install_flow(
     frames.request_repaint();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn backend_loop(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     initial_airplay_name: String,
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
+    initial_usb_fast_charge: bool,
     mut cmd_rx: UnboundedReceiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
     let usb_session_busy = Arc::new(AtomicBool::new(false));
     let driver_install_busy = Arc::new(AtomicBool::new(false));
     let backend_exiting = Arc::new(AtomicBool::new(false));
+    let usb_fast_charge_flag = Arc::new(AtomicBool::new(initial_usb_fast_charge));
     let known_names: Arc<parking_lot::Mutex<HashMap<String, String>>> =
         Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
@@ -263,9 +272,12 @@ async fn backend_loop(
     let poll_busy = Arc::clone(&usb_session_busy);
     let poll_drv_busy = Arc::clone(&driver_install_busy);
     let poll_exit = Arc::clone(&backend_exiting);
+    let poll_fast_charge = Arc::clone(&usb_fast_charge_flag);
     let poll_names = Arc::clone(&known_names);
     let scanner_task = tokio::spawn(async move {
         let mut attempted_driver_pids: HashSet<u16> = HashSet::new();
+        let mut seen_ready_ids: HashSet<String> = HashSet::new();
+        let mut idle_fast_charged_ids: HashSet<String> = HashSet::new();
         let mut last_sig: Vec<(String, bool)> = Vec::new();
         let mut first_scan = true;
 
@@ -347,6 +359,34 @@ async fn backend_loop(
                     }
                 }
 
+                let ready_ids: HashSet<String> = devices
+                    .iter()
+                    .filter(|d| !d.needs_driver_install)
+                    .map(|d| d.id.clone())
+                    .collect();
+                seen_ready_ids.retain(|id| ready_ids.contains(id));
+                idle_fast_charged_ids.retain(|id| ready_ids.contains(id));
+
+                // If a device stays idle on the Home screen (e.g. Auto-connect is OFF) and Fast Charge is ON,
+                // unlock Apple USB Extra Current automatically on the second idle scan tick.
+                if poll_fast_charge.load(Ordering::Relaxed)
+                    && !poll_busy.load(Ordering::Relaxed)
+                    && ready_ids
+                        .iter()
+                        .any(|id| seen_ready_ids.contains(id) && !idle_fast_charged_ids.contains(id))
+                {
+                    let applied =
+                        tokio::task::spawn_blocking(|| apply_idle_usb_fast_charge(true))
+                            .await
+                            .unwrap_or(0);
+                    if applied > 0 {
+                        idle_fast_charged_ids.extend(ready_ids.iter().cloned());
+                    }
+                } else if !poll_fast_charge.load(Ordering::Relaxed) {
+                    idle_fast_charged_ids.clear();
+                }
+                seen_ready_ids.extend(ready_ids);
+
                 let sig: Vec<(String, bool)> = devices
                     .iter()
                     .map(|d| (d.id.clone(), d.needs_driver_install))
@@ -404,6 +444,7 @@ async fn backend_loop(
                     udid,
                     dev_name,
                     dock_auto_trim_bars,
+                    usb_fast_charge_flag.load(Ordering::Relaxed),
                     Arc::clone(&frames),
                     Arc::clone(&audio),
                     in_rx,
@@ -424,6 +465,21 @@ async fn backend_loop(
                 dock_auto_trim_bars = enabled;
                 if let Some(tx) = &active_input_tx {
                     let _ = tx.send(InputCommand::SetAutoTrimBars(enabled));
+                }
+            }
+            BackendCommand::SetFastCharge(enabled) => {
+                usb_fast_charge_flag.store(enabled, Ordering::Relaxed);
+                if let Some(tx) = &active_input_tx {
+                    let _ = tx.send(InputCommand::SetFastCharge(enabled));
+                } else if !usb_session_busy.load(Ordering::Relaxed)
+                    && !driver_install_busy.load(Ordering::Relaxed)
+                {
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            apply_idle_usb_fast_charge(enabled)
+                        })
+                        .await;
+                    });
                 }
             }
             BackendCommand::Disconnect => {
@@ -579,6 +635,7 @@ mod tests {
             audio,
             "ScreenX-Test".into(),
             false,
+            true,
             true,
             cmd_rx,
             event_tx,

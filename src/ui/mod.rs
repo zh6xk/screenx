@@ -308,6 +308,21 @@ impl ScreenXApp {
         self.apply_rotation(next);
     }
 
+    fn set_usb_fast_charge(&mut self, enabled: bool) {
+        self.settings.usb_fast_charge = enabled;
+        let _ = self
+            .backend
+            .cmd_tx
+            .send(BackendCommand::SetFastCharge(enabled));
+        let t = self.settings.language.strings();
+        let msg = if enabled {
+            t.toast_fast_charge_on
+        } else {
+            t.toast_fast_charge_off
+        };
+        self.toast = Some((msg.to_string(), Instant::now()));
+    }
+
     fn open_recordings_folder(&mut self) {
         let dir = resolve_recordings_dir(&self.settings.record_output_dir);
         let _ = std::fs::create_dir_all(&dir);
@@ -898,6 +913,10 @@ impl ScreenXApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::O)) {
             self.trigger_ocr();
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::F)) {
+            let next = !self.settings.usb_fast_charge;
+            self.set_usb_fast_charge(next);
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Comma)) {
             self.drawer = if self.drawer == ActiveDrawer::Display {
                 ActiveDrawer::None
@@ -1187,7 +1206,7 @@ impl ScreenXApp {
         let t = self.settings.language.strings();
         let body_rect = ui.available_rect_before_wrap();
         let card_w = 390.0_f32.min((body_rect.width() - 32.0).max(240.0));
-        let card_h = 252.0_f32.min((body_rect.height() - 40.0).max(200.0));
+        let card_h = 282.0_f32.min((body_rect.height() - 40.0).max(220.0));
         let center_rect = Rect::from_center_size(
             Pos2::new(body_rect.center().x, body_rect.center().y - 6.0),
             Vec2::new(card_w, card_h),
@@ -1388,7 +1407,8 @@ impl ScreenXApp {
                         }
                     }
 
-                    // Clean subtle hairline + auto-connect toggle + compact quick language selector
+                    // Clean subtle hairline + auto-connect & USB Fast Charge toggles + quick language selector
+                    let mut home_fc_toggled: Option<bool> = None;
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui
@@ -1418,6 +1438,30 @@ impl ScreenXApp {
                                 });
                         });
                     });
+                    ui.horizontal(|ui| {
+                        let fc_resp = ui
+                            .checkbox(
+                                &mut self.settings.usb_fast_charge,
+                                RichText::new(t.usb_fast_charge)
+                                    .size(tokens::text::CAPTION)
+                                    .color(palette.text_secondary),
+                            )
+                            .on_hover_text(t.usb_fast_charge_tip);
+                        if fc_resp.changed() {
+                            home_fc_toggled = Some(self.settings.usb_fast_charge);
+                        }
+                        let (bolt_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        let bolt_col = if self.settings.usb_fast_charge {
+                            palette.amber_highlight
+                        } else {
+                            palette.text_muted
+                        };
+                        paint_icon(ui.painter(), bolt_r, UiIcon::Bolt, bolt_col);
+                    });
+                    if let Some(enabled) = home_fc_toggled {
+                        self.set_usb_fast_charge(enabled);
+                    }
                 });
 
                 // Quiet single-line AirPlay readiness footer
@@ -2039,6 +2083,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut restart_airplay = false;
                 let mut close_drawer = false;
                 let mut auto_trim_changed: Option<bool> = None;
+                let mut fast_charge_changed: Option<bool> = None;
                 let mut open_recordings = false;
                 let mut pick_recording_dir = false;
                 let mut reset_recording_dir = false;
@@ -2135,6 +2180,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 }
                                 restart_airplay = acts.restart_airplay;
                                 auto_trim_changed = acts.auto_trim_changed;
+                                fast_charge_changed = acts.fast_charge_changed;
                                 open_recordings = acts.open_recordings;
                                 pick_recording_dir = acts.pick_recording_dir;
                                 reset_recording_dir = acts.reset_recording_dir;
@@ -2172,6 +2218,9 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                         t.toast_auto_trim_off
                     };
                     self.toast = Some((msg.to_string(), Instant::now()));
+                }
+                if let Some(enabled) = fast_charge_changed {
+                    self.set_usb_fast_charge(enabled);
                 }
                 if open_recordings {
                     self.open_recordings_folder();
@@ -2791,6 +2840,32 @@ mod tests {
             assert!(!s.settings_title.is_empty());
             assert!(!s.ocr_title.is_empty());
             assert!(!s.language.is_empty());
+            assert!(!s.usb_fast_charge.is_empty());
+            assert!(!s.usb_fast_charge_tip.is_empty());
+            assert!(!s.toast_fast_charge_on.is_empty());
+            assert!(!s.toast_fast_charge_off.is_empty());
         }
+    }
+
+    #[test]
+    fn test_usb_fast_charge_settings_default_and_serde_backward_compat() {
+        let def = DisplaySettings::default();
+        assert!(def.usb_fast_charge);
+
+        // Older v0.0.5 settings.json without `usb_fast_charge` must default to `true`
+        let mut val = serde_json::to_value(&def).expect("serialize settings");
+        val.as_object_mut()
+            .expect("json object")
+            .remove("usb_fast_charge");
+        let migrated: DisplaySettings =
+            serde_json::from_value(val).expect("deserialize legacy settings");
+        assert!(migrated.usb_fast_charge);
+
+        // Explicit `false` persists cleanly across save/load
+        let mut off = DisplaySettings::default();
+        off.usb_fast_charge = false;
+        let raw = serde_json::to_string(&off).expect("serialize off");
+        let loaded: DisplaySettings = serde_json::from_str(&raw).expect("deserialize off");
+        assert!(!loaded.usb_fast_charge);
     }
 }

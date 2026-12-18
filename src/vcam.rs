@@ -151,11 +151,22 @@ fn find_vcam_dll() -> Option<PathBuf> {
             if sibling.exists() {
                 return Some(sibling);
             }
+            if let Some(root) = dir.parent().and_then(|d| d.parent()) {
+                for rel in [
+                    r"target\release\screenx_vcam.dll",
+                    r"vcam_dll\target\release\screenx_vcam.dll",
+                ] {
+                    let cand = root.join(rel);
+                    if cand.exists() {
+                        return Some(cand);
+                    }
+                }
+            }
         }
     }
     let fallbacks = [
-        PathBuf::from(r"E:\AI\screenX\target\release\screenx_vcam.dll"),
-        PathBuf::from(r"E:\AI\screenX\vcam_dll\target\release\screenx_vcam.dll"),
+        PathBuf::from(r"target\release\screenx_vcam.dll"),
+        PathBuf::from(r"vcam_dll\target\release\screenx_vcam.dll"),
         PathBuf::from("screenx_vcam.dll"),
     ];
     fallbacks.into_iter().find(|p| p.exists())

@@ -6,25 +6,32 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.7)
+## Features (v0.0.8)
 
 - **Pure Rust Win32 + Direct3D 11 Architecture**:
   - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL driver overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
   - Dedicated child-HWND **Direct3D 11 Flip Model** double-buffered video renderer with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom bicubic scaling.
+- **Lightweight GPU Image Filters (D3D11 Pixel Shader)**:
+  - Real-time halo-free luma **Sharpness**, **Brightness**, and smart **Vibrance** sliders executed directly inside the pre-compiled D3D11 pixel shader (0% CPU, 0 MB extra RAM) with one-click Reset.
+- **Instant Replay (`Ctrl+Shift+S`) & Recording Quality / Encoder Presets**:
+  - Zero-CPU compressed H.264/HEVC + 48 kHz LPCM ring buffer (`15s` / `30s` / `60s`, 0 MB RAM when OFF) saves on-demand highlight clips without continuous re-encoding.
+  - Choose recording quality (**Balanced**, **High**, **Ultra**) and hardware encoder (**Auto GPU**, **NVIDIA NVENC**, **Intel QSV**, **AMD AMF**, or **CPU x264**), plus custom output folder selection.
+- **Borderless PiP (`Ctrl+Shift+P`) & Multi-Device Support**:
+  - Floating Always-on-Top borderless Picture-in-Picture mode with exact aspect-ratio snapping, drag-anywhere window movement, and top-edge hover exit pill.
+  - Switch between multiple plugged-in iPhones/iPads live from Settings, or open true simultaneous side-by-side windows via the **New Window** button (`screenx.exe --device <UDID>`).
+- **Live Audio Output Device Selector**:
+  - Hot-swap 48 kHz lossless WASAPI audio playback between Speakers, Headsets, USB DACs, or Virtual Cables without interrupting mirroring.
+- **System Tray, Auto-Popup & Auto-Update Checker**:
+  - Optional Minimize/Close to Windows System Tray (`Shell_NotifyIconW`) with quick tray menu (`Show/Hide`, `USB Fast Charge`, `Quit`) and automatic window restore when plugging in an iPhone or iPad.
+  - Zero-bloat Windows `winhttp.dll` GitHub Releases update checker with one-click installer download.
 - **Apple USB Fast Charge (`Ctrl+Shift+F`)**:
-  - Built-in Apple USB Extra-Current handshake (`0x40 / 0x6400`) unlocks high-current USB charging while gaming & mirroring (or while plugged in on the Home screen), with live ON/OFF toggling from the Home card or Settings.
+  - Built-in Apple USB Extra-Current handshake (`0x40 / 0x6400`) unlocks high-current USB charging while gaming & mirroring (or while plugged in on the Home screen), with live ON/OFF toggling from the Home card, Settings, or System Tray.
 - **Standalone Zero-Delay Mirroring on Clean PCs**:
   - Bundles official **FFmpeg 7.1.5 LGPL-2.1** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) so fresh Windows 10/11 PCs get full zero-copy 3-thread 60fps native decoding right out of the box — no third-party mirroring software required.
   - Built-in zero-reboot `libusb-win32` Composite Parent driver setup with clean public-DER certificate installation — works on fresh PCs without iTunes or 3uTools.
 - **Multi-Language UI (English Default)**:
   - Launches in **English** by default with instant 1-click switching to **Bahasa Indonesia**, **Español**, **Français**, **Deutsch**, **Português**, and **Tiếng Việt** from the Home card or **Settings → Appearance → Language**.
-- **Zero Black Bars & Long-Session Stability**:
-  - Adaptive aspect-ratio window sizing matches portrait, landscape, and rotated iPhone/iPad screens with zero black bars.
-  - Self-healing USB heartbeat, 20-second lockdown keep-alive, 8-URB ring recovery, Windows keep-awake, and automatic mid-session reconnect keep streams running for hours without drops.
-- **Zero-Delay MP4 Recording (`Ctrl+R`) & Custom Output Folder**:
-  - Zero-copy planar YUV recording pipeline (`h264_nvenc` / `libx264` + AAC) adds 0 ms mirroring delay, with a native Explorer folder picker and one-click Open Folder in Settings.
-- **48 kHz Lossless Stereo Audio & Built-in Utilities**:
-  - Native Windows **WASAPI** (`cpal`) playback at 48 kHz stereo with live volume & mute controls.
+- **Built-in Utilities**:
   - **Screen OCR (`Ctrl+Shift+O`)**: Native Windows WinRT `OcrEngine` text detection & one-click copy.
   - **Virtual Camera & Virtual Audio (`Ctrl+Shift+V`)**: Pure Rust DirectShow bridge (`ScreenX Virtual Camera` & `ScreenX Virtual Audio`) for OBS Studio and Discord.
 
@@ -33,7 +40,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.7-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.8-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -67,7 +74,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.7-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.8-x64.exe` with its `.sha256` checksum.
 
 ---
 
@@ -76,12 +83,14 @@ The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl+R` | Start / stop MP4 screen recording |
+| `Ctrl+Shift+S` | Save Instant Replay clip (15s / 30s / 60s) |
+| `Ctrl+Shift+P` | Toggle Borderless PiP (Always-on-Top floating corner) |
 | `Ctrl+Shift+O` | Scan mirrored screen text with Windows OCR |
 | `Ctrl+Shift+V` | Toggle Virtual Camera & Virtual Audio (OBS / Discord) |
 | `Ctrl+Shift+F` | Toggle Apple USB Fast Charge |
 | `Ctrl+,` | Toggle Settings inspector |
 | `F11` | Toggle fullscreen |
-| `Esc` | Exit fullscreen or close Settings / OCR panel |
+| `Esc` | Exit fullscreen, Borderless PiP, or close Settings / OCR panel |
 
 ---
 

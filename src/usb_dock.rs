@@ -444,7 +444,7 @@ pub(crate) fn normalize_udid(s: &str) -> String {
         .collect()
 }
 
-fn udids_match(target: &str, candidate: &str) -> bool {
+pub(crate) fn udids_match(target: &str, candidate: &str) -> bool {
     let t = normalize_udid(target);
     let c = normalize_udid(candidate);
     if t.is_empty() || c.is_empty() {
@@ -947,6 +947,10 @@ fn find_target_device(api: &LibUsb0, target_udid: &str) -> Option<DiscoveredAppl
             .find(|d| udids_match(target_udid, &d.serial_norm))
         {
             return Some(matched.clone());
+        }
+        // When a specific real UDID is requested (e.g. Multi-Device `--device <UDID>`), never hijack another device.
+        if !target_udid.to_ascii_uppercase().starts_with("USB-") {
+            return None;
         }
     }
     if devs.len() == 1 {
@@ -5371,16 +5375,22 @@ fn handle_dock_frame(
                                 };
                             let is_keyframe = emit_params_now || has_idr;
 
-                            if !annex_b.is_empty()
-                                && let Some(sink) = st.video_sink.as_mut()
-                            {
-                                sink.push(
-                                    std::mem::take(&mut annex_b),
+                            if !annex_b.is_empty() {
+                                frames.replay_buffer().push_video_au(
+                                    &annex_b,
                                     is_keyframe,
+                                    is_hevc,
                                     &st.cached_param_sets,
-                                    frames,
-                                    "USB Dock Connector",
-                                )?;
+                                );
+                                if let Some(sink) = st.video_sink.as_mut() {
+                                    sink.push(
+                                        std::mem::take(&mut annex_b),
+                                        is_keyframe,
+                                        &st.cached_param_sets,
+                                        frames,
+                                        "USB Dock Connector",
+                                    )?;
+                                }
                             }
                         }
                     }

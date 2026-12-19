@@ -22,15 +22,19 @@ use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
     DisplaySettings, FrameStore, OcrResult, Rotation, VideoFrame,
 };
-use crate::ui::panels::{ActiveDrawer, draw_display_drawer, draw_ocr_drawer};
+use crate::ui::panels::{
+    ActiveDrawer, DisplayDrawerContext, draw_display_drawer, draw_ocr_drawer,
+};
 use crate::ui::theme::{
     MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
     paint_icon, section_card, semibold, semibold_family, tokens,
 };
+use crate::updater::{ReleaseInfo, UpdateCheckOutcome, check_latest_release, open_url_in_browser};
 use crate::vcam::VirtualCamBridge;
 use crate::window_fx;
 
 const STREAM_TOP_BAR_H: f32 = 34.0;
+const PIP_HOVER_BAR_H: f32 = 28.0;
 const HOME_TOP_BAR_H: f32 = 38.0;
 const HOME_DEFAULT_SIZE: Vec2 = Vec2::new(780.0, 560.0);
 const MIN_WIN_W: f32 = 220.0;
@@ -46,6 +50,7 @@ pub struct ScreenXApp {
     airplay_name_draft: String,
 
     // Connection & Auto-Driver state
+    pinned_udid: Option<String>,
     devices: Vec<DiscoveredDevice>,
     connected_name: Option<String>,
     connected_transport: Option<ConnectionTransport>,
@@ -61,16 +66,29 @@ pub struct ScreenXApp {
     airplay_info: Option<(String, String, u16)>,
     status_line: String,
 
-    // Native Recording & Virtual Camera
+    // Audio output selector, Native Recording, Instant Replay & Virtual Camera
+    audio_output_devices: Vec<String>,
+    audio_devices_loaded: bool,
     recorder: Option<ScreenRecorder>,
     rec_saving: bool,
     rec_done_rx: Receiver<Result<(PathBuf, Duration), String>>,
     rec_done_tx: Sender<Result<(PathBuf, Duration), String>>,
+    replay_saving: bool,
+    replay_done_rx: Receiver<Result<(PathBuf, Duration), String>>,
+    replay_done_tx: Sender<Result<(PathBuf, Duration), String>>,
     folder_pick_rx: Receiver<Option<PathBuf>>,
     folder_pick_tx: Sender<Option<PathBuf>>,
     folder_pick_busy: bool,
     last_saved_settings: DisplaySettings,
     vcam: Option<VirtualCamBridge>,
+
+    // GitHub Auto-Update checker & System Tray auto-popup state
+    update_checking: bool,
+    update_manual_check: bool,
+    available_update: Option<ReleaseInfo>,
+    update_rx: Receiver<Result<UpdateCheckOutcome, String>>,
+    update_tx: Sender<Result<UpdateCheckOutcome, String>>,
+    popup_requested: bool,
 
     // Video GPU texture & dedicated Direct3D 11 / Direct3D 9 / OpenGL child-HWND stage
     texture: Option<TextureHandle>,
@@ -78,7 +96,7 @@ pub struct ScreenXApp {
     video_stage: Option<VideoStageController>,
     pending_stage_cfg: StageConfig,
 
-    // Adaptive zero-black-bars window sizing state
+    // Adaptive zero-black-bars window sizing & Borderless PiP state
     parent_hwnd: isize,
     pre_stream_home_size: Vec2,
     pending_restore_home_size: bool,
@@ -90,6 +108,8 @@ pub struct ScreenXApp {
     last_resize_dir: Option<ResizeDirection>,
     last_sent_inner_size: Option<(Vec2, Instant)>,
     was_max_or_fs: bool,
+    pip_mode: bool,
+    pip_window_positioned: bool,
 
     // Window & Hover HUD state
     drawer: ActiveDrawer,
@@ -117,6 +137,7 @@ impl ScreenXApp {
         audio: Arc<AudioPlayer>,
         backend: BackendChannels,
         settings: DisplaySettings,
+        pinned_udid: Option<String>,
     ) -> Self {
         install_system_fonts(egui_ctx);
 
@@ -127,19 +148,23 @@ impl ScreenXApp {
 
         let (ocr_tx, ocr_rx) = unbounded();
         let (rec_done_tx, rec_done_rx) = unbounded();
+        let (replay_done_tx, replay_done_rx) = unbounded();
         let (folder_pick_tx, folder_pick_rx) = unbounded();
+        let (update_tx, update_rx) = unbounded();
         let airplay_name_draft = settings.airplay_name.clone();
         let last_always_on_top = settings.always_on_top;
         let last_saved_settings = settings.clone();
+        let auto_check_updates = settings.auto_check_updates && pinned_udid.is_none();
 
         let initial_status = settings.language.strings().status_ready_usb.to_string();
 
-        Self {
+        let mut app = Self {
             frames,
             audio,
             backend,
             settings,
             airplay_name_draft,
+            pinned_udid,
             devices: Vec::new(),
             connected_name: None,
             connected_transport: None,
@@ -154,15 +179,26 @@ impl ScreenXApp {
             driver_installing: None,
             airplay_info: None,
             status_line: initial_status,
+            audio_output_devices: Vec::new(),
+            audio_devices_loaded: false,
             recorder: None,
             rec_saving: false,
             rec_done_rx,
             rec_done_tx,
+            replay_saving: false,
+            replay_done_rx,
+            replay_done_tx,
             folder_pick_rx,
             folder_pick_tx,
             folder_pick_busy: false,
             last_saved_settings,
             vcam: None,
+            update_checking: false,
+            update_manual_check: false,
+            available_update: None,
+            update_rx,
+            update_tx,
+            popup_requested: false,
             texture: None,
             last_uploaded_seq: 0,
             video_stage: None,
@@ -178,6 +214,8 @@ impl ScreenXApp {
             last_resize_dir: None,
             last_sent_inner_size: None,
             was_max_or_fs: false,
+            pip_mode: false,
+            pip_window_positioned: false,
             drawer: ActiveDrawer::None,
             effects_applied: false,
             effects_dirty: true,
@@ -192,7 +230,12 @@ impl ScreenXApp {
             ocr_show_overlay: true,
             ocr_rx,
             ocr_tx,
+        };
+
+        if auto_check_updates {
+            app.trigger_update_check(false);
         }
+        app
     }
 
     fn connect_usb_device(&mut self, udid: String, name: &str) {
@@ -230,12 +273,14 @@ impl ScreenXApp {
             self.toast = Some((t.toast_rec_saving_prev.to_string(), Instant::now()));
         } else {
             let rec_dir = resolve_recordings_dir(&self.settings.record_output_dir);
-            match ScreenRecorder::start(
+            match ScreenRecorder::start_with_profile(
                 Arc::clone(&self.frames),
                 Arc::clone(&self.audio),
                 self.settings.record_mic_mode,
                 self.settings.rotation,
                 Some(&rec_dir),
+                self.settings.record_quality,
+                self.settings.record_encoder,
             ) {
                 Ok(rec) => {
                     let mic_info = lang.mic_label(self.settings.record_mic_mode);
@@ -321,6 +366,139 @@ impl ScreenXApp {
             t.toast_fast_charge_off
         };
         self.toast = Some((msg.to_string(), Instant::now()));
+    }
+
+    fn refresh_audio_devices(&mut self) {
+        self.audio_output_devices = AudioPlayer::list_output_devices();
+        self.audio_devices_loaded = true;
+    }
+
+    fn switch_audio_output_device(&mut self, desired_name: String) {
+        let t = self.settings.language.strings();
+        match self.audio.set_output_device(&desired_name) {
+            Ok(actual) => {
+                self.toast = Some((
+                    format!("{} {actual}", t.toast_audio_switched_prefix),
+                    Instant::now(),
+                ));
+            }
+            Err(e) => {
+                self.toast = Some((
+                    format!("{} {e}", t.toast_audio_switch_failed),
+                    Instant::now(),
+                ));
+            }
+        }
+    }
+
+    fn set_replay_enabled(&mut self, enabled: bool) {
+        self.settings.replay_enabled = enabled;
+        self.frames
+            .replay_buffer()
+            .set_duration_secs(self.settings.replay_duration_secs);
+        self.frames.replay_buffer().set_enabled(enabled);
+        let t = self.settings.language.strings();
+        if enabled {
+            self.toast = Some((
+                format!(
+                    "{} ({}s)",
+                    t.toast_replay_armed_prefix, self.settings.replay_duration_secs
+                ),
+                Instant::now(),
+            ));
+        } else {
+            self.toast = Some((t.toast_replay_off.to_string(), Instant::now()));
+        }
+    }
+
+    fn trigger_save_replay(&mut self) {
+        let t = self.settings.language.strings();
+        if !self.settings.replay_enabled {
+            self.set_replay_enabled(true);
+            return;
+        }
+        if self.replay_saving {
+            return;
+        }
+        self.replay_saving = true;
+        self.toast = Some((t.toast_replay_saving.to_string(), Instant::now()));
+        let rec_dir = resolve_recordings_dir(&self.settings.record_output_dir);
+        self.frames.replay_buffer().save_replay_async(
+            rec_dir,
+            self.settings.rotation,
+            self.settings.record_quality,
+            self.settings.record_encoder,
+            self.replay_done_tx.clone(),
+        );
+    }
+
+    fn trigger_update_check(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_manual_check = manual;
+        let tx = self.update_tx.clone();
+        let frames = Arc::clone(&self.frames);
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        std::thread::Builder::new()
+            .name("screenx-update-check".into())
+            .spawn(move || {
+                let res = check_latest_release(&current);
+                let _ = tx.send(res);
+                frames.request_repaint();
+            })
+            .ok();
+    }
+
+    fn launch_device_window(&mut self, udid: &str) {
+        if let Ok(exe) = std::env::current_exe()
+            && std::process::Command::new(exe)
+                .args(["--device", udid])
+                .spawn()
+                .is_ok()
+        {
+            let t = self.settings.language.strings();
+            self.toast = Some((t.toast_new_window_opened.to_string(), Instant::now()));
+        }
+    }
+
+    fn toggle_pip_mode(&mut self, ctx: &egui::Context) {
+        if self.connected_name.is_none() && !self.pip_mode {
+            return;
+        }
+        let next = !self.pip_mode;
+        if next {
+            if self.is_fullscreen {
+                self.is_fullscreen = false;
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+            }
+            if self.is_maximized {
+                self.is_maximized = false;
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
+            self.drawer = ActiveDrawer::None;
+            self.pip_mode = true;
+            self.pip_window_positioned = false;
+            self.last_fitted_video_dims = None;
+            self.effects_dirty = true;
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+            let t = self.settings.language.strings();
+            self.toast = Some((t.toast_pip_on.to_string(), Instant::now()));
+        } else {
+            self.pip_mode = false;
+            self.pip_window_positioned = false;
+            self.last_fitted_video_dims = None;
+            self.effects_dirty = true;
+            let level = if self.settings.always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            let t = self.settings.language.strings();
+            self.toast = Some((t.toast_pip_off.to_string(), Instant::now()));
+        }
     }
 
     fn open_recordings_folder(&mut self) {
@@ -452,8 +630,45 @@ impl ScreenXApp {
         let eff_drawer_w = if drawer_open { drawer_w } else { 0.0 };
 
         // 1. Auto-fit immediately when first frame arrives, device resolution/rotation changes,
-        //    or when returning to windowed mode from maximized/fullscreen.
+        //    PiP toggles, or when returning to windowed mode from maximized/fullscreen.
         if self.last_fitted_video_dims != Some((disp_w, disp_h)) || exited_max_or_fs {
+            if self.pip_mode {
+                let (max_pip_w, max_pip_h) = if disp_w <= disp_h {
+                    (work.width() * 0.36, (work.height() * 0.42).clamp(240.0, 480.0))
+                } else {
+                    ((work.width() * 0.34).clamp(300.0, 540.0), work.height() * 0.40)
+                };
+                let target = snap_stage_to_exact_aspect_points(
+                    max_pip_w,
+                    max_pip_h,
+                    disp_w,
+                    disp_h,
+                    max_pip_w,
+                    max_pip_h,
+                    160.0,
+                    140.0,
+                    0.0,
+                    0.0,
+                    ppp,
+                );
+                self.last_fitted_video_dims = Some((disp_w, disp_h));
+                self.last_fitted_drawer_open = false;
+                self.resize_settle_at = None;
+                self.resize_origin_size = None;
+                self.last_resize_dir = None;
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
+                self.last_sent_inner_size = Some((target, Instant::now()));
+                if !self.pip_window_positioned {
+                    let corner = Pos2::new(
+                        (work.right() - target.x - 20.0).max(work.left() + 8.0),
+                        (work.bottom() - target.y - 20.0).max(work.top() + 8.0),
+                    );
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(corner));
+                    self.pip_window_positioned = true;
+                }
+                self.last_observed_inner_size = Some(target);
+                return;
+            }
             let target = compute_auto_fit_window_size(
                 disp_w,
                 disp_h,
@@ -537,18 +752,45 @@ impl ScreenXApp {
                 self.resize_settle_at = None;
                 let origin = self.resize_origin_size.take().unwrap_or(sz);
                 let dir = self.last_resize_dir.take();
-                let target = compute_manual_snap_window_size(
-                    sz,
-                    origin,
-                    dir,
-                    disp_w,
-                    disp_h,
-                    work.width(),
-                    work.height(),
-                    bar_h,
-                    eff_drawer_w,
-                    ppp,
-                );
+                let target = if self.pip_mode {
+                    let aspect = (disp_w.max(1) as f32) / (disp_h.max(1) as f32);
+                    let drive_w = match dir {
+                        Some(ResizeDirection::East | ResizeDirection::West) => true,
+                        Some(ResizeDirection::North | ResizeDirection::South) => false,
+                        _ => (sz.x - origin.x).abs() >= (sz.y - origin.y).abs(),
+                    };
+                    let (dw_des, dh_des) = if drive_w {
+                        (sz.x.max(160.0), (sz.x.max(160.0)) / aspect)
+                    } else {
+                        ((sz.y.max(140.0)) * aspect, sz.y.max(140.0))
+                    };
+                    snap_stage_to_exact_aspect_points(
+                        dw_des,
+                        dh_des,
+                        disp_w,
+                        disp_h,
+                        work.width() * 0.70,
+                        work.height() * 0.70,
+                        160.0,
+                        140.0,
+                        0.0,
+                        0.0,
+                        ppp,
+                    )
+                } else {
+                    compute_manual_snap_window_size(
+                        sz,
+                        origin,
+                        dir,
+                        disp_w,
+                        disp_h,
+                        work.width(),
+                        work.height(),
+                        bar_h,
+                        eff_drawer_w,
+                        ppp,
+                    )
+                };
                 let already_sent_same = self.last_sent_inner_size.is_some_and(|(sent, when)| {
                     when.elapsed() < Duration::from_millis(500)
                         && (target.x - sent.x).abs() <= 1.5
@@ -567,6 +809,25 @@ impl ScreenXApp {
         while let Ok(ev) = self.backend.event_rx.try_recv() {
             match ev {
                 BackendEvent::DevicesUpdated(devs) => {
+                    let prev_ready: Vec<String> = self
+                        .devices
+                        .iter()
+                        .filter(|d| !d.needs_driver_install)
+                        .map(|d| d.id.clone())
+                        .collect();
+                    let newly_plugged_ready = devs.iter().any(|d| {
+                        !d.needs_driver_install
+                            && !prev_ready
+                                .iter()
+                                .any(|old| crate::usb_dock::udids_match(old, &d.id))
+                    });
+                    if newly_plugged_ready
+                        && self.settings.auto_popup_on_usb
+                        && self.pinned_udid.is_none()
+                    {
+                        self.popup_requested = true;
+                    }
+
                     if let Some(ref blocked) = self.blocked_auto_udid {
                         if !devs.iter().any(|d| &d.id == blocked) {
                             self.blocked_auto_udid = None;
@@ -591,12 +852,21 @@ impl ScreenXApp {
                         && self.driver_installing.is_none()
                         && self.auto_reconnect_target.is_none()
                     {
-                        if let Some(ready) = self
-                            .devices
-                            .iter()
-                            .find(|d| !d.needs_driver_install)
-                            .cloned()
-                        {
+                        let ready_opt = if let Some(ref pin) = self.pinned_udid {
+                            self.devices
+                                .iter()
+                                .find(|d| {
+                                    !d.needs_driver_install
+                                        && crate::usb_dock::udids_match(pin, &d.id)
+                                })
+                                .cloned()
+                        } else {
+                            self.devices
+                                .iter()
+                                .find(|d| !d.needs_driver_install)
+                                .cloned()
+                        };
+                        if let Some(ready) = ready_opt {
                             if self.blocked_auto_udid.as_deref() != Some(ready.id.as_str()) {
                                 self.connect_usb_device(ready.id, &ready.name);
                             }
@@ -679,6 +949,9 @@ impl ScreenXApp {
                     self.last_fitted_drawer_open = false;
                     self.pending_restore_home_size = false;
                     self.last_pointer_move = Instant::now();
+                    if self.settings.auto_popup_on_usb && transport == ConnectionTransport::Usb {
+                        self.popup_requested = true;
+                    }
                     let t = self.settings.language.strings();
                     self.status_line = format!("{} {device_name}...", t.status_preparing_prefix);
                 }
@@ -727,6 +1000,10 @@ impl ScreenXApp {
                     self.apply_rotation(Rotation::Deg0);
                     if self.is_fullscreen {
                         self.is_fullscreen = false;
+                    }
+                    if self.pip_mode {
+                        self.pip_mode = false;
+                        self.pip_window_positioned = false;
                     }
                     let t = self.settings.language.strings();
                     if self.auto_reconnect_target.is_some() {
@@ -821,6 +1098,68 @@ impl ScreenXApp {
         if let Some(auto_rot) = self.frames.take_pending_auto_rotation() {
             self.apply_rotation(auto_rot);
         }
+
+        while let Ok(res) = self.replay_done_rx.try_recv() {
+            let t = self.settings.language.strings();
+            self.replay_saving = false;
+            match res {
+                Ok((path, dur)) if path.is_file() => {
+                    let file_name = path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    self.toast = Some((
+                        format!(
+                            "{} ({:.0}{}): {file_name}",
+                            t.toast_replay_saved_prefix,
+                            dur.as_secs_f32(),
+                            t.toast_rec_saved_sec
+                        ),
+                        Instant::now(),
+                    ));
+                }
+                Ok(_) => {
+                    self.toast = Some((t.toast_rec_save_missing.to_string(), Instant::now()));
+                }
+                Err(err) => {
+                    self.toast = Some((
+                        format!("{} {err}", t.toast_replay_failed_prefix),
+                        Instant::now(),
+                    ));
+                }
+            }
+        }
+
+        while let Ok(res) = self.update_rx.try_recv() {
+            let t = self.settings.language.strings();
+            self.update_checking = false;
+            let manual = std::mem::take(&mut self.update_manual_check);
+            match res {
+                Ok(UpdateCheckOutcome::UpdateAvailable(info)) => {
+                    self.available_update = Some(info.clone());
+                    if manual {
+                        self.toast = Some((
+                            format!("{} v{}", t.update_available_prefix, info.version),
+                            Instant::now(),
+                        ));
+                    }
+                }
+                Ok(UpdateCheckOutcome::UpToDate { .. }) => {
+                    self.available_update = None;
+                    if manual {
+                        self.toast = Some((t.toast_update_latest.to_string(), Instant::now()));
+                    }
+                }
+                Err(err) => {
+                    if manual {
+                        self.toast = Some((
+                            format!("{} {err}", t.toast_update_failed_prefix),
+                            Instant::now(),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     fn trigger_ocr(&mut self) {
@@ -902,9 +1241,26 @@ impl ScreenXApp {
             self.toggle_fullscreen(ctx);
             return;
         }
+        if self.pip_mode
+            && self.drawer == ActiveDrawer::None
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.toggle_pip_mode(ctx);
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
             if self.connected_name.is_some() || self.recorder.is_some() {
                 self.toggle_recording();
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
+            if self.connected_name.is_some() || self.pip_mode {
+                self.toggle_pip_mode(ctx);
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
+            if self.connected_name.is_some() {
+                self.trigger_save_replay();
             }
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V)) {
@@ -1378,27 +1734,43 @@ impl ScreenXApp {
                                                             );
                                                         }
                                                     }
-                                                } else if ui
-                                                    .add(
-                                                        egui::Button::new(semibold(
-                                                            t.connect_btn,
-                                                            tokens::text::CAPTION,
-                                                            Color32::WHITE,
-                                                        ))
-                                                        .fill(palette.accent)
-                                                        .stroke(Stroke::NONE)
-                                                        .corner_radius(CornerRadius::same(
-                                                            tokens::radius::MD,
-                                                        ))
-                                                        .min_size(Vec2::new(96.0, 28.0)),
+                                                } else {
+                                                    if icon_tile_button(
+                                                        ui,
+                                                        UiIcon::NewWindow,
+                                                        false,
+                                                        true,
+                                                        palette,
+                                                        28.0,
                                                     )
-                                                    .on_hover_cursor(
-                                                        egui::CursorIcon::PointingHand,
-                                                    )
+                                                    .on_hover_text(t.open_new_window_tip)
                                                     .clicked()
-                                                {
-                                                    self.blocked_auto_udid = None;
-                                                    self.connect_usb_device(dev.id, &dev.name);
+                                                    {
+                                                        self.launch_device_window(&dev.id);
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(semibold(
+                                                                t.connect_btn,
+                                                                tokens::text::CAPTION,
+                                                                Color32::WHITE,
+                                                            ))
+                                                            .fill(palette.accent)
+                                                            .stroke(Stroke::NONE)
+                                                            .corner_radius(CornerRadius::same(
+                                                                tokens::radius::MD,
+                                                            ))
+                                                            .min_size(Vec2::new(82.0, 28.0)),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.blocked_auto_udid = None;
+                                                        self.connect_usb_device(dev.id, &dev.name);
+                                                    }
                                                 }
                                             },
                                         );
@@ -1464,9 +1836,46 @@ impl ScreenXApp {
                     }
                 });
 
+                // Subtle update banner when a newer GitHub release is available
+                if let Some(rel) = self.available_update.clone() {
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(palette.accent_soft)
+                        .stroke(Stroke::new(1.0, palette.accent))
+                        .corner_radius(CornerRadius::same(tokens::radius::LG))
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(semibold(
+                                    format!("{} v{}", t.update_available_prefix, rel.version),
+                                    tokens::text::CAPTION,
+                                    palette.text_primary,
+                                ));
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(
+                                        egui::Button::new(semibold(
+                                            t.download_update_btn,
+                                            tokens::text::MICRO,
+                                            Color32::WHITE,
+                                        ))
+                                        .fill(palette.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                        .min_size(Vec2::new(68.0, 22.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_url_in_browser(&rel.download_url);
+                                }
+                            });
+                        });
+                }
+
                 // Quiet single-line AirPlay readiness footer
                 if let Some((name, ip, _)) = &self.airplay_info {
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new(format!("Wi-Fi AirPlay • {name} ({ip})"))
                             .size(tokens::text::MICRO)
@@ -1493,7 +1902,10 @@ impl ScreenXApp {
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
         );
 
-        let right_controls_reserve = if self.recorder.is_some() { 286.0 } else { 256.0 };
+        let mut right_controls_reserve = if self.recorder.is_some() { 314.0 } else { 284.0 };
+        if self.settings.replay_enabled {
+            right_controls_reserve += 28.0;
+        }
         let drag_zone = Rect::from_min_max(
             bar_rect.left_top(),
             Pos2::new(
@@ -1636,6 +2048,20 @@ impl ScreenXApp {
                         self.toggle_fullscreen(ctx);
                     }
 
+                    // Borderless PiP (Ctrl+Shift+P)
+                    if bar_icon_btn(
+                        ui,
+                        UiIcon::Pip,
+                        self.pip_mode,
+                        Color32::from_rgb(59, 130, 246),
+                        None,
+                    )
+                    .on_hover_text(t.pip_tip)
+                    .clicked()
+                    {
+                        self.toggle_pip_mode(ctx);
+                    }
+
                     // Rotate
                     if bar_icon_btn(
                         ui,
@@ -1703,7 +2129,79 @@ impl ScreenXApp {
                     {
                         self.toggle_recording();
                     }
+
+                    // Instant Replay Save Clip icon (shown cleanly when Replay Buffer is armed)
+                    if self.settings.replay_enabled {
+                        if bar_icon_btn(
+                            ui,
+                            UiIcon::Replay,
+                            self.replay_saving,
+                            Color32::from_rgb(59, 130, 246),
+                            Some(Color32::from_rgb(96, 165, 250)),
+                        )
+                        .on_hover_text(t.replay_save_tip)
+                        .clicked()
+                        {
+                            self.trigger_save_replay();
+                        }
+                    }
                 });
+            },
+        );
+    }
+
+    /// Ultra-minimal hover-only 28px bar shown at top edge in Borderless PiP mode.
+    fn draw_pip_hover_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let bar_rect = ui.max_rect();
+        ui.painter().rect_filled(
+            bar_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(11, 13, 18, 236),
+        );
+        let drag_resp = ui.interact(
+            Rect::from_min_max(
+                bar_rect.left_top(),
+                Pos2::new((bar_rect.right() - 108.0).max(bar_rect.left() + 16.0), bar_rect.bottom()),
+            ),
+            ui.scope_id().with("pip-hover-drag"),
+            Sense::drag(),
+        );
+        if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(bar_rect.shrink2(Vec2::new(6.0, 2.0)))
+                .layout(Layout::right_to_left(Align::Center)),
+            |ui| {
+                let t = self.settings.language.strings();
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if bar_icon_btn(
+                    ui,
+                    UiIcon::Disconnect,
+                    false,
+                    Color32::from_rgb(239, 68, 68),
+                    Some(Color32::from_rgb(248, 113, 113)),
+                )
+                .on_hover_text(t.disconnect_tip)
+                .clicked()
+                {
+                    self.disconnect_session();
+                }
+                if ui
+                    .add(
+                        egui::Button::new(semibold(t.exit_pip, 10.5, Color32::WHITE))
+                            .fill(Color32::from_rgb(46, 130, 255))
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(62.0, 20.0)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.toggle_pip_mode(ctx);
+                }
             },
         );
     }
@@ -1804,11 +2302,15 @@ impl ScreenXApp {
             w: px_w,
             h: px_h,
             parent_maximized_or_fullscreen: self.is_maximized || self.is_fullscreen,
+            pip_mode: self.pip_mode,
             engine: self.settings.render_engine,
             color_space: self.settings.color_space,
             vsync_mode: self.settings.vsync_mode,
             anti_aliasing: self.settings.anti_aliasing,
             rotation: self.settings.rotation,
+            filter_sharpness_x100: (self.settings.filter_sharpness * 100.0).round() as i16,
+            filter_brightness_x100: (self.settings.filter_brightness * 100.0).round() as i16,
+            filter_vibrance_x100: (self.settings.filter_vibrance * 100.0).round() as i16,
         };
 
         if use_native_stage {
@@ -1933,6 +2435,35 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
         let _ = self.backend.cmd_tx.send(BackendCommand::Disconnect);
     }
 
+    fn minimize_to_tray_enabled(&self) -> bool {
+        self.settings.minimize_to_tray && self.pinned_udid.is_none()
+    }
+
+    fn fast_charge_enabled(&self) -> bool {
+        self.settings.usb_fast_charge
+    }
+
+    fn toggle_fast_charge_from_tray(&mut self) {
+        let next = !self.settings.usb_fast_charge;
+        self.set_usb_fast_charge(next);
+        self.settings.save();
+        self.last_saved_settings = self.settings.clone();
+    }
+
+    fn tray_menu_labels(&self) -> (&'static str, &'static str, &'static str, &'static str) {
+        let t = self.settings.language.strings();
+        (t.tray_show, t.tray_hide, t.usb_fast_charge, t.tray_quit)
+    }
+
+    fn on_background_tick(&mut self) -> bool {
+        self.poll_backend_events();
+        std::mem::take(&mut self.popup_requested)
+    }
+
+    fn take_popup_request(&mut self) -> bool {
+        std::mem::take(&mut self.popup_requested)
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, parent_hwnd: isize) {
         let ctx = ui.ctx().clone();
 
@@ -1949,7 +2480,11 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 self.last_pointer_move = Instant::now();
             }
             if vs.take_fullscreen_toggle_request() {
-                self.toggle_fullscreen(&ctx);
+                if self.pip_mode {
+                    self.toggle_pip_mode(&ctx);
+                } else {
+                    self.toggle_fullscreen(&ctx);
+                }
             }
         }
 
@@ -2003,12 +2538,14 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
 
         if self.settings.always_on_top != self.last_always_on_top {
             self.last_always_on_top = self.settings.always_on_top;
-            let level = if self.settings.always_on_top {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            };
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            if !self.pip_mode {
+                let level = if self.settings.always_on_top {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            }
         }
 
         if !self.effects_applied || self.effects_dirty {
@@ -2051,7 +2588,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
             has_frame,
             disp_w,
             disp_h,
-            STREAM_TOP_BAR_H,
+            if self.pip_mode { 0.0 } else { STREAM_TOP_BAR_H },
             tokens::layout::INSPECTOR_W,
         );
 
@@ -2084,6 +2621,15 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut close_drawer = false;
                 let mut auto_trim_changed: Option<bool> = None;
                 let mut fast_charge_changed: Option<bool> = None;
+                let mut audio_device_changed: Option<String> = None;
+                let mut refresh_audio_devices = false;
+                let mut replay_toggled: Option<bool> = None;
+                let mut replay_duration_changed: Option<u16> = None;
+                let mut save_replay_now = false;
+                let mut check_updates_now = false;
+                let mut download_update_url: Option<String> = None;
+                let mut switch_usb_device: Option<(String, String)> = None;
+                let mut open_device_window: Option<String> = None;
                 let mut open_recordings = false;
                 let mut pick_recording_dir = false;
                 let mut reset_recording_dir = false;
@@ -2098,19 +2644,31 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                         .is_some_and(|vs| vs.is_child_cursor_near_top());
                     let near_top = child_near_top
                         || pointer_opt.is_some_and(|p| p.y <= outer_window_rect.top() + 44.0);
-                    let show_stream_bar = !self.is_fullscreen
-                        || !has_frame
-                        || near_top
-                        || self.drawer != ActiveDrawer::None
-                        || self.toast.is_some();
-                    if show_stream_bar {
-                        egui::Panel::top("screenx-stream-topbar")
-                            .resizable(false)
-                            .exact_size(STREAM_TOP_BAR_H)
-                            .frame(Frame::NONE)
-                            .show(ui, |ui| {
-                                self.draw_streaming_top_bar(ui, &ctx);
-                            });
+                    if self.pip_mode {
+                        if !has_frame || near_top {
+                            egui::Panel::top("screenx-pip-topbar")
+                                .resizable(false)
+                                .exact_size(PIP_HOVER_BAR_H)
+                                .frame(Frame::NONE)
+                                .show(ui, |ui| {
+                                    self.draw_pip_hover_bar(ui, &ctx);
+                                });
+                        }
+                    } else {
+                        let show_stream_bar = !self.is_fullscreen
+                            || !has_frame
+                            || near_top
+                            || self.drawer != ActiveDrawer::None
+                            || self.toast.is_some();
+                        if show_stream_bar {
+                            egui::Panel::top("screenx-stream-topbar")
+                                .resizable(false)
+                                .exact_size(STREAM_TOP_BAR_H)
+                                .frame(Frame::NONE)
+                                .show(ui, |ui| {
+                                    self.draw_streaming_top_bar(ui, &ctx);
+                                });
+                        }
                     }
                 } else {
                     egui::Panel::top("screenx-home-topbar")
@@ -2163,17 +2721,30 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 );
                             }
                             ActiveDrawer::Display => {
+                                if !self.audio_devices_loaded {
+                                    self.refresh_audio_devices();
+                                }
                                 let active_rec_dir =
                                     resolve_recordings_dir(&self.settings.record_output_dir);
+                                let dctx = DisplayDrawerContext {
+                                    active_recordings_dir: &active_rec_dir,
+                                    audio_devices: &self.audio_output_devices,
+                                    devices: &self.devices,
+                                    active_udid: self.active_udid.as_deref(),
+                                    vcam_active: self.vcam.is_some(),
+                                    has_video: has_frame,
+                                    replay_buffered_secs: self.frames.replay_buffer().buffered_secs(),
+                                    replay_saving: self.replay_saving,
+                                    update_checking: self.update_checking,
+                                    available_update: self.available_update.as_ref(),
+                                    show_close: true,
+                                };
                                 let acts = draw_display_drawer(
                                     ui,
                                     &palette,
                                     &mut self.settings,
                                     &mut self.airplay_name_draft,
-                                    &active_rec_dir,
-                                    self.vcam.is_some(),
-                                    has_frame,
-                                    true,
+                                    &dctx,
                                 );
                                 if acts.effects_dirty {
                                     self.effects_dirty = true;
@@ -2181,6 +2752,15 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 restart_airplay = acts.restart_airplay;
                                 auto_trim_changed = acts.auto_trim_changed;
                                 fast_charge_changed = acts.fast_charge_changed;
+                                audio_device_changed = acts.audio_device_changed;
+                                refresh_audio_devices = acts.refresh_audio_devices;
+                                replay_toggled = acts.replay_toggled;
+                                replay_duration_changed = acts.replay_duration_changed;
+                                save_replay_now = acts.save_replay_now;
+                                check_updates_now = acts.check_updates_now;
+                                download_update_url = acts.download_update_url;
+                                switch_usb_device = acts.switch_usb_device;
+                                open_device_window = acts.open_device_window;
                                 open_recordings = acts.open_recordings;
                                 pick_recording_dir = acts.pick_recording_dir;
                                 reset_recording_dir = acts.reset_recording_dir;
@@ -2221,6 +2801,35 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 }
                 if let Some(enabled) = fast_charge_changed {
                     self.set_usb_fast_charge(enabled);
+                }
+                if refresh_audio_devices {
+                    self.refresh_audio_devices();
+                }
+                if let Some(dev_name) = audio_device_changed {
+                    self.switch_audio_output_device(dev_name);
+                }
+                if let Some(enabled) = replay_toggled {
+                    self.set_replay_enabled(enabled);
+                }
+                if let Some(secs) = replay_duration_changed {
+                    self.frames.replay_buffer().set_duration_secs(secs);
+                }
+                if save_replay_now {
+                    self.trigger_save_replay();
+                }
+                if check_updates_now {
+                    self.trigger_update_check(true);
+                }
+                if let Some(url) = download_update_url {
+                    open_url_in_browser(&url);
+                }
+                if let Some((udid, name)) = switch_usb_device {
+                    self.blocked_auto_udid = None;
+                    self.drawer = ActiveDrawer::None;
+                    self.connect_usb_device(udid, &name);
+                }
+                if let Some(udid) = open_device_window {
+                    self.launch_device_window(&udid);
                 }
                 if open_recordings {
                     self.open_recordings_folder();
@@ -2315,11 +2924,18 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
             });
 
         // Synchronize the native Direct3D 11 / Direct3D 9 / OpenGL child HWND after layout is finalized
+        self.pending_stage_cfg.pip_mode = self.pip_mode;
         self.pending_stage_cfg.engine = self.settings.render_engine;
         self.pending_stage_cfg.color_space = self.settings.color_space;
         self.pending_stage_cfg.vsync_mode = self.settings.vsync_mode;
         self.pending_stage_cfg.anti_aliasing = self.settings.anti_aliasing;
         self.pending_stage_cfg.rotation = self.settings.rotation;
+        self.pending_stage_cfg.filter_sharpness_x100 =
+            (self.settings.filter_sharpness * 100.0).round() as i16;
+        self.pending_stage_cfg.filter_brightness_x100 =
+            (self.settings.filter_brightness * 100.0).round() as i16;
+        self.pending_stage_cfg.filter_vibrance_x100 =
+            (self.settings.filter_vibrance * 100.0).round() as i16;
         if let Some(ref mut vs) = self.video_stage {
             vs.sync(self.pending_stage_cfg);
         }
@@ -2844,6 +3460,16 @@ mod tests {
             assert!(!s.usb_fast_charge_tip.is_empty());
             assert!(!s.toast_fast_charge_on.is_empty());
             assert!(!s.toast_fast_charge_off.is_empty());
+            assert!(!s.pip_tip.is_empty());
+            assert!(!s.exit_pip.is_empty());
+            assert!(!s.gpu_filters.is_empty());
+            assert!(!s.instant_replay.is_empty());
+            assert!(!s.audio_default.is_empty());
+            assert!(!s.minimize_to_tray.is_empty());
+            assert!(!s.auto_popup_usb.is_empty());
+            assert!(!s.check_updates_btn.is_empty());
+            assert!(!s.section_devices.is_empty());
+            assert!(!s.tray_quit.is_empty());
         }
     }
 

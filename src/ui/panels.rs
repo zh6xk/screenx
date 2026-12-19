@@ -5,13 +5,14 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke
 use crate::i18n::AppLanguage;
 use crate::ocr;
 use crate::state::{
-    DisplaySettings, HwDecoderMode, OcrResult, RecordMicMode, VSyncMode, VideoColorSpace,
-    VideoRenderEngine,
+    DiscoveredDevice, DisplaySettings, HwDecoderMode, OcrResult, RecordEncoderMode, RecordMicMode,
+    RecordQualityPreset, VSyncMode, VideoColorSpace, VideoRenderEngine,
 };
 use crate::ui::theme::{
     MacPalette, UiIcon, drawer_header, ink_pill_button, paint_icon, section_card, segment_button,
     semibold, tactile_pill_slider, tokens,
 };
+use crate::updater::ReleaseInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveDrawer {
@@ -26,12 +27,35 @@ pub struct SettingsActions {
     pub restart_airplay: bool,
     pub auto_trim_changed: Option<bool>,
     pub fast_charge_changed: Option<bool>,
+    pub audio_device_changed: Option<String>,
+    pub refresh_audio_devices: bool,
+    pub replay_toggled: Option<bool>,
+    pub replay_duration_changed: Option<u16>,
+    pub save_replay_now: bool,
+    pub check_updates_now: bool,
+    pub download_update_url: Option<String>,
+    pub switch_usb_device: Option<(String, String)>,
+    pub open_device_window: Option<String>,
     pub open_recordings: bool,
     pub pick_recording_dir: bool,
     pub reset_recording_dir: bool,
     pub toggle_vcam: bool,
     pub run_ocr: bool,
     pub close: bool,
+}
+
+pub struct DisplayDrawerContext<'a> {
+    pub active_recordings_dir: &'a std::path::Path,
+    pub audio_devices: &'a [String],
+    pub devices: &'a [DiscoveredDevice],
+    pub active_udid: Option<&'a str>,
+    pub vcam_active: bool,
+    pub has_video: bool,
+    pub replay_buffered_secs: f32,
+    pub replay_saving: bool,
+    pub update_checking: bool,
+    pub available_update: Option<&'a ReleaseInfo>,
+    pub show_close: bool,
 }
 
 /// WinRT OCR panel for copying text directly from the mirrored iPhone / iPad screen.
@@ -193,17 +217,13 @@ fn left_field_label(ui: &mut Ui, width: f32, height: f32, text: &str, color: Col
     );
 }
 
-/// Minimalist macOS-style Settings inspector (Video, Appearance & Language, Audio & Recording).
-#[allow(clippy::too_many_arguments)]
+/// Minimalist macOS-style Settings inspector (Devices, Video & GPU Filters, Audio & Recording, Appearance & System).
 pub fn draw_display_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
     settings: &mut DisplaySettings,
     airplay_name_draft: &mut String,
-    active_recordings_dir: &std::path::Path,
-    vcam_active: bool,
-    has_video: bool,
-    show_close: bool,
+    dctx: &DisplayDrawerContext<'_>,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     let lang = settings.language;
@@ -214,14 +234,90 @@ pub fn draw_display_drawer(
         palette,
         t.settings_title,
         "",
-        show_close,
+        dctx.show_close,
         &mut actions.close,
     );
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. VIDEO
+            // 0. MULTI-DEVICE SWITCHER (shown whenever 2+ USB devices are connected, or while streaming with any device)
+            let ready_devices: Vec<&DiscoveredDevice> = dctx
+                .devices
+                .iter()
+                .filter(|d| !d.needs_driver_install)
+                .collect();
+            if ready_devices.len() >= 2 || (dctx.has_video && !ready_devices.is_empty()) {
+                section_card(ui, palette, Some(t.section_devices), |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    for dev in &ready_devices {
+                        let is_active = dctx
+                            .active_udid
+                            .is_some_and(|a| crate::usb_dock::udids_match(a, &dev.id));
+                        ui.horizontal(|ui| {
+                            ui.label(semibold(
+                                &dev.name,
+                                tokens::text::CAPTION,
+                                palette.text_primary,
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui
+                                    .add(
+                                        egui::Button::new(semibold(
+                                            t.new_window_btn,
+                                            tokens::text::MICRO,
+                                            palette.text_primary,
+                                        ))
+                                        .fill(palette.control_bg)
+                                        .stroke(Stroke::new(1.0, palette.border))
+                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                        .min_size(Vec2::new(50.0, 21.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(t.open_new_window_tip)
+                                    .clicked()
+                                {
+                                    actions.open_device_window = Some(dev.id.clone());
+                                }
+                                if is_active {
+                                    Frame::new()
+                                        .fill(palette.success_soft)
+                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(semibold(
+                                                t.device_active,
+                                                tokens::text::MICRO,
+                                                palette.success,
+                                            ));
+                                        });
+                                } else if ui
+                                    .add(
+                                        egui::Button::new(semibold(
+                                            t.switch_device_btn,
+                                            tokens::text::MICRO,
+                                            Color32::WHITE,
+                                        ))
+                                        .fill(palette.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                        .min_size(Vec2::new(48.0, 21.0)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    actions.switch_usb_device =
+                                        Some((dev.id.clone(), dev.name.clone()));
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            // 1. VIDEO & GPU FILTERS
             section_card(ui, palette, Some(t.section_video), |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 let label_w = 88.0;
@@ -300,60 +396,165 @@ pub fn draw_display_drawer(
                     };
                     paint_icon(ui.painter(), bolt_r, UiIcon::Bolt, bolt_col);
                 });
-            });
 
-            ui.add_space(6.0);
-
-            // 2. APPEARANCE & LANGUAGE
-            section_card(ui, palette, Some(t.section_appearance), |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-
-                ui.horizontal(|ui| {
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if segment_button(ui, t.theme_dark, settings.dark_mode, palette, half_w)
-                        .clicked()
-                        && !settings.dark_mode
-                    {
-                        settings.dark_mode = true;
-                        actions.effects_dirty = true;
-                    }
-                    if segment_button(ui, t.theme_light, !settings.dark_mode, palette, half_w)
-                        .clicked()
-                        && settings.dark_mode
-                    {
-                        settings.dark_mode = false;
-                        actions.effects_dirty = true;
-                    }
-                });
-
-                let label_w = 88.0;
-                let combo_w = (ui.available_width() - label_w - 8.0).max(115.0);
-                ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, t.language, palette.text_secondary);
-                    egui::ComboBox::from_id_salt("app-language-select")
-                        .width(combo_w)
-                        .selected_text(settings.language.native_name())
-                        .show_ui(ui, |ui| {
-                            for option in AppLanguage::ALL {
-                                ui.selectable_value(
-                                    &mut settings.language,
-                                    option,
-                                    option.native_name(),
-                                );
-                            }
+                // Lightweight D3D11 GPU Pixel Shader Image Filters (0% CPU, 0 MB RAM)
+                let filters_modified = settings.filter_sharpness.abs() > 0.005
+                    || settings.filter_brightness.abs() > 0.005
+                    || settings.filter_vibrance.abs() > 0.005;
+                ui.add_space(2.0);
+                egui::CollapsingHeader::new(
+                    RichText::new(t.gpu_filters)
+                        .size(tokens::text::CAPTION)
+                        .color(if filters_modified {
+                            palette.accent
+                        } else {
+                            palette.text_secondary
+                        }),
+                )
+                .id_salt("gpu-image-filters")
+                .default_open(filters_modified)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    if filters_modified {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(t.reset)
+                                                .size(tokens::text::MICRO)
+                                                .color(palette.accent),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    settings.filter_sharpness = 0.0;
+                                    settings.filter_brightness = 0.0;
+                                    settings.filter_vibrance = 0.0;
+                                }
+                            });
                         });
-                });
+                    }
 
-                ui.checkbox(&mut settings.show_stream_info, t.show_stream_info);
-                ui.checkbox(&mut settings.always_on_top, t.always_on_top);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.filter_sharpness)
+                                .size(tokens::text::MICRO)
+                                .color(palette.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(semibold(
+                                format!("{:.0}%", settings.filter_sharpness * 100.0),
+                                tokens::text::MICRO,
+                                palette.text_muted,
+                            ));
+                        });
+                    });
+                    tactile_pill_slider(ui, &mut settings.filter_sharpness, 0.0..=1.0, true, palette);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.filter_brightness)
+                                .size(tokens::text::MICRO)
+                                .color(palette.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(semibold(
+                                format!("{:+.0}%", settings.filter_brightness * 100.0),
+                                tokens::text::MICRO,
+                                palette.text_muted,
+                            ));
+                        });
+                    });
+                    tactile_pill_slider(
+                        ui,
+                        &mut settings.filter_brightness,
+                        -0.25..=0.25,
+                        true,
+                        palette,
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.filter_vibrance)
+                                .size(tokens::text::MICRO)
+                                .color(palette.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(semibold(
+                                format!("{:+.0}%", settings.filter_vibrance * 100.0),
+                                tokens::text::MICRO,
+                                palette.text_muted,
+                            ));
+                        });
+                    });
+                    tactile_pill_slider(
+                        ui,
+                        &mut settings.filter_vibrance,
+                        -0.50..=0.50,
+                        true,
+                        palette,
+                    );
+                });
             });
 
             ui.add_space(6.0);
 
-            // 3. AUDIO & RECORDING
+            // 2. AUDIO, RECORDING & INSTANT REPLAY
             section_card(ui, palette, Some(t.section_audio_recording), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
+                let label_w = 64.0;
+
+                // WASAPI Audio Output Device Selector (live hot-swap!)
+                ui.horizontal(|ui| {
+                    left_field_label(ui, label_w, 22.0, t.audio_output, palette.text_secondary);
+                    let combo_w = (ui.available_width() - 28.0).max(105.0);
+                    let current_audio_label = if settings.audio_output_device.trim().is_empty() {
+                        t.audio_default
+                    } else {
+                        settings.audio_output_device.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("audio-output-device")
+                        .width(combo_w)
+                        .selected_text(current_audio_label)
+                        .show_ui(ui, |ui| {
+                            let mut sel = settings.audio_output_device.clone();
+                            if ui
+                                .selectable_value(&mut sel, String::new(), t.audio_default)
+                                .clicked()
+                                && sel != settings.audio_output_device
+                            {
+                                settings.audio_output_device = sel.clone();
+                                actions.audio_device_changed = Some(sel);
+                            }
+                            for dev_name in dctx.audio_devices {
+                                let mut s2 = settings.audio_output_device.clone();
+                                if ui
+                                    .selectable_value(&mut s2, dev_name.clone(), dev_name)
+                                    .clicked()
+                                    && s2 != settings.audio_output_device
+                                {
+                                    settings.audio_output_device = s2.clone();
+                                    actions.audio_device_changed = Some(s2);
+                                }
+                            }
+                        });
+                    if ui
+                        .add(
+                            egui::Button::new(semibold("↻", 12.0, palette.text_secondary))
+                                .fill(palette.control_bg)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                .min_size(Vec2::splat(22.0)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        actions.refresh_audio_devices = true;
+                    }
+                });
 
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut settings.audio_muted, t.mute_audio);
@@ -396,8 +597,120 @@ pub fn draw_display_drawer(
                     }
                 });
 
+                // Recording Quality Preset (Balanced / High / Ultra)
+                ui.horizontal(|ui| {
+                    left_field_label(ui, label_w, 24.0, t.record_quality, palette.text_secondary);
+                    let seg_w = ((ui.available_width() - 8.0) / 3.0).max(48.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for preset in RecordQualityPreset::ALL {
+                        if segment_button(
+                            ui,
+                            preset.label(),
+                            settings.record_quality == preset,
+                            palette,
+                            seg_w,
+                        )
+                        .clicked()
+                        {
+                            settings.record_quality = preset;
+                        }
+                    }
+                });
+
+                // Hardware Encoder Selector (Auto / NVENC / QSV / AMF / CPU)
+                ui.horizontal(|ui| {
+                    left_field_label(ui, label_w, 22.0, t.record_encoder, palette.text_secondary);
+                    let combo_w = (ui.available_width() - 4.0).max(115.0);
+                    egui::ComboBox::from_id_salt("record-encoder-mode")
+                        .width(combo_w)
+                        .selected_text(settings.record_encoder.label())
+                        .show_ui(ui, |ui| {
+                            for enc in RecordEncoderMode::ALL {
+                                ui.selectable_value(&mut settings.record_encoder, enc, enc.label());
+                            }
+                        });
+                });
+
+                // Instant Replay Buffer (15s / 30s / 60s + 1-click Save Clip)
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut settings.replay_enabled, t.instant_replay)
+                        .on_hover_text(t.instant_replay_tip)
+                        .changed()
+                    {
+                        actions.replay_toggled = Some(settings.replay_enabled);
+                    }
+                    if settings.replay_enabled && dctx.replay_buffered_secs >= 1.0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.0}s", dctx.replay_buffered_secs))
+                                    .size(tokens::text::MICRO)
+                                    .color(palette.success),
+                            );
+                        });
+                    }
+                });
+                if settings.replay_enabled {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let dur_w = 38.0;
+                        for secs in [15u16, 30, 60] {
+                            let lbl = format!("{secs}s");
+                            if segment_button(
+                                ui,
+                                &lbl,
+                                settings.replay_duration_secs == secs,
+                                palette,
+                                dur_w,
+                            )
+                            .clicked()
+                            {
+                                settings.replay_duration_secs = secs;
+                                actions.replay_duration_changed = Some(secs);
+                            }
+                        }
+                        let save_w = ui.available_width().max(72.0);
+                        let can_save =
+                            dctx.has_video && !dctx.replay_saving && dctx.replay_buffered_secs >= 0.5;
+                        let btn_lbl = if dctx.replay_saving {
+                            t.replay_saving
+                        } else {
+                            t.save_replay_btn
+                        };
+                        if ui
+                            .add_enabled(
+                                can_save,
+                                egui::Button::new(semibold(
+                                    btn_lbl,
+                                    tokens::text::CAPTION,
+                                    if can_save {
+                                        Color32::WHITE
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                ))
+                                .fill(if can_save {
+                                    palette.accent
+                                } else {
+                                    palette.control_bg
+                                })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                .min_size(Vec2::new(save_w, 24.0)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(t.replay_save_tip)
+                            .clicked()
+                        {
+                            actions.save_replay_now = true;
+                        }
+                    });
+                }
+
                 // Recording output folder selector + open folder
-                let full_dir_str = active_recordings_dir.display().to_string();
+                ui.separator();
+                let full_dir_str = dctx.active_recordings_dir.display().to_string();
                 let short_dir_str = if full_dir_str.chars().count() > 34 {
                     let tail: String = full_dir_str
                         .chars()
@@ -495,7 +808,7 @@ pub fn draw_display_drawer(
                     let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let (vcam_fill, vcam_stroke, vcam_fg, vcam_lbl) = if vcam_active {
+                    let (vcam_fill, vcam_stroke, vcam_fg, vcam_lbl) = if dctx.vcam_active {
                         (
                             palette.success,
                             Stroke::new(1.0, palette.success),
@@ -527,11 +840,11 @@ pub fn draw_display_drawer(
 
                     let ocr_btn = ui
                         .add_enabled(
-                            has_video,
+                            dctx.has_video,
                             egui::Button::new(semibold(
                                 t.copy_text_ocr,
                                 tokens::text::CAPTION,
-                                if has_video {
+                                if dctx.has_video {
                                     palette.text_primary
                                 } else {
                                     palette.text_muted
@@ -547,6 +860,126 @@ pub fn draw_display_drawer(
                         actions.run_ocr = true;
                     }
                 });
+            });
+
+            ui.add_space(6.0);
+
+            // 3. APPEARANCE & SYSTEM (Theme, Language, Tray, Auto-Popup, Auto-Updates)
+            section_card(ui, palette, Some(t.section_appearance), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+
+                ui.horizontal(|ui| {
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if segment_button(ui, t.theme_dark, settings.dark_mode, palette, half_w)
+                        .clicked()
+                        && !settings.dark_mode
+                    {
+                        settings.dark_mode = true;
+                        actions.effects_dirty = true;
+                    }
+                    if segment_button(ui, t.theme_light, !settings.dark_mode, palette, half_w)
+                        .clicked()
+                        && settings.dark_mode
+                    {
+                        settings.dark_mode = false;
+                        actions.effects_dirty = true;
+                    }
+                });
+
+                let label_w = 88.0;
+                let combo_w = (ui.available_width() - label_w - 8.0).max(115.0);
+                ui.horizontal(|ui| {
+                    left_field_label(ui, label_w, 22.0, t.language, palette.text_secondary);
+                    egui::ComboBox::from_id_salt("app-language-select")
+                        .width(combo_w)
+                        .selected_text(settings.language.native_name())
+                        .show_ui(ui, |ui| {
+                            for option in AppLanguage::ALL {
+                                ui.selectable_value(
+                                    &mut settings.language,
+                                    option,
+                                    option.native_name(),
+                                );
+                            }
+                        });
+                });
+
+                ui.checkbox(&mut settings.show_stream_info, t.show_stream_info);
+                ui.checkbox(&mut settings.always_on_top, t.always_on_top);
+            });
+
+            ui.add_space(6.0);
+
+            // 4. SYSTEM TRAY, AUTO-POPUP & AUTO-UPDATES
+            section_card(ui, palette, Some(t.section_system), |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.checkbox(&mut settings.minimize_to_tray, t.minimize_to_tray);
+                ui.checkbox(&mut settings.auto_popup_on_usb, t.auto_popup_usb);
+                ui.checkbox(&mut settings.auto_check_updates, t.auto_check_updates);
+
+                ui.add_space(2.0);
+                if let Some(rel) = dctx.available_update {
+                    ui.horizontal(|ui| {
+                        ui.label(semibold(
+                            format!("{} v{}", t.update_available_prefix, rel.version),
+                            tokens::text::CAPTION,
+                            palette.accent,
+                        ));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(semibold(
+                                        t.download_update_btn,
+                                        tokens::text::CAPTION,
+                                        Color32::WHITE,
+                                    ))
+                                    .fill(palette.accent)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                    .min_size(Vec2::new(76.0, 24.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.download_update_url = Some(rel.download_url.clone());
+                            }
+                        });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(concat!("ScreenX v", env!("CARGO_PKG_VERSION")))
+                                .size(tokens::text::MICRO)
+                                .color(palette.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let lbl = if dctx.update_checking {
+                                t.checking_updates
+                            } else {
+                                t.check_updates_btn
+                            };
+                            if ui
+                                .add_enabled(
+                                    !dctx.update_checking,
+                                    egui::Button::new(semibold(
+                                        lbl,
+                                        tokens::text::CAPTION,
+                                        palette.text_primary,
+                                    ))
+                                    .fill(palette.control_bg)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                    .min_size(Vec2::new(98.0, 24.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                actions.check_updates_now = true;
+                            }
+                        });
+                    });
+                }
             });
 
             ui.add_space(4.0);

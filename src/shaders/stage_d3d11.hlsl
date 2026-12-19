@@ -4,8 +4,9 @@ cbuffer StageParams : register(b0) {
     float4 cR;
     float4 cG;
     float4 cB;
-    float4 lumaSize;   // (w, h, 1/w, 1/h)
-    float4 flags;      // (bicubic_en, bicubic_chroma_en, 0, 0)
+    float4 lumaSize;     // (w, h, 1/w, 1/h)
+    float4 flags;        // (bicubic_en, bicubic_chroma_en, 0, 0)
+    float4 filterParams; // (sharpness [0..1], brightness [-0.25..0.25], vibrance [-0.5..0.5], 0)
 };
 
 struct VsOut {
@@ -85,6 +86,23 @@ float3 sample_catmull_rom_rgb(Texture2D tex, float2 uv, float2 texSize, float2 i
     return saturate(result / max(wSum, 1e-5));
 }
 
+float3 apply_color_filters(float3 rgb) {
+    float brightness = filterParams.y;
+    float vibrance = filterParams.z;
+    if (abs(brightness) > 0.001) {
+        rgb = saturate(rgb + brightness);
+    }
+    if (abs(vibrance) > 0.001) {
+        float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+        float maxC = max(rgb.r, max(rgb.g, rgb.b));
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = maxC - minC;
+        float gain = 1.0 + vibrance * (1.0 - sat * 0.65);
+        rgb = saturate(lerp(float3(luma, luma, luma), rgb, gain));
+    }
+    return rgb;
+}
+
 float4 ps_yuv(VsOut inp) : SV_TARGET {
     float y, u, v;
     if (flags.x > 0.5) {
@@ -111,14 +129,34 @@ float4 ps_yuv(VsOut inp) : SV_TARGET {
             v = texV.Sample(sampPoint, inp.uv).r;
         }
     }
+    if (filterParams.x > 0.001) {
+        float2 d = lumaSize.zw;
+        float yN = texY.Sample(sampLinear, inp.uv + float2(0.0, -d.y)).r;
+        float yS = texY.Sample(sampLinear, inp.uv + float2(0.0,  d.y)).r;
+        float yW = texY.Sample(sampLinear, inp.uv + float2(-d.x, 0.0)).r;
+        float yE = texY.Sample(sampLinear, inp.uv + float2( d.x, 0.0)).r;
+        float yAvg = 0.25 * (yN + yS + yW + yE);
+        float detail = clamp(y - yAvg, -0.18, 0.18);
+        y = saturate(y + detail * (filterParams.x * 1.65));
+    }
     float3 yuv = float3(y, u, v) + cOffset.xyz;
-    float3 rgb = float3(dot(yuv, cR.xyz), dot(yuv, cG.xyz), dot(yuv, cB.xyz));
-    return float4(saturate(rgb), 1.0);
+    float3 rgb = saturate(float3(dot(yuv, cR.xyz), dot(yuv, cG.xyz), dot(yuv, cB.xyz)));
+    return float4(apply_color_filters(rgb), 1.0);
 }
 
 float4 ps_rgba(VsOut inp) : SV_TARGET {
     float3 rgb = (flags.x > 0.5)
         ? sample_catmull_rom_rgb(texY, inp.uv, lumaSize.xy, lumaSize.zw)
         : texY.Sample(sampPoint, inp.uv).rgb;
-    return float4(rgb, 1.0);
+    if (filterParams.x > 0.001) {
+        float2 d = lumaSize.zw;
+        float3 cN = texY.Sample(sampLinear, inp.uv + float2(0.0, -d.y)).rgb;
+        float3 cS = texY.Sample(sampLinear, inp.uv + float2(0.0,  d.y)).rgb;
+        float3 cW = texY.Sample(sampLinear, inp.uv + float2(-d.x, 0.0)).rgb;
+        float3 cE = texY.Sample(sampLinear, inp.uv + float2( d.x, 0.0)).rgb;
+        float3 avg = 0.25 * (cN + cS + cW + cE);
+        float3 detail = clamp(rgb - avg, -0.18, 0.18);
+        rgb = saturate(rgb + detail * (filterParams.x * 1.65));
+    }
+    return float4(apply_color_filters(rgb), 1.0);
 }

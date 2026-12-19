@@ -21,11 +21,15 @@ pub struct StageConfig {
     pub w: i32,
     pub h: i32,
     pub parent_maximized_or_fullscreen: bool,
+    pub pip_mode: bool,
     pub engine: VideoRenderEngine,
     pub color_space: VideoColorSpace,
     pub vsync_mode: VSyncMode,
     pub anti_aliasing: bool,
     pub rotation: Rotation,
+    pub filter_sharpness_x100: i16,
+    pub filter_brightness_x100: i16,
+    pub filter_vibrance_x100: i16,
 }
 
 impl Default for StageConfig {
@@ -37,11 +41,15 @@ impl Default for StageConfig {
             w: 1,
             h: 1,
             parent_maximized_or_fullscreen: false,
+            pip_mode: false,
             engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
             rotation: Rotation::Deg0,
+            filter_sharpness_x100: 0,
+            filter_brightness_x100: 0,
+            filter_vibrance_x100: 0,
         }
     }
 }
@@ -277,6 +285,7 @@ struct StageShared {
     stop_event: AtomicIsize,
     fullscreen_toggle_req: AtomicBool,
     parent_max_or_fs: AtomicBool,
+    pip_mode: AtomicBool,
     pointer_epoch_ms: AtomicU64,
     last_cursor_screen_x: AtomicI32,
     last_cursor_screen_y: AtomicI32,
@@ -317,6 +326,7 @@ impl VideoStageController {
             stop_event: AtomicIsize::new(stop_event),
             fullscreen_toggle_req: AtomicBool::new(false),
             parent_max_or_fs: AtomicBool::new(false),
+            pip_mode: AtomicBool::new(false),
             pointer_epoch_ms: AtomicU64::new(0),
             last_cursor_screen_x: AtomicI32::new(i32::MIN),
             last_cursor_screen_y: AtomicI32::new(i32::MIN),
@@ -352,6 +362,7 @@ impl VideoStageController {
         self.shared
             .parent_max_or_fs
             .store(cfg.parent_maximized_or_fullscreen, Ordering::Relaxed);
+        self.shared.pip_mode.store(cfg.pip_mode, Ordering::Relaxed);
         self.shared
             .frames
             .set_native_stage_active(cfg.visible);
@@ -490,15 +501,18 @@ mod win32_stage {
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_NCHITTEST: u32 = 0x0084;
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_KEYUP: u32 = 0x0101;
     const WM_SYSKEYDOWN: u32 = 0x0104;
     const WM_SYSKEYUP: u32 = 0x0105;
     const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
 
     const HTTRANSPARENT: isize = -1;
     const HTCLIENT: isize = 1;
+    const HTCAPTION: usize = 2;
     const IDC_ARROW: usize = 32512;
 
     #[repr(C)]
@@ -604,6 +618,7 @@ mod win32_stage {
         fn TranslateMessage(lp_msg: *const Msg) -> i32;
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn ReleaseCapture() -> i32;
         fn MsgWaitForMultipleObjectsEx(
             n_count: u32,
             p_handles: *const isize,
@@ -802,9 +817,11 @@ mod win32_stage {
                             && GetClientRect(shared.parent_hwnd, &mut pr) != 0
                         {
                             let grip = 6;
+                            let is_pip = shared.pip_mode.load(Ordering::Relaxed);
                             if pt.x <= grip
                                 || pt.x >= pr.right - grip
                                 || pt.y >= pr.bottom - grip
+                                || (is_pip && pt.y <= grip)
                             {
                                 return HTTRANSPARENT;
                             }
@@ -887,6 +904,30 @@ mod win32_stage {
                     }
                 }
                 0
+            }
+            WM_LBUTTONDOWN => {
+                if let Some(shared) = shared_opt
+                    && !shared.stop.load(Ordering::Acquire)
+                    && shared.pip_mode.load(Ordering::Relaxed)
+                    && !shared.parent_max_or_fs.load(Ordering::Relaxed)
+                    && shared.parent_hwnd != 0
+                {
+                    let mut screen_pt = Point::default();
+                    unsafe {
+                        let _ = ReleaseCapture();
+                        let _ = GetCursorPos(&mut screen_pt);
+                        let packed = (((screen_pt.y as i16 as u16) as u32) << 16)
+                            | ((screen_pt.x as i16 as u16) as u32);
+                        let _ = PostMessageW(
+                            shared.parent_hwnd,
+                            WM_NCLBUTTONDOWN,
+                            HTCAPTION,
+                            packed as isize,
+                        );
+                    }
+                    return 0;
+                }
+                unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
             }
             WM_LBUTTONDBLCLK => {
                 if let Some(shared) = shared_opt
@@ -1643,6 +1684,7 @@ pub mod d3d11_backend {
         yuv_consts: [[f32; 4]; 4],
         luma_size: [f32; 4],
         flags: [f32; 4],
+        filter_params: [f32; 4],
     }
 
     #[derive(Default)]
@@ -2077,6 +2119,12 @@ pub mod d3d11_backend {
                     if cfg.anti_aliasing { 1.0 } else { 0.0 },
                     if bicubic_chroma { 1.0 } else { 0.0 },
                     0.0,
+                    0.0,
+                ],
+                filter_params: [
+                    (cfg.filter_sharpness_x100 as f32 * 0.01).clamp(0.0, 1.0),
+                    (cfg.filter_brightness_x100 as f32 * 0.01).clamp(-0.25, 0.25),
+                    (cfg.filter_vibrance_x100 as f32 * 0.01).clamp(-0.50, 0.50),
                     0.0,
                 ],
             };
@@ -4519,6 +4567,7 @@ mod tests {
                 vsync_mode: VSyncMode::NativeSmooth,
                 anti_aliasing: true,
                 rotation: Rotation::Deg270,
+                ..StageConfig::default()
             };
             let px11_601 = d3d11
                 .render_yuv_and_read_pixel(&yuv_444, &cfg11, 160, 90)
@@ -4546,6 +4595,17 @@ mod tests {
                     && (px11_709[2] as i32 - 69).abs() <= 3,
                 "D3D11 BT.709 NV12 ResizeBuffers mismatch: got {px11_709:?}"
             );
+
+            // Verify GPU Brightness & Vibrance pixel shader filter modifies output cleanly on GPU
+            cfg11.filter_brightness_x100 = 15; // +0.15 (~+38/255)
+            cfg11.filter_vibrance_x100 = 25;
+            let px11_filtered = d3d11
+                .render_yuv_and_read_pixel(&yuv_nv12, &cfg11, 320, 180)
+                .unwrap();
+            assert!(
+                px11_filtered[1] > px11_709[1] + 20,
+                "D3D11 GPU Brightness+Vibrance filter must lift midtone channels: base={px11_709:?}, filtered={px11_filtered:?}"
+            );
         }
         win32_stage::destroy_test_hwnd(hwnd_d3d11);
 
@@ -4567,6 +4627,7 @@ mod tests {
                 vsync_mode: VSyncMode::NativeSmooth,
                 anti_aliasing: false,
                 rotation: Rotation::Deg270,
+                ..StageConfig::default()
             };
             // Render twice so we inspect the current backbuffer or verify prior to swap if needed;
             // note PresentEx with BackBufferCount=1 swaps front/back, so 2 renders fills both buffers!
@@ -4612,6 +4673,7 @@ mod tests {
                 vsync_mode: VSyncMode::NativeSmooth,
                 anti_aliasing: false,
                 rotation: Rotation::Deg270,
+                ..StageConfig::default()
             };
             gl.render_yuv(&yuv_444, &cfg).unwrap();
             gl.render_yuv(&yuv_444, &cfg).unwrap();
@@ -4729,6 +4791,7 @@ mod tests {
                     vsync_mode: VSyncMode::Off,
                     anti_aliasing: true,
                     rotation: Rotation::Deg0,
+                    ..StageConfig::default()
                 };
                 ctrl.sync(cfg);
 

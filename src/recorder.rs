@@ -1,9 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,8 +16,8 @@ use tracing::{info, warn};
 
 use crate::audio::{AudioPlayer, resample_stereo_i16};
 use crate::state::{
-    FrameStore, RecordMicMode, Rotation, VideoColorSpace, VideoFrame, YuvChromaLayout,
-    YuvPlaneView, YuvVideoFrame,
+    FrameStore, RecordEncoderMode, RecordMicMode, RecordQualityPreset, Rotation, VideoColorSpace,
+    VideoFrame, YuvChromaLayout, YuvPlaneView, YuvVideoFrame,
 };
 
 const MIN_VALID_MP4_BYTES: u64 = 1024;
@@ -82,12 +82,34 @@ impl RecorderVideoSource {
 }
 
 impl ScreenRecorder {
+    #[allow(dead_code)]
     pub fn start(
         frames: Arc<FrameStore>,
         audio: Arc<AudioPlayer>,
         mic_mode: RecordMicMode,
         initial_rotation: Rotation,
         custom_dir: Option<&Path>,
+    ) -> Result<Self> {
+        Self::start_with_profile(
+            frames,
+            audio,
+            mic_mode,
+            initial_rotation,
+            custom_dir,
+            RecordQualityPreset::High,
+            RecordEncoderMode::Auto,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_profile(
+        frames: Arc<FrameStore>,
+        audio: Arc<AudioPlayer>,
+        mic_mode: RecordMicMode,
+        initial_rotation: Rotation,
+        custom_dir: Option<&Path>,
+        quality: RecordQualityPreset,
+        encoder_mode: RecordEncoderMode,
     ) -> Result<Self> {
         let rec_dir = match custom_dir {
             Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
@@ -106,17 +128,22 @@ impl ScreenRecorder {
             mic_mode,
             initial_rotation,
             output_path,
+            quality,
+            encoder_mode,
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_with_options(
         frames: Arc<FrameStore>,
         audio: Arc<AudioPlayer>,
         mic_mode: RecordMicMode,
         initial_rotation: Rotation,
         output_path: PathBuf,
-        force_nvenc: Option<bool>,
+        quality: RecordQualityPreset,
+        encoder_mode: RecordEncoderMode,
+        force_encoder: Option<ResolvedEncoder>,
     ) -> Result<Self> {
         // Prefer zero-copy YUV recording whenever YUV frames exist (100% of USB Dock Connector streams):
         // eliminates 4-core CPU YUV->RGBA conversion on the live decoder thread, cuts TCP bandwidth 2.67x
@@ -151,7 +178,7 @@ impl ScreenRecorder {
         let ffmpeg_exe = resolve_ffmpeg_exe()?;
 
         // Optional microphone capture ring (48 kHz interleaved stereo i16).
-        // Kept on `ScreenRecorder` so a fallback respawn from NVENC to libx264 reuses it cleanly.
+        // Kept on `ScreenRecorder` so a fallback respawn to libx264 reuses it cleanly.
         let mic_ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(9_600)));
         let (mic_handle, mic_label) = match mic_mode {
             RecordMicMode::PhoneOnly => (None, "Audio HP Saja".to_string()),
@@ -169,9 +196,9 @@ impl ScreenRecorder {
             }
         };
 
-        let try_nvenc = match force_nvenc {
-            Some(v) => v,
-            None => out_w <= 4096 && out_h <= 4096 && probe_h264_nvenc(&ffmpeg_exe),
+        let chosen_encoder = match force_encoder {
+            Some(enc) => enc,
+            None => resolve_encoder(&ffmpeg_exe, encoder_mode, out_w, out_h),
         };
 
         let session = match spawn_and_verify_session(
@@ -179,7 +206,8 @@ impl ScreenRecorder {
             &output_path,
             out_w,
             out_h,
-            try_nvenc,
+            chosen_encoder,
+            quality,
             &video_source,
             initial_rotation,
             Arc::clone(&frames),
@@ -187,15 +215,19 @@ impl ScreenRecorder {
             Arc::clone(&mic_ring),
         ) {
             Ok(s) => s,
-            Err(nvenc_err) if try_nvenc && force_nvenc.is_none() => {
-                warn!("NVENC recorder startup failed ({nvenc_err:#}); falling back to CPU libx264");
+            Err(hw_err) if chosen_encoder != ResolvedEncoder::Cpu && force_encoder.is_none() => {
+                warn!(
+                    "{} recorder startup failed ({hw_err:#}); falling back to CPU libx264",
+                    chosen_encoder.ffmpeg_name()
+                );
                 let _ = std::fs::remove_file(&output_path);
                 spawn_and_verify_session(
                     &ffmpeg_exe,
                     &output_path,
                     out_w,
                     out_h,
-                    false,
+                    ResolvedEncoder::Cpu,
+                    quality,
                     &video_source,
                     initial_rotation,
                     Arc::clone(&frames),
@@ -203,7 +235,10 @@ impl ScreenRecorder {
                     mic_ring,
                 )
                 .with_context(|| {
-                    format!("Fallback libx264 gagal setelah NVENC error ({nvenc_err})")
+                    format!(
+                        "Fallback libx264 gagal setelah {} error ({hw_err})",
+                        chosen_encoder.ffmpeg_name()
+                    )
                 })?
             }
             Err(e) => return Err(e),
@@ -211,11 +246,12 @@ impl ScreenRecorder {
 
         let started_at = Instant::now();
         info!(
-            "ScreenX recording started -> {} ({}x{} @ 60fps, encoder={}, mic={})",
+            "ScreenX recording started -> {} ({}x{} @ 60fps, encoder={}, quality={:?}, mic={})",
             output_path.display(),
             out_w,
             out_h,
             session.encoder_name,
+            quality,
             mic_label
         );
 
@@ -411,7 +447,8 @@ fn spawn_and_verify_session(
     output_path: &Path,
     out_w: usize,
     out_h: usize,
-    use_nvenc: bool,
+    encoder: ResolvedEncoder,
+    quality: RecordQualityPreset,
     video_source: &RecorderVideoSource,
     initial_rotation: Rotation,
     frames: Arc<FrameStore>,
@@ -430,11 +467,7 @@ fn spawn_and_verify_session(
     audio_listener.set_nonblocking(true).ok();
     let audio_port = audio_listener.local_addr()?.port();
 
-    let encoder_name = if use_nvenc {
-        "h264_nvenc".to_string()
-    } else {
-        "libx264".to_string()
-    };
+    let encoder_name = encoder.ffmpeg_name().to_string();
 
     let (input_yuv, full_range, color_space) = match video_source {
         RecorderVideoSource::Yuv { first, color_space } => (true, first.full_range, *color_space),
@@ -448,7 +481,8 @@ fn spawn_and_verify_session(
         out_h,
         video_port,
         audio_port,
-        use_nvenc,
+        encoder,
+        quality,
         input_yuv,
         full_range,
         color_space,
@@ -1524,6 +1558,79 @@ fn find_ffmpeg_binary() -> Option<PathBuf> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolvedEncoder {
+    Nvenc,
+    Qsv,
+    Amf,
+    Cpu,
+}
+
+impl ResolvedEncoder {
+    fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Nvenc => "h264_nvenc",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
+            Self::Cpu => "libx264",
+        }
+    }
+}
+
+fn encoder_video_args(encoder: ResolvedEncoder, quality: RecordQualityPreset) -> Vec<&'static str> {
+    match encoder {
+        ResolvedEncoder::Nvenc => {
+            let (preset, cq) = match quality {
+                RecordQualityPreset::Balanced => ("p2", "26"),
+                RecordQualityPreset::High => ("p3", "20"),
+                RecordQualityPreset::Ultra => ("p4", "15"),
+            };
+            vec![
+                "-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq, "-b:v", "0",
+                "-pix_fmt", "yuv420p",
+            ]
+        }
+        ResolvedEncoder::Qsv => {
+            let q = match quality {
+                RecordQualityPreset::Balanced => "26",
+                RecordQualityPreset::High => "20",
+                RecordQualityPreset::Ultra => "15",
+            };
+            vec![
+                "-c:v",
+                "h264_qsv",
+                "-preset",
+                "veryfast",
+                "-global_quality",
+                q,
+                "-pix_fmt",
+                "yuv420p",
+            ]
+        }
+        ResolvedEncoder::Amf => {
+            let (mode, qp) = match quality {
+                RecordQualityPreset::Balanced => ("speed", "26"),
+                RecordQualityPreset::High => ("balanced", "20"),
+                RecordQualityPreset::Ultra => ("quality", "15"),
+            };
+            vec![
+                "-c:v", "h264_amf", "-quality", mode, "-rc", "cqp", "-qp_i", qp, "-qp_p", qp,
+                "-pix_fmt", "yuv420p",
+            ]
+        }
+        ResolvedEncoder::Cpu => {
+            let (preset, crf) = match quality {
+                RecordQualityPreset::Balanced => ("ultrafast", "25"),
+                RecordQualityPreset::High => ("ultrafast", "21"),
+                RecordQualityPreset::Ultra => ("veryfast", "16"),
+            };
+            vec![
+                "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+            ]
+        }
+    }
+}
+
 fn has_nvidia_cuda() -> bool {
     #[cfg(windows)]
     {
@@ -1535,100 +1642,143 @@ fn has_nvidia_cuda() -> bool {
     }
 }
 
-/// Runs a real 1-frame `h264_nvenc` probe against `ffmpeg_exe` and caches the result.
-/// Prevents silent failures on GPUs with `nvcuda.dll` installed but missing/incompatible NVENC.
-fn probe_h264_nvenc(ffmpeg_exe: &Path) -> bool {
-    if !has_nvidia_cuda() {
+/// Runs a cached 1-frame hardware encoder probe (`h264_nvenc`, `h264_qsv`, or `h264_amf`) so
+/// incompatible drivers fail fast and cleanly fall back without corrupting recordings.
+fn probe_hw_encoder(ffmpeg_exe: &Path, encoder: ResolvedEncoder) -> bool {
+    if encoder == ResolvedEncoder::Cpu {
+        return true;
+    }
+    if encoder == ResolvedEncoder::Nvenc && !has_nvidia_cuda() {
         return false;
     }
 
-    static NVENC_OK: OnceLock<bool> = OnceLock::new();
-    *NVENC_OK.get_or_init(|| {
-        const W: usize = 256;
-        const H: usize = 256;
-        let frame_bytes = vec![128u8; W * H * 3 / 2];
+    static PROBE_CACHE: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let enc_name = encoder.ffmpeg_name();
+    if let Some(&cached) = cache.lock().get(enc_name) {
+        return cached;
+    }
 
-        let mut cmd = Command::new(ffmpeg_exe);
-        configure_hidden_command(&mut cmd);
-        cmd.args([
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuv420p",
-            "-s",
-            "256x256",
-            "-r",
-            "30",
-            "-i",
-            "pipe:0",
-            "-frames:v",
-            "1",
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p3",
-            "-rc",
-            "vbr",
-            "-cq",
-            "20",
-            "-b:v",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-            "-f",
-            "null",
-            "-",
-        ])
+    const W: usize = 256;
+    const H: usize = 256;
+    let frame_bytes = vec![128u8; W * H * 3 / 2];
+
+    let mut cmd = Command::new(ffmpeg_exe);
+    configure_hidden_command(&mut cmd);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        "-s",
+        "256x256",
+        "-r",
+        "30",
+        "-i",
+        "pipe:0",
+        "-frames:v",
+        "1",
+    ]);
+    cmd.args(encoder_video_args(encoder, RecordQualityPreset::High));
+    cmd.args(["-f", "null", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("NVENC probe spawn failed: {e}");
-                return false;
-            }
-        };
-
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&frame_bytes);
-            drop(stdin);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("{enc_name} probe spawn failed: {e}");
+            cache.lock().insert(enc_name, false);
+            return false;
         }
+    };
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let success = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status.success(),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&frame_bytes);
+        drop(stdin);
+    }
 
-        if !success {
-            let mut err_buf = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err_buf);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            warn!(
-                "h264_nvenc hardware probe unavailable; using CPU libx264{}",
-                format_stderr_suffix(&compact_stderr(&err_buf))
-            );
-        } else {
-            info!("h264_nvenc hardware encoder verified via 1-frame probe");
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
         }
-        success
-    })
+    };
+
+    if !success {
+        let mut err_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            let _ = stderr.read_to_string(&mut err_buf);
+        }
+        warn!(
+            "{enc_name} hardware probe unavailable{}",
+            format_stderr_suffix(&compact_stderr(&err_buf))
+        );
+    } else {
+        info!("{enc_name} hardware encoder verified via 1-frame probe");
+    }
+    cache.lock().insert(enc_name, success);
+    success
+}
+
+fn resolve_encoder(
+    ffmpeg_exe: &Path,
+    mode: RecordEncoderMode,
+    out_w: usize,
+    out_h: usize,
+) -> ResolvedEncoder {
+    let hw_dims_ok = out_w <= 4096 && out_h <= 4096;
+    match mode {
+        RecordEncoderMode::Cpu => ResolvedEncoder::Cpu,
+        RecordEncoderMode::Nvenc => {
+            if hw_dims_ok && probe_hw_encoder(ffmpeg_exe, ResolvedEncoder::Nvenc) {
+                ResolvedEncoder::Nvenc
+            } else {
+                ResolvedEncoder::Cpu
+            }
+        }
+        RecordEncoderMode::Qsv => {
+            if hw_dims_ok && probe_hw_encoder(ffmpeg_exe, ResolvedEncoder::Qsv) {
+                ResolvedEncoder::Qsv
+            } else {
+                ResolvedEncoder::Cpu
+            }
+        }
+        RecordEncoderMode::Amf => {
+            if hw_dims_ok && probe_hw_encoder(ffmpeg_exe, ResolvedEncoder::Amf) {
+                ResolvedEncoder::Amf
+            } else {
+                ResolvedEncoder::Cpu
+            }
+        }
+        RecordEncoderMode::Auto => {
+            if hw_dims_ok {
+                for cand in [
+                    ResolvedEncoder::Nvenc,
+                    ResolvedEncoder::Qsv,
+                    ResolvedEncoder::Amf,
+                ] {
+                    if probe_hw_encoder(ffmpeg_exe, cand) {
+                        return cand;
+                    }
+                }
+            }
+            ResolvedEncoder::Cpu
+        }
+    }
 }
 
 fn configure_hidden_command(cmd: &mut Command) {
@@ -1668,7 +1818,8 @@ fn spawn_ffmpeg_recorder(
     out_h: usize,
     video_port: u16,
     audio_port: u16,
-    use_nvenc: bool,
+    encoder: ResolvedEncoder,
+    quality: RecordQualityPreset,
     input_yuv: bool,
     full_range: bool,
     color_space: VideoColorSpace,
@@ -1742,33 +1893,7 @@ fn spawn_ffmpeg_recorder(
         "60",
     ]);
 
-    if use_nvenc {
-        cmd.args([
-            "-c:v",
-            "h264_nvenc",
-            "-preset",
-            "p3",
-            "-rc",
-            "vbr",
-            "-cq",
-            "20",
-            "-b:v",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-    } else {
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "21",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-    }
+    cmd.args(encoder_video_args(encoder, quality));
 
     cmd.args([
         "-c:a",
@@ -2399,6 +2524,483 @@ fn timestamp_slug() -> String {
     format!("{year:04}{m:02}{d:02}_{hh:02}{mm:02}{ss:02}")
 }
 
+// ============================================================================
+// Zero-CPU Compressed Instant Replay Ring Buffer (15s / 30s / 60s on-demand)
+// ============================================================================
+
+const REPLAY_MAX_BYTES: usize = 256 * 1024 * 1024;
+const REPLAY_SLACK_SECS: u64 = 6;
+
+struct ReplayVideoPacket {
+    arrived: Instant,
+    data: Vec<u8>,
+    is_keyframe: bool,
+}
+
+struct ReplayAudioPacket {
+    arrived: Instant,
+    pcm: Vec<i16>,
+}
+
+struct ReplayBufferInner {
+    video: VecDeque<ReplayVideoPacket>,
+    audio: VecDeque<ReplayAudioPacket>,
+    param_sets: Vec<u8>,
+    is_hevc: bool,
+    video_bytes: usize,
+    audio_bytes: usize,
+}
+
+impl Default for ReplayBufferInner {
+    fn default() -> Self {
+        Self {
+            video: VecDeque::new(),
+            audio: VecDeque::new(),
+            param_sets: Vec::new(),
+            is_hevc: false,
+            video_bytes: 0,
+            audio_bytes: 0,
+        }
+    }
+}
+
+pub struct ReplaySnapshot {
+    pub is_hevc: bool,
+    pub param_sets: Vec<u8>,
+    pub video_chunks: Vec<Vec<u8>>,
+    pub audio_pcm: Vec<i16>,
+    pub duration: Duration,
+    pub measured_fps: f32,
+}
+
+/// Zero-overhead compressed H.264/HEVC + 48 kHz LPCM ring buffer for Instant Replay.
+/// Uses 0 heap bytes and 0% CPU when disabled; when armed, keeps raw compressed NAL units
+/// in RAM (no continuous re-encoding!) and encodes an MP4 clip only when the user presses Save.
+pub struct ReplayBuffer {
+    enabled: AtomicBool,
+    duration_secs: AtomicU16,
+    inner: Mutex<ReplayBufferInner>,
+}
+
+impl ReplayBuffer {
+    pub fn new() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            duration_secs: AtomicU16::new(30),
+            inner: Mutex::new(ReplayBufferInner::default()),
+        }
+    }
+
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::SeqCst);
+        if prev && !enabled {
+            self.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn duration_secs(&self) -> u16 {
+        self.duration_secs.load(Ordering::Relaxed)
+    }
+
+    pub fn set_duration_secs(&self, secs: u16) {
+        let clamped = secs.clamp(10, 120);
+        self.duration_secs.store(clamped, Ordering::Relaxed);
+        if self.is_enabled() {
+            let mut st = self.inner.lock();
+            Self::trim_locked(&mut st, Instant::now(), clamped as u64);
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut st = self.inner.lock();
+        st.video.clear();
+        st.video.shrink_to_fit();
+        st.audio.clear();
+        st.audio.shrink_to_fit();
+        st.param_sets.clear();
+        st.param_sets.shrink_to_fit();
+        st.video_bytes = 0;
+        st.audio_bytes = 0;
+    }
+
+    /// Pushes one already-compressed Annex-B video access unit (called directly from USB/AirPlay ingest).
+    #[inline]
+    pub fn push_video_au(
+        &self,
+        annex_b: &[u8],
+        is_keyframe: bool,
+        is_hevc: bool,
+        param_sets: &[u8],
+    ) {
+        if !self.enabled.load(Ordering::Relaxed) || annex_b.is_empty() {
+            return;
+        }
+        self.push_video_au_at(annex_b, is_keyframe, is_hevc, param_sets, Instant::now());
+    }
+
+    fn push_video_au_at(
+        &self,
+        annex_b: &[u8],
+        is_keyframe: bool,
+        is_hevc: bool,
+        param_sets: &[u8],
+        now: Instant,
+    ) {
+        let dur_secs = self.duration_secs.load(Ordering::Relaxed) as u64;
+        let mut st = self.inner.lock();
+        if st.is_hevc != is_hevc {
+            st.video.clear();
+            st.video_bytes = 0;
+            st.param_sets.clear();
+            st.is_hevc = is_hevc;
+        }
+        if !param_sets.is_empty() && st.param_sets.as_slice() != param_sets {
+            st.param_sets.clear();
+            st.param_sets.extend_from_slice(param_sets);
+        }
+        st.video_bytes = st.video_bytes.saturating_add(annex_b.len());
+        st.video.push_back(ReplayVideoPacket {
+            arrived: now,
+            data: annex_b.to_vec(),
+            is_keyframe,
+        });
+        Self::trim_locked(&mut st, now, dur_secs);
+    }
+
+    /// Pushes pre-mute 48 kHz stereo i16 PCM into the Instant Replay audio ring.
+    #[inline]
+    pub fn push_audio_pcm_48k(&self, pcm: &[i16]) {
+        if !self.enabled.load(Ordering::Relaxed) || pcm.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let dur_secs = self.duration_secs.load(Ordering::Relaxed) as u64;
+        let mut st = self.inner.lock();
+        st.audio_bytes = st.audio_bytes.saturating_add(pcm.len() * 2);
+        st.audio.push_back(ReplayAudioPacket {
+            arrived: now,
+            pcm: pcm.to_vec(),
+        });
+        Self::trim_locked(&mut st, now, dur_secs);
+    }
+
+    fn trim_locked(st: &mut ReplayBufferInner, now: Instant, target_secs: u64) {
+        let keep_window = Duration::from_secs(target_secs + REPLAY_SLACK_SECS);
+        let max_cutoff = now.checked_sub(keep_window);
+
+        if let Some(cutoff) = max_cutoff {
+            // Trim old video packets while trying to preserve a leading keyframe right before cutoff
+            while st.video.len() > 2 {
+                let oldest = &st.video[0];
+                if oldest.arrived >= cutoff {
+                    break;
+                }
+                let next_is_kf = st.video.get(1).is_some_and(|p| p.is_keyframe);
+                let has_later_kf = next_is_kf
+                    || st.video.iter().skip(1).any(|p| p.is_keyframe && p.arrived <= cutoff);
+                // Always drop if way past slack (> +12s) or if another keyframe exists before cutoff
+                let way_too_old = now.saturating_duration_since(oldest.arrived)
+                    > Duration::from_secs(target_secs + REPLAY_SLACK_SECS * 2);
+                if has_later_kf || !oldest.is_keyframe || way_too_old {
+                    if let Some(popped) = st.video.pop_front() {
+                        st.video_bytes = st.video_bytes.saturating_sub(popped.data.len());
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            while let Some(front) = st.audio.front() {
+                if front.arrived < cutoff {
+                    if let Some(popped) = st.audio.pop_front() {
+                        st.audio_bytes = st.audio_bytes.saturating_sub(popped.pcm.len() * 2);
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Enforce strict 256 MB hard RAM cap
+        while st.video_bytes + st.audio_bytes > REPLAY_MAX_BYTES && st.video.len() > 2 {
+            if let Some(popped) = st.video.pop_front() {
+                st.video_bytes = st.video_bytes.saturating_sub(popped.data.len());
+            }
+        }
+    }
+
+    /// Approximate duration of video currently buffered in seconds.
+    pub fn buffered_secs(&self) -> f32 {
+        if !self.is_enabled() {
+            return 0.0;
+        }
+        let st = self.inner.lock();
+        let (Some(first), Some(last)) = (st.video.front(), st.video.back()) else {
+            return 0.0;
+        };
+        last.arrived
+            .saturating_duration_since(first.arrived)
+            .as_secs_f32()
+            .min(self.duration_secs.load(Ordering::Relaxed) as f32)
+    }
+
+    /// Snapshots the last `duration_secs` starting from the nearest IDR keyframe so playback is 100% glitch-free.
+    pub fn snapshot(&self) -> Result<ReplaySnapshot> {
+        let dur_secs = self.duration_secs.load(Ordering::Relaxed) as u64;
+        let st = self.inner.lock();
+        if st.video.len() < 4 {
+            bail!("Instant Replay buffer is still filling — wait a second and try again");
+        }
+        let last_ts = st.video.back().unwrap().arrived;
+        let target_start = last_ts
+            .checked_sub(Duration::from_secs(dur_secs))
+            .unwrap_or_else(|| st.video.front().unwrap().arrived);
+
+        // Anchor on the latest IDR keyframe at or before target_start; fallback to earliest IDR keyframe.
+        let start_idx = st
+            .video
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, p)| p.is_keyframe && p.arrived <= target_start)
+            .map(|(i, _)| i)
+            .or_else(|| st.video.iter().position(|p| p.is_keyframe))
+            .unwrap_or(0);
+
+        let first_ts = st.video[start_idx].arrived;
+        let clip_dur = last_ts
+            .saturating_duration_since(first_ts)
+            .max(Duration::from_millis(250));
+        let frame_count = st.video.len() - start_idx;
+        let raw_fps = (frame_count as f32 / clip_dur.as_secs_f32()).clamp(15.0, 120.0);
+        let measured_fps = if (55.0..=65.0).contains(&raw_fps) {
+            60.0
+        } else if (27.0..=33.0).contains(&raw_fps) {
+            30.0
+        } else {
+            raw_fps
+        };
+
+        let mut video_chunks = Vec::with_capacity(frame_count);
+        for pkt in st.video.iter().skip(start_idx) {
+            video_chunks.push(pkt.data.clone());
+        }
+
+        let mut audio_pcm = Vec::new();
+        for ap in &st.audio {
+            if ap.arrived >= first_ts {
+                audio_pcm.extend_from_slice(&ap.pcm);
+            }
+        }
+
+        Ok(ReplaySnapshot {
+            is_hevc: st.is_hevc,
+            param_sets: st.param_sets.clone(),
+            video_chunks,
+            audio_pcm,
+            duration: clip_dur,
+            measured_fps,
+        })
+    }
+
+    /// Exports an Instant Replay `.mp4` clip on a background thread (0 ms UI freeze).
+    pub fn save_replay_async(
+        self: &Arc<Self>,
+        rec_dir: PathBuf,
+        rotation: Rotation,
+        quality: RecordQualityPreset,
+        encoder_mode: RecordEncoderMode,
+        done_tx: Sender<Result<(PathBuf, Duration), String>>,
+    ) {
+        let this = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("screenx-replay-save".into())
+            .spawn(move || {
+                let res = this
+                    .save_replay_sync(&rec_dir, rotation, quality, encoder_mode)
+                    .map_err(|e| format!("{e:#}"));
+                let _ = done_tx.send(res);
+            })
+            .ok();
+    }
+
+    fn save_replay_sync(
+        &self,
+        rec_dir: &Path,
+        rotation: Rotation,
+        quality: RecordQualityPreset,
+        encoder_mode: RecordEncoderMode,
+    ) -> Result<(PathBuf, Duration)> {
+        let snap = self.snapshot()?;
+        std::fs::create_dir_all(rec_dir).with_context(|| {
+            format!(
+                "Failed to create recordings folder at {}",
+                rec_dir.display()
+            )
+        })?;
+        let out_path = unique_replay_path(rec_dir);
+        let ffmpeg_exe = resolve_ffmpeg_exe()?;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_dir = std::env::temp_dir();
+        let ext = if snap.is_hevc { "h265" } else { "h264" };
+        let tmp_vid = tmp_dir.join(format!("screenx_replay_{}_{stamp}.{ext}", std::process::id()));
+        let tmp_aud = tmp_dir.join(format!("screenx_replay_{}_{stamp}.pcm", std::process::id()));
+
+        struct TempCleanup(PathBuf, PathBuf);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(&self.1);
+            }
+        }
+        let _cleanup = TempCleanup(tmp_vid.clone(), tmp_aud.clone());
+
+        {
+            let mut vf = std::fs::File::create(&tmp_vid)
+                .context("Failed to write temporary replay video bitstream")?;
+            let first_has_params = !snap.param_sets.is_empty()
+                && snap
+                    .video_chunks
+                    .first()
+                    .is_some_and(|c| c.starts_with(&snap.param_sets));
+            if !snap.param_sets.is_empty() && !first_has_params {
+                vf.write_all(&snap.param_sets)?;
+            }
+            for chunk in &snap.video_chunks {
+                vf.write_all(chunk)?;
+            }
+            vf.flush()?;
+        }
+
+        let has_audio = !snap.audio_pcm.is_empty();
+        if has_audio {
+            let mut af = std::fs::File::create(&tmp_aud)
+                .context("Failed to write temporary replay PCM audio")?;
+            let raw_bytes: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    snap.audio_pcm.as_ptr().cast::<u8>(),
+                    snap.audio_pcm.len() * 2,
+                )
+            };
+            af.write_all(raw_bytes)?;
+            af.flush()?;
+        }
+
+        let chosen_encoder = resolve_encoder(&ffmpeg_exe, encoder_mode, 2560, 2560);
+        let run_export = |enc: ResolvedEncoder| -> Result<()> {
+            let vf_filter = match rotation {
+                Rotation::Deg0 => "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                Rotation::Deg90 => "transpose=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+                Rotation::Deg180 => {
+                    "transpose=1,transpose=1,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
+                }
+                Rotation::Deg270 => "transpose=2,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            };
+            let fps_str = format!("{:.2}", snap.measured_fps);
+            let in_fmt = if snap.is_hevc { "hevc" } else { "h264" };
+
+            let mut cmd = Command::new(&ffmpeg_exe);
+            configure_recorder_command(&mut cmd);
+            cmd.args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-r",
+                &fps_str,
+                "-f",
+                in_fmt,
+                "-i",
+            ])
+            .arg(&tmp_vid);
+
+            if has_audio {
+                cmd.args(["-f", "s16le", "-ar", "48000", "-ac", "2", "-i"])
+                    .arg(&tmp_aud)
+                    .args(["-map", "0:v:0", "-map", "1:a:0"]);
+            } else {
+                cmd.args(["-map", "0:v:0"]);
+            }
+
+            cmd.args(["-vf", vf_filter]);
+            cmd.args(encoder_video_args(enc, quality));
+            if has_audio {
+                cmd.args([
+                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", "-shortest",
+                ]);
+            }
+            cmd.args(["-movflags", "+faststart"])
+                .arg(&out_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped());
+
+            let out = cmd.output().context("Failed to execute FFmpeg for Instant Replay")?;
+            if !out.status.success() {
+                let err_txt = compact_stderr(&String::from_utf8_lossy(&out.stderr));
+                cleanup_invalid_mp4(&out_path);
+                bail!(
+                    "FFmpeg ({}) failed saving replay{}",
+                    enc.ffmpeg_name(),
+                    format_stderr_suffix(&err_txt)
+                );
+            }
+            verify_mp4_file(&out_path)?;
+            Ok(())
+        };
+
+        if let Err(hw_err) = run_export(chosen_encoder) {
+            if chosen_encoder != ResolvedEncoder::Cpu {
+                warn!(
+                    "Instant Replay export with {} failed ({hw_err:#}); retrying with libx264",
+                    chosen_encoder.ffmpeg_name()
+                );
+                run_export(ResolvedEncoder::Cpu)?;
+            } else {
+                return Err(hw_err);
+            }
+        }
+
+        info!(
+            "Instant Replay saved -> {} ({:.1}s, {} video packets, audio={})",
+            out_path.display(),
+            snap.duration.as_secs_f32(),
+            snap.video_chunks.len(),
+            has_audio
+        );
+        Ok((out_path, snap.duration))
+    }
+}
+
+fn unique_replay_path(rec_dir: &Path) -> PathBuf {
+    let base = format!("ScreenX_Replay_{}", timestamp_slug());
+    let first = rec_dir.join(format!("{base}.mp4"));
+    if !first.exists() {
+        return first;
+    }
+    for idx in 2..=999u32 {
+        let candidate = rec_dir.join(format!("{base}_{idx}.mp4"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    rec_dir.join(format!("{base}_{nanos}.mp4"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2675,7 +3277,9 @@ mod tests {
             RecordMicMode::PhoneOnly,
             Rotation::Deg270,
             temp_landscape,
-            Some(false),
+            RecordQualityPreset::High,
+            RecordEncoderMode::Cpu,
+            Some(ResolvedEncoder::Cpu),
         )
         .expect("libx264 fallback recorder start must succeed");
         assert_eq!(rec_x264.encoder_name(), "libx264");
@@ -2751,7 +3355,9 @@ mod tests {
             RecordMicMode::PhoneOnly,
             Rotation::Deg0,
             bad_dir.clone(),
-            Some(false),
+            RecordQualityPreset::High,
+            RecordEncoderMode::Cpu,
+            Some(ResolvedEncoder::Cpu),
         ) {
             Ok(rec) => rec
                 .stop_and_save()
@@ -2838,5 +3444,62 @@ mod tests {
         );
         assert_mp4_has_h264_and_aac(&saved_path, 1180, 2556, &ffmpeg_exe);
         let _ = std::fs::remove_dir_all(&custom_dir);
+    }
+
+    #[test]
+    fn test_encoder_quality_preset_args() {
+        for enc in [
+            ResolvedEncoder::Nvenc,
+            ResolvedEncoder::Qsv,
+            ResolvedEncoder::Amf,
+            ResolvedEncoder::Cpu,
+        ] {
+            for q in RecordQualityPreset::ALL {
+                let args = encoder_video_args(enc, q);
+                assert!(args.contains(&"-c:v"));
+                assert!(args.contains(&enc.ffmpeg_name()));
+                assert!(args.contains(&"yuv420p"));
+            }
+        }
+        assert!(encoder_video_args(ResolvedEncoder::Nvenc, RecordQualityPreset::Ultra).contains(&"15"));
+        assert!(encoder_video_args(ResolvedEncoder::Cpu, RecordQualityPreset::Balanced).contains(&"25"));
+    }
+
+    #[test]
+    fn test_replay_buffer_zero_memory_when_off_and_keyframe_anchor() {
+        let rb = ReplayBuffer::new();
+        assert!(!rb.is_enabled());
+
+        // Pushing while disabled must be a 0-allocation no-op
+        rb.push_video_au(&[0, 0, 0, 1, 0x65, 1, 2], true, false, &[0, 0, 0, 1, 0x67]);
+        rb.push_audio_pcm_48k(&[100, -100, 200, -200]);
+        assert!(rb.snapshot().is_err());
+
+        // Arm for 15s and push 20s of synthetic GOPs (1 keyframe every 2s)
+        rb.set_duration_secs(15);
+        rb.set_enabled(true);
+        let base = Instant::now() - Duration::from_secs(20);
+        for sec in 0..20u64 {
+            let ts = base + Duration::from_secs(sec);
+            let is_kf = sec % 2 == 0;
+            rb.push_video_au_at(
+                &[0, 0, 0, 1, if is_kf { 0x65 } else { 0x41 }, sec as u8],
+                is_kf,
+                false,
+                &[0, 0, 0, 1, 0x67, 0x42],
+                ts,
+            );
+        }
+
+        let snap = rb.snapshot().expect("replay snapshot must succeed");
+        assert_eq!(snap.param_sets, vec![0, 0, 0, 1, 0x67, 0x42]);
+        // First packet in snapshot MUST be an IDR keyframe (0x65)
+        assert_eq!(snap.video_chunks[0][4], 0x65);
+        assert!(snap.video_chunks.len() >= 15);
+
+        // Disabling immediately reclaims all buffered memory
+        rb.set_enabled(false);
+        assert_eq!(rb.buffered_secs(), 0.0);
+        assert!(rb.snapshot().is_err());
     }
 }

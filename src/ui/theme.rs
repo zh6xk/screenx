@@ -432,6 +432,9 @@ pub enum UiIcon {
     Fullscreen,
     Disconnect,
     Bolt,
+    Pip,
+    Replay,
+    NewWindow,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
@@ -764,6 +767,45 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
             ];
             painter.add(Shape::convex_polygon(top_tri, color, Stroke::NONE));
             painter.add(Shape::convex_polygon(bot_tri, color, Stroke::NONE));
+        }
+        UiIcon::Pip => {
+            // Outer rounded window frame + solid inner PiP floating rectangle in bottom-right
+            let outer = Rect::from_center_size(c, Vec2::new(s * 0.78, s * 0.62));
+            painter.rect_stroke(outer, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            let pip_rect = Rect::from_min_max(
+                Pos2::new(c.x - s * 0.02, c.y - s * 0.02),
+                Pos2::new(outer.right() - s * 0.10, outer.bottom() - s * 0.10),
+            );
+            painter.rect_filled(pip_rect, CornerRadius::same(1), color);
+        }
+        UiIcon::Replay => {
+            // Crisp counter-clockwise circular arrow (Instant Replay clip symbol)
+            let r = s * 0.30;
+            let mut arc = Vec::with_capacity(18);
+            let start = -std::f32::consts::FRAC_PI_2 - 0.35;
+            let sweep = -(TAU - 1.15);
+            for i in 0..=16 {
+                let ang = start + (i as f32 / 16.0) * sweep;
+                arc.push(c + Vec2::angled(ang) * r);
+            }
+            painter.add(Shape::line(arc, stroke));
+            let tip = c + Vec2::angled(start) * r;
+            let head = vec![
+                tip + Vec2::new(-s * 0.04, -s * 0.02),
+                tip + Vec2::new(-s * 0.22, -s * 0.06),
+                tip + Vec2::new(-s * 0.08, s * 0.16),
+            ];
+            painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+        }
+        UiIcon::NewWindow => {
+            // Compact pop-out square with top-right launch arrow
+            let box_r = Rect::from_center_size(c + Vec2::new(-s * 0.06, s * 0.06), Vec2::splat(s * 0.56));
+            painter.rect_stroke(box_r, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            let p0 = Pos2::new(c.x - s * 0.02, c.y + s * 0.02);
+            let p1 = Pos2::new(c.x + s * 0.34, c.y - s * 0.34);
+            painter.line_segment([p0, p1], stroke);
+            painter.line_segment([p1, Pos2::new(p1.x - s * 0.20, p1.y)], stroke);
+            painter.line_segment([p1, Pos2::new(p1.x, p1.y + s * 0.20)], stroke);
         }
     }
 }

@@ -70,172 +70,244 @@ pub struct AudioPlayer {
     volume_bits: Arc<AtomicU32>,
     vcam_tap: Mutex<Option<Sender<Vec<i16>>>>,
     recorder_tap: Mutex<Option<Sender<Vec<i16>>>>,
-    _stream: Option<cpal::Stream>,
-    pub sample_rate: u32,
+    replay_buffer: Mutex<Option<Arc<crate::recorder::ReplayBuffer>>>,
+    stream: Mutex<Option<cpal::Stream>>,
+    sample_rate: AtomicU32,
+    active_device_name: Mutex<String>,
 }
 
 unsafe impl Send for AudioPlayer {}
 unsafe impl Sync for AudioPlayer {}
 
+fn output_device_name(d: &cpal::Device) -> String {
+    d.description()
+        .map(|desc| desc.name().to_string())
+        .unwrap_or_else(|_| "Audio Output".to_string())
+}
+
+fn open_wasapi_output_stream(
+    desired_name: &str,
+    ring: &Arc<Mutex<PlaybackRing>>,
+    muted: &Arc<AtomicBool>,
+    volume_bits: &Arc<AtomicU32>,
+) -> Result<(cpal::Stream, u32, String), String> {
+    let host = cpal::default_host();
+    let trimmed = desired_name.trim();
+    let device = if !trimmed.is_empty() {
+        let found = host.output_devices().ok().and_then(|iter| {
+            let list: Vec<cpal::Device> = iter.collect();
+            list.iter()
+                .position(|d| output_device_name(d) == trimmed)
+                .or_else(|| {
+                    let needle = trimmed.to_lowercase();
+                    list.iter()
+                        .position(|d| output_device_name(d).to_lowercase() == needle)
+                })
+                .and_then(|idx| list.into_iter().nth(idx))
+        });
+        match found {
+            Some(d) => d,
+            None => host
+                .default_output_device()
+                .ok_or_else(|| "No audio output device found".to_string())?,
+        }
+    } else {
+        host.default_output_device()
+            .ok_or_else(|| "No default audio output device found".to_string())?
+    };
+
+    let actual_name = output_device_name(&device);
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("Failed to query audio output config ({actual_name}): {e}"))?;
+
+    let sample_rate = supported.sample_rate();
+    let channels = (supported.channels() as usize).max(1);
+    let sample_format = supported.sample_format();
+    // 32 ms pre-roll guarantees a >= 10 ms WASAPI callback + jitter floor between discrete 21.33 ms
+    // USB LPCM `EAT!` packets so phase-beats at t=20ms vs t=21.33ms never underrun!
+    let preroll_samples = (((sample_rate as usize * 2) * 32) / 1000) & !1;
+
+    // Always use BufferSize::Default in WASAPI shared mode: BufferSize::Fixed(10ms) sets the total
+    // endpoint buffer equal to a single 10ms period with zero double-buffer margin, causing underrun distortion.
+    let mut stream_cfg: cpal::StreamConfig = supported.into();
+    stream_cfg.buffer_size = BufferSize::Default;
+
+    let ring_clone = Arc::clone(ring);
+    let muted_clone = Arc::clone(muted);
+    let vol_clone = Arc::clone(volume_bits);
+
+    let stream = match sample_format {
+        SampleFormat::I16 => device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                let is_muted = muted_clone.load(Ordering::Relaxed);
+                let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
+                let mut rb = ring_clone.lock();
+                for frame in data.chunks_mut(channels) {
+                    let (l, r) = rb.pop_stereo(preroll_samples);
+                    if is_muted {
+                        frame.fill(0);
+                    } else {
+                        let sl = (l * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                        let sr = (r * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                        frame[0] = sl;
+                        if channels >= 2 {
+                            frame[1] = sr;
+                        }
+                        for extra in frame.iter_mut().skip(2) {
+                            *extra = 0;
+                        }
+                    }
+                }
+            },
+            |err| warn!("Audio output stream error: {err}"),
+            None,
+        ),
+        SampleFormat::U16 => device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                let is_muted = muted_clone.load(Ordering::Relaxed);
+                let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
+                let mut rb = ring_clone.lock();
+                for frame in data.chunks_mut(channels) {
+                    let (l, r) = rb.pop_stereo(preroll_samples);
+                    if is_muted {
+                        frame.fill(32768);
+                    } else {
+                        let sl = ((l * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+                        let sr = ((r * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+                        frame[0] = sl;
+                        if channels >= 2 {
+                            frame[1] = sr;
+                        }
+                        for extra in frame.iter_mut().skip(2) {
+                            *extra = 32768;
+                        }
+                    }
+                }
+            },
+            |err| warn!("Audio output stream error: {err}"),
+            None,
+        ),
+        _ => device.build_output_stream(
+            stream_cfg,
+            move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                let is_muted = muted_clone.load(Ordering::Relaxed);
+                let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
+                let mut rb = ring_clone.lock();
+                for frame in data.chunks_mut(channels) {
+                    let (l, r) = rb.pop_stereo(preroll_samples);
+                    if is_muted {
+                        frame.fill(0.0);
+                    } else {
+                        frame[0] = (l * vol).clamp(-1.0, 1.0);
+                        if channels >= 2 {
+                            frame[1] = (r * vol).clamp(-1.0, 1.0);
+                        }
+                        for extra in frame.iter_mut().skip(2) {
+                            *extra = 0.0;
+                        }
+                    }
+                }
+            },
+            |err| warn!("Audio output stream error: {err}"),
+            None,
+        ),
+    }
+    .map_err(|e| format!("Failed to build WASAPI stream ({actual_name}): {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Failed to start WASAPI stream ({actual_name}): {e}"))?;
+
+    info!(
+        "WASAPI audio output active: '{actual_name}' ({sample_rate} Hz, {channels} ch, fmt={sample_format:?}, buf=Default)"
+    );
+    Ok((stream, sample_rate, actual_name))
+}
+
 impl AudioPlayer {
     pub fn new() -> Self {
+        Self::new_with_device("")
+    }
+
+    pub fn new_with_device(desired_name: &str) -> Self {
         let ring = Arc::new(Mutex::new(PlaybackRing::new(8_192)));
         let muted = Arc::new(AtomicBool::new(false));
         let volume_bits = Arc::new(AtomicU32::new(0.90f32.to_bits()));
 
-        let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            warn!("No default audio output device found; audio playback disabled");
-            return Self {
+        match open_wasapi_output_stream(desired_name, &ring, &muted, &volume_bits) {
+            Ok((stream, sample_rate, actual_name)) => Self {
                 ring,
                 muted,
                 volume_bits,
                 vcam_tap: Mutex::new(None),
                 recorder_tap: Mutex::new(None),
-                _stream: None,
-                sample_rate: 48_000,
-            };
-        };
-
-        let supported = match device.default_output_config() {
-            Ok(cfg) => cfg,
+                replay_buffer: Mutex::new(None),
+                stream: Mutex::new(Some(stream)),
+                sample_rate: AtomicU32::new(sample_rate),
+                active_device_name: Mutex::new(actual_name),
+            },
             Err(e) => {
-                warn!("Failed to query default audio output config: {e}");
-                return Self {
+                warn!("{e}; audio playback disabled");
+                Self {
                     ring,
                     muted,
                     volume_bits,
                     vcam_tap: Mutex::new(None),
                     recorder_tap: Mutex::new(None),
-                    _stream: None,
-                    sample_rate: 48_000,
-                };
-            }
-        };
-
-        let sample_rate = supported.sample_rate();
-        let channels = (supported.channels() as usize).max(1);
-        let sample_format = supported.sample_format();
-        // 32 ms pre-roll guarantees a >= 10 ms WASAPI callback + jitter floor between discrete 21.33 ms
-        // USB LPCM `EAT!` packets so phase-beats at t=20ms vs t=21.33ms never underrun!
-        let preroll_samples = (((sample_rate as usize * 2) * 32) / 1000) & !1;
-
-        // Always use BufferSize::Default in WASAPI shared mode: BufferSize::Fixed(10ms) sets the total
-        // endpoint buffer equal to a single 10ms period with zero double-buffer margin, causing underrun distortion.
-        let mut stream_cfg: cpal::StreamConfig = supported.into();
-        stream_cfg.buffer_size = BufferSize::Default;
-
-        let ring_clone = Arc::clone(&ring);
-        let muted_clone = Arc::clone(&muted);
-        let vol_clone = Arc::clone(&volume_bits);
-
-        let stream_res = match sample_format {
-            SampleFormat::I16 => device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    let is_muted = muted_clone.load(Ordering::Relaxed);
-                    let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
-                    let mut rb = ring_clone.lock();
-                    for frame in data.chunks_mut(channels) {
-                        let (l, r) = rb.pop_stereo(preroll_samples);
-                        if is_muted {
-                            frame.fill(0);
-                        } else {
-                            let sl = (l * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            let sr = (r * vol * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            frame[0] = sl;
-                            if channels >= 2 {
-                                frame[1] = sr;
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 0;
-                            }
-                        }
-                    }
-                },
-                |err| warn!("Audio output stream error: {err}"),
-                None,
-            ),
-            SampleFormat::U16 => device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                    let is_muted = muted_clone.load(Ordering::Relaxed);
-                    let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
-                    let mut rb = ring_clone.lock();
-                    for frame in data.chunks_mut(channels) {
-                        let (l, r) = rb.pop_stereo(preroll_samples);
-                        if is_muted {
-                            frame.fill(32768);
-                        } else {
-                            let sl = ((l * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
-                            let sr = ((r * vol * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
-                            frame[0] = sl;
-                            if channels >= 2 {
-                                frame[1] = sr;
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 32768;
-                            }
-                        }
-                    }
-                },
-                |err| warn!("Audio output stream error: {err}"),
-                None,
-            ),
-            _ => device.build_output_stream(
-                stream_cfg,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    let is_muted = muted_clone.load(Ordering::Relaxed);
-                    let vol = f32::from_bits(vol_clone.load(Ordering::Relaxed));
-                    let mut rb = ring_clone.lock();
-                    for frame in data.chunks_mut(channels) {
-                        let (l, r) = rb.pop_stereo(preroll_samples);
-                        if is_muted {
-                            frame.fill(0.0);
-                        } else {
-                            frame[0] = (l * vol).clamp(-1.0, 1.0);
-                            if channels >= 2 {
-                                frame[1] = (r * vol).clamp(-1.0, 1.0);
-                            }
-                            for extra in frame.iter_mut().skip(2) {
-                                *extra = 0.0;
-                            }
-                        }
-                    }
-                },
-                |err| warn!("Audio output stream error: {err}"),
-                None,
-            ),
-        };
-
-        let built_stream = match stream_res {
-            Ok(s) => match s.play() {
-                Ok(()) => {
-                    info!(
-                        "WASAPI audio output active ({sample_rate} Hz, {channels} ch, fmt={sample_format:?}, buf=Default)"
-                    );
-                    Some(s)
+                    replay_buffer: Mutex::new(None),
+                    stream: Mutex::new(None),
+                    sample_rate: AtomicU32::new(48_000),
+                    active_device_name: Mutex::new(String::new()),
                 }
-                Err(e) => {
-                    warn!("Failed to start WASAPI audio stream: {e}");
-                    None
-                }
-            },
-            Err(e) => {
-                warn!("Failed to build WASAPI audio output stream: {e}");
-                None
             }
-        };
-
-        Self {
-            ring,
-            muted,
-            volume_bits,
-            vcam_tap: Mutex::new(None),
-            recorder_tap: Mutex::new(None),
-            _stream: built_stream,
-            sample_rate,
         }
+    }
+
+    /// Enumerates currently available Windows WASAPI audio playback endpoints.
+    pub fn list_output_devices() -> Vec<String> {
+        let host = cpal::default_host();
+        let mut out = Vec::new();
+        if let Ok(devices) = host.output_devices() {
+            for dev in devices {
+                let name = output_device_name(&dev);
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    /// Hot-swaps the active WASAPI audio playback endpoint live without interrupting USB mirroring.
+    /// Pass `""` to bind to the Windows System Default output device.
+    pub fn set_output_device(&self, desired_name: &str) -> Result<String, String> {
+        // Drop old stream first so exclusive/shared endpoints cleanly release before re-opening
+        *self.stream.lock() = None;
+        self.flush();
+        match open_wasapi_output_stream(desired_name, &self.ring, &self.muted, &self.volume_bits) {
+            Ok((new_stream, new_rate, actual_name)) => {
+                self.sample_rate.store(new_rate, Ordering::Relaxed);
+                *self.active_device_name.lock() = actual_name.clone();
+                *self.stream.lock() = Some(new_stream);
+                Ok(actual_name)
+            }
+            Err(e) => {
+                warn!("Failed switching audio output to '{desired_name}': {e}");
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn active_device_name(&self) -> String {
+        self.active_device_name.lock().clone()
+    }
+
+    pub fn set_replay_buffer(&self, buf: Option<Arc<crate::recorder::ReplayBuffer>>) {
+        *self.replay_buffer.lock() = buf;
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -264,15 +336,24 @@ impl AudioPlayer {
         }
         let samples = &raw_samples[..pair_len];
 
-        // 1. Tap pure pre-mute 48 kHz stereo iPhone audio to Virtual Camera & Recorder
+        // 1. Tap pure pre-mute 48 kHz stereo iPhone audio to Virtual Camera, Recorder & Instant Replay
         let vcam_tx = self.vcam_tap.lock().clone();
         let rec_tx = self.recorder_tap.lock().clone();
-        if vcam_tx.is_some() || rec_tx.is_some() {
+        let replay_buf = self
+            .replay_buffer
+            .lock()
+            .as_ref()
+            .filter(|r| r.is_enabled())
+            .cloned();
+        if vcam_tx.is_some() || rec_tx.is_some() || replay_buf.is_some() {
             let pcm_48k = if src_rate == 48_000 {
                 samples.to_vec()
             } else {
                 resample_stereo_i16(samples, src_rate, 48_000)
             };
+            if let Some(rb) = replay_buf {
+                rb.push_audio_pcm_48k(&pcm_48k);
+            }
             match (vcam_tx, rec_tx) {
                 (Some(vtx), Some(rtx)) => {
                     let _ = vtx.try_send(pcm_48k.clone());
@@ -293,7 +374,7 @@ impl AudioPlayer {
     }
 
     fn enqueue_wasapi(&self, samples: &[i16], src_rate: u32) {
-        let out_rate = self.sample_rate.max(8_000);
+        let out_rate = self.sample_rate.load(Ordering::Relaxed).max(8_000);
         let ms_samples = |ms: usize| -> usize { (((out_rate as usize * 2) * ms) / 1000) & !1 };
 
         let mut rb = self.ring.lock();
@@ -404,8 +485,10 @@ mod tests {
             volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             vcam_tap: Mutex::new(None),
             recorder_tap: Mutex::new(None),
-            _stream: None,
-            sample_rate: 48_000,
+            replay_buffer: Mutex::new(None),
+            stream: Mutex::new(None),
+            sample_rate: AtomicU32::new(48_000),
+            active_device_name: Mutex::new(String::new()),
         };
         let preroll_samples = (((48_000usize * 2) * 32) / 1000) & !1;
         // Exact iOS Dock Connector ASYN_EAT packet: 1024 stereo frames (21.333 ms @ 48 kHz)

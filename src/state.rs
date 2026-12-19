@@ -436,6 +436,7 @@ pub struct FrameStore {
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
     recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
     recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
+    replay_buffer: Arc<crate::recorder::ReplayBuffer>,
     auto_rot: Mutex<AutoRotationState>,
 }
 
@@ -476,8 +477,13 @@ impl FrameStore {
             vcam_tap: Mutex::new(None),
             recorder_tap: Mutex::new(None),
             recorder_yuv_tap: Mutex::new(None),
+            replay_buffer: Arc::new(crate::recorder::ReplayBuffer::new()),
             auto_rot: Mutex::new(AutoRotationState::default()),
         })
+    }
+
+    pub fn replay_buffer(&self) -> &Arc<crate::recorder::ReplayBuffer> {
+        &self.replay_buffer
     }
 
     pub fn render_wake_handle(&self) -> Arc<(Mutex<u64>, Condvar)> {
@@ -788,6 +794,7 @@ impl FrameStore {
             p.shrink_to_fit();
         }
         *self.auto_rot.lock() = AutoRotationState::default();
+        self.replay_buffer.clear();
         let mut stats = self.stats.lock();
         stats.fps = 0.0;
         stats.fps_frames_window = 0;
@@ -943,6 +950,62 @@ impl Rotation {
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_replay_duration_secs() -> u16 {
+    30
+}
+
+/// Recording video quality preset (CQ / CRF target for NVENC, QSV, AMF, and x264).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RecordQualityPreset {
+    /// Compact MP4 file size with crisp 60fps clarity.
+    Balanced,
+    /// Recommended high-clarity quality (default).
+    #[default]
+    High,
+    /// Near-lossless archival quality for editing and gaming highlights.
+    Ultra,
+}
+
+impl RecordQualityPreset {
+    pub const ALL: [Self; 3] = [Self::Balanced, Self::High, Self::Ultra];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+            Self::Ultra => "Ultra",
+        }
+    }
+}
+
+/// Preferred H.264 encoder for Screen Recording & Instant Replay export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RecordEncoderMode {
+    /// Automatically probes GPU encoders (`NVENC -> QSV -> AMF`), falling back to CPU `libx264`.
+    #[default]
+    Auto,
+    Nvenc,
+    Qsv,
+    Amf,
+    Cpu,
+}
+
+impl RecordEncoderMode {
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Nvenc, Self::Qsv, Self::Amf, Self::Cpu];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU)",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Qsv => "Intel QSV",
+            Self::Amf => "AMD AMF",
+            Self::Cpu => "CPU (x264)",
+        }
+    }
 }
 
 /// Audio source mode for MP4 screen recording.
@@ -1147,6 +1210,28 @@ pub struct DisplaySettings {
     #[serde(default)]
     pub record_output_dir: String,
     #[serde(default)]
+    pub record_quality: RecordQualityPreset,
+    #[serde(default)]
+    pub record_encoder: RecordEncoderMode,
+    #[serde(default)]
+    pub audio_output_device: String,
+    #[serde(default)]
+    pub replay_enabled: bool,
+    #[serde(default = "default_replay_duration_secs")]
+    pub replay_duration_secs: u16,
+    #[serde(default)]
+    pub filter_sharpness: f32,
+    #[serde(default)]
+    pub filter_brightness: f32,
+    #[serde(default)]
+    pub filter_vibrance: f32,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_popup_on_usb: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
     pub hw_decoder: HwDecoderMode,
     #[serde(default)]
     pub render_engine: VideoRenderEngine,
@@ -1178,6 +1263,17 @@ impl Default for DisplaySettings {
             usb_fast_charge: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
             record_output_dir: String::new(),
+            record_quality: RecordQualityPreset::High,
+            record_encoder: RecordEncoderMode::Auto,
+            audio_output_device: String::new(),
+            replay_enabled: false,
+            replay_duration_secs: 30,
+            filter_sharpness: 0.0,
+            filter_brightness: 0.0,
+            filter_vibrance: 0.0,
+            minimize_to_tray: false,
+            auto_popup_on_usb: true,
+            auto_check_updates: true,
             hw_decoder: HwDecoderMode::Auto,
             render_engine: VideoRenderEngine::Direct3D11,
             color_space: VideoColorSpace::Bt601,
@@ -1288,4 +1384,37 @@ pub enum BackendCommand {
 pub struct BackendChannels {
     pub cmd_tx: tokio::sync::mpsc::UnboundedSender<BackendCommand>,
     pub event_rx: Receiver<BackendEvent>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_legacy_v007_settings_json_deserializes_with_v008_defaults() {
+        let legacy_json = r#"{
+            "dark_mode": true,
+            "glass_style": "Solid",
+            "glass_opacity": 0.96,
+            "always_on_top": false,
+            "rotation": "Deg0",
+            "audio_muted": false,
+            "audio_volume": 0.9,
+            "airplay_name": "ScreenX",
+            "airplay_enabled": true
+        }"#;
+        let s: DisplaySettings =
+            serde_json::from_str(legacy_json).expect("v0.0.7 settings.json must deserialize cleanly");
+        assert_eq!(s.record_quality, RecordQualityPreset::High);
+        assert_eq!(s.record_encoder, RecordEncoderMode::Auto);
+        assert_eq!(s.audio_output_device, "");
+        assert!(!s.replay_enabled);
+        assert_eq!(s.replay_duration_secs, 30);
+        assert_eq!(s.filter_sharpness, 0.0);
+        assert_eq!(s.filter_brightness, 0.0);
+        assert_eq!(s.filter_vibrance, 0.0);
+        assert!(!s.minimize_to_tray);
+        assert!(s.auto_popup_on_usb);
+        assert!(s.auto_check_updates);
+    }
 }

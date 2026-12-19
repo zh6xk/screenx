@@ -91,6 +91,7 @@ pub fn install_panic_hook() {
 
 /// Spawns the async background orchestrator for Pure USB Dock Connector mirroring,
 /// automatic zero-reboot Apple Composite Parent driver setup, and Wi-Fi AirPlay fallback.
+#[allow(clippy::too_many_arguments)]
 pub fn start_backend(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
@@ -98,6 +99,7 @@ pub fn start_backend(
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
     initial_usb_fast_charge: bool,
+    pinned_udid: Option<String>,
 ) -> BackendChannels {
     install_panic_hook();
 
@@ -133,6 +135,7 @@ pub fn start_backend(
                 airplay_enabled,
                 initial_dock_auto_trim_bars,
                 initial_usb_fast_charge,
+                pinned_udid,
                 cmd_rx,
                 event_tx,
             ));
@@ -255,6 +258,7 @@ async fn backend_loop(
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
     initial_usb_fast_charge: bool,
+    pinned_udid: Option<String>,
     mut cmd_rx: UnboundedReceiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
@@ -274,15 +278,18 @@ async fn backend_loop(
     let poll_exit = Arc::clone(&backend_exiting);
     let poll_fast_charge = Arc::clone(&usb_fast_charge_flag);
     let poll_names = Arc::clone(&known_names);
+    let poll_pinned = pinned_udid.clone();
     let scanner_task = tokio::spawn(async move {
         let mut attempted_driver_pids: HashSet<u16> = HashSet::new();
         let mut seen_ready_ids: HashSet<String> = HashSet::new();
         let mut idle_fast_charged_ids: HashSet<String> = HashSet::new();
         let mut last_sig: Vec<(String, bool)> = Vec::new();
         let mut first_scan = true;
+        let mut busy_tick: u32 = 0;
 
         while !poll_exit.load(Ordering::Acquire) {
             if !poll_busy.load(Ordering::Relaxed) && !poll_drv_busy.load(Ordering::Relaxed) {
+                busy_tick = 0;
                 let parents = tokio::task::spawn_blocking(scan_apple_composite_parents)
                     .await
                     .unwrap_or_default();
@@ -293,9 +300,11 @@ async fn backend_loop(
 
                 // Automatically install exact libusb-win32 Composite Parent driver for ANY new
                 // Apple device (e.g. iPad or new iPhone) without reboot!
-                if let Some(pending) = parents
-                    .iter()
-                    .find(|p| p.needs_driver_install() && !attempted_driver_pids.contains(&p.pid))
+                // Secondary `--device` multi-device windows skip auto-install to avoid UAC races.
+                if poll_pinned.is_none()
+                    && let Some(pending) = parents
+                        .iter()
+                        .find(|p| p.needs_driver_install() && !attempted_driver_pids.contains(&p.pid))
                 {
                     attempted_driver_pids.insert(pending.pid);
                     info!(
@@ -369,7 +378,8 @@ async fn backend_loop(
 
                 // If a device stays idle on the Home screen (e.g. Auto-connect is OFF) and Fast Charge is ON,
                 // unlock Apple USB Extra Current automatically on the second idle scan tick.
-                if poll_fast_charge.load(Ordering::Relaxed)
+                if poll_pinned.is_none()
+                    && poll_fast_charge.load(Ordering::Relaxed)
                     && !poll_busy.load(Ordering::Relaxed)
                     && ready_ids
                         .iter()
@@ -396,6 +406,58 @@ async fn backend_loop(
                     last_sig = sig;
                     let _ = poll_events.send(BackendEvent::DevicesUpdated(devices));
                     poll_frames.request_repaint();
+                }
+            } else if poll_busy.load(Ordering::Relaxed) && !poll_drv_busy.load(Ordering::Relaxed) {
+                // Multi-Device live discovery while streaming: pure read-only Win32 SetupAPI registry scan
+                // every 3s NEVER opens any libusb0 handle (0.0% interference with the live 60fps stream!).
+                busy_tick = busy_tick.wrapping_add(1);
+                if busy_tick % 2 == 1 {
+                    let parents = tokio::task::spawn_blocking(scan_apple_composite_parents)
+                        .await
+                        .unwrap_or_default();
+                    let devices: Vec<DiscoveredDevice> = parents
+                        .iter()
+                        .map(|p| {
+                            let clean_name = p
+                                .composite_name
+                                .strip_suffix(" (Composite Parent)")
+                                .unwrap_or(&p.composite_name)
+                                .to_string();
+                            let dev_id = if !p.serial.is_empty() {
+                                p.serial.clone()
+                            } else {
+                                format!("USB-05AC-{:04X}", p.pid)
+                            };
+                            let known_friendly = poll_names
+                                .lock()
+                                .iter()
+                                .find(|(k, _)| crate::usb_dock::udids_match(k, &dev_id))
+                                .map(|(_, v)| v.clone());
+                            DiscoveredDevice {
+                                id: dev_id,
+                                name: known_friendly.unwrap_or(clean_name),
+                                model: p.composite_name.clone(),
+                                ios_version: if p.needs_driver_install() {
+                                    "Driver Pending".to_string()
+                                } else {
+                                    "USB Dock".to_string()
+                                },
+                                transport: ConnectionTransport::Usb,
+                                paired: !p.needs_driver_install(),
+                                needs_driver_install: p.needs_driver_install(),
+                                usb_pid: Some(p.pid),
+                            }
+                        })
+                        .collect();
+                    let sig: Vec<(String, bool)> = devices
+                        .iter()
+                        .map(|d| (d.id.clone(), d.needs_driver_install))
+                        .collect();
+                    if sig != last_sig {
+                        last_sig = sig;
+                        let _ = poll_events.send(BackendEvent::DevicesUpdated(devices));
+                        poll_frames.request_repaint();
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -637,6 +699,7 @@ mod tests {
             false,
             true,
             true,
+            None,
             cmd_rx,
             event_tx,
         ));

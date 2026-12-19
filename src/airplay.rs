@@ -2197,6 +2197,12 @@ async fn handle_mirror_stream<S>(
                     frame_nals
                 };
 
+                let is_hevc = matches!(codec, MirrorVideoCodec::Hevc);
+                let is_kf = annex_b_has_idr(&annex_b, is_hevc);
+                frames
+                    .replay_buffer()
+                    .push_video_au(&annex_b, is_kf, is_hevc, &cached_params);
+
                 if let Some(ref mut dec) = decoder
                     && dec.push_annex_b(annex_b, &frames, transport_label).is_err()
                 {
@@ -2212,6 +2218,39 @@ async fn handle_mirror_stream<S>(
     if !is_usb_direct_link && current_usb_dock_airplay_hint().is_none() {
         let _ = event_tx.send(BackendEvent::Disconnected);
     }
+}
+
+fn annex_b_has_idr(data: &[u8], is_hevc: bool) -> bool {
+    let mut i = 0usize;
+    while i + 4 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            let nal_pos = if data[i + 2] == 1 {
+                Some(i + 3)
+            } else if data[i + 2] == 0 && data[i + 3] == 1 {
+                Some(i + 4)
+            } else {
+                None
+            };
+            if let Some(p) = nal_pos
+                && p < data.len()
+            {
+                let b = data[p];
+                let idr = if is_hevc {
+                    let t = (b >> 1) & 0x3F;
+                    (16..=21).contains(&t)
+                } else {
+                    (b & 0x1F) == 5
+                };
+                if idr {
+                    return true;
+                }
+                i = p + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 // ============================================================================

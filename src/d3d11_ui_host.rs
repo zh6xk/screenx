@@ -69,31 +69,41 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS, VK_PRIOR, VK_RETURN,
     VK_RIGHT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWL_STYLE, GetClientRect, GetMessageW, GetWindowLongPtrW,
-    GetWindowPlacement, GetWindowRect, HICON, HTCAPTION, HTCLIENT, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IDI_APPLICATION, IMAGE_ICON,
-    IsIconic, IsZoomed, KillTimer, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadCursorW, LoadIconW,
-    LoadImageW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PeekMessageW, PM_REMOVE, PostMessageW,
-    PostQuitMessage, RegisterClassExW, SC_SIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    AppendMenuW, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GWL_STYLE, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HICON,
+    HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND,
+    IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
+    IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible, IsZoomed, KillTimer, LR_DEFAULTSIZE,
+    LR_LOADFROMFILE, LoadCursorW, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SC_MINIMIZE, SC_SIZE, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_NULL,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{BOOL, Interface, PCSTR, PCWSTR};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const WM_APP_REPAINT: u32 = WM_APP + 1;
+const WM_APP_TRAY: u32 = WM_APP + 2;
+const TRAY_ICON_ID: u32 = 1;
+const TRAY_CMD_TOGGLE_SHOW: u32 = 1001;
+const TRAY_CMD_FAST_CHARGE: u32 = 1002;
+const TRAY_CMD_QUIT: u32 = 1003;
 const REPAINT_TIMER_ID: usize = 0x5358;
 const SIZEMOVE_TIMER_ID: usize = 0x5359;
 const WINDOW_CLASS_NAME: &str = "ScreenXNativeD3D11Window";
@@ -114,11 +124,30 @@ pub struct HostConfig {
     pub title: String,
     pub initial_size: Vec2,
     pub min_size: Vec2,
+    pub enable_tray: bool,
 }
 
 pub trait NativeEguiApp {
     fn ui(&mut self, ui: &mut egui::Ui, hwnd: isize);
     fn on_close(&mut self) {}
+    fn minimize_to_tray_enabled(&self) -> bool {
+        false
+    }
+    fn fast_charge_enabled(&self) -> bool {
+        true
+    }
+    fn toggle_fast_charge_from_tray(&mut self) {}
+    fn tray_menu_labels(&self) -> (&'static str, &'static str, &'static str, &'static str) {
+        ("Show ScreenX", "Hide to Tray", "USB Fast Charge", "Quit ScreenX")
+    }
+    /// Called on background `WM_APP_REPAINT` ticks while hidden/minimized; returns `true` to restore & pop up the window.
+    fn on_background_tick(&mut self) -> bool {
+        false
+    }
+    /// Checked after each UI frame; returns `true` if the app requests popping the window to the foreground.
+    fn take_popup_request(&mut self) -> bool {
+        false
+    }
 }
 
 #[repr(C)]
@@ -835,6 +864,12 @@ struct HostState<A: NativeEguiApp> {
     in_size_move: bool,
     closing: bool,
     reentrant_paint: bool,
+    tray_enabled: bool,
+    tray_added: bool,
+    tray_icon: HICON,
+    tray_tooltip: String,
+    taskbar_created_msg: u32,
+    force_quit: bool,
 }
 
 thread_local! {
@@ -945,11 +980,17 @@ impl<A: NativeEguiApp> HostState<A> {
         unsafe {
             match cmd {
                 ViewportCommand::Close => {
-                    self.closing = true;
+                    if !self.tray_enabled || !self.app.minimize_to_tray_enabled() {
+                        self.closing = true;
+                    }
                     let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 }
                 ViewportCommand::Minimized(true) => {
-                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    if self.tray_enabled && self.app.minimize_to_tray_enabled() {
+                        self.hide_to_tray();
+                    } else {
+                        let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    }
                 }
                 ViewportCommand::Minimized(false) => {
                     let _ = ShowWindow(self.hwnd, SW_RESTORE);
@@ -1106,8 +1147,19 @@ impl<A: NativeEguiApp> HostState<A> {
         self.reentrant_paint = true;
         self.repaint_queued.store(false, Ordering::Release);
 
+        let hidden_or_iconic =
+            unsafe { !IsWindowVisible(self.hwnd).as_bool() || IsIconic(self.hwnd).as_bool() };
+        if hidden_or_iconic {
+            let should_popup = self.app.on_background_tick();
+            self.reentrant_paint = false;
+            if should_popup {
+                self.restore_from_tray();
+            }
+            return;
+        }
+
         let (cw, ch) = self.client_size_px();
-        if cw == 0 || ch == 0 || unsafe { IsIconic(self.hwnd).as_bool() } {
+        if cw == 0 || ch == 0 {
             self.reentrant_paint = false;
             return;
         }
@@ -1180,6 +1232,10 @@ impl<A: NativeEguiApp> HostState<A> {
             self.apply_viewport_command(cmd);
         }
 
+        if self.app.take_popup_request() {
+            self.restore_from_tray();
+        }
+
         if !self.closing {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), REPAINT_TIMER_ID);
@@ -1202,8 +1258,180 @@ impl<A: NativeEguiApp> HostState<A> {
         }
     }
 
+    fn add_tray_icon(&mut self) {
+        if !self.tray_enabled {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = TRAY_ICON_ID;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uCallbackMessage = WM_APP_TRAY;
+            nid.hIcon = self.tray_icon;
+            for (dst, ch) in nid
+                .szTip
+                .iter_mut()
+                .zip(self.tray_tooltip.encode_utf16().take(127))
+            {
+                *dst = ch;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                self.tray_added = true;
+            }
+        }
+    }
+
+    fn remove_tray_icon(&mut self) {
+        if !self.tray_added {
+            return;
+        }
+        unsafe {
+            let mut nid: NOTIFYICONDATAW = zeroed();
+            nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = self.hwnd;
+            nid.uID = TRAY_ICON_ID;
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+        self.tray_added = false;
+    }
+
+    fn hide_to_tray(&mut self) {
+        if !self.tray_added {
+            self.add_tray_icon();
+        }
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn restore_from_tray(&mut self) {
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.request_repaint_async();
+    }
+
+    fn show_tray_context_menu(&mut self) {
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            let visible = IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool();
+            let (lbl_show, lbl_hide, lbl_fc, lbl_quit) = self.app.tray_menu_labels();
+            let toggle_w: Vec<u16> = (if visible { lbl_hide } else { lbl_show })
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let fc_w: Vec<u16> = lbl_fc.encode_utf16().chain(std::iter::once(0)).collect();
+            let quit_w: Vec<u16> = lbl_quit.encode_utf16().chain(std::iter::once(0)).collect();
+
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                TRAY_CMD_TOGGLE_SHOW as usize,
+                PCWSTR(toggle_w.as_ptr()),
+            );
+            let fc_flag = if self.app.fast_charge_enabled() {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
+            };
+            let _ = AppendMenuW(
+                hmenu,
+                fc_flag,
+                TRAY_CMD_FAST_CHARGE as usize,
+                PCWSTR(fc_w.as_ptr()),
+            );
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(
+                hmenu,
+                MF_STRING,
+                TRAY_CMD_QUIT as usize,
+                PCWSTR(quit_w.as_ptr()),
+            );
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(self.hwnd);
+            let cmd = TrackPopupMenu(
+                hmenu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+
+            match cmd.0 as u32 {
+                TRAY_CMD_TOGGLE_SHOW => {
+                    if visible {
+                        self.hide_to_tray();
+                    } else {
+                        self.restore_from_tray();
+                    }
+                }
+                TRAY_CMD_FAST_CHARGE => {
+                    self.app.toggle_fast_charge_from_tray();
+                    self.request_repaint_async();
+                }
+                TRAY_CMD_QUIT => {
+                    self.force_quit = true;
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+        if self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg {
+            self.tray_added = false;
+            self.add_tray_icon();
+            return Some(LRESULT(0));
+        }
         match msg {
+            WM_APP_TRAY => {
+                let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+                match mouse_msg {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        let visible = unsafe {
+                            IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool()
+                        };
+                        if visible && mouse_msg == WM_LBUTTONUP {
+                            unsafe {
+                                let _ = SetForegroundWindow(self.hwnd);
+                            }
+                        } else {
+                            self.restore_from_tray();
+                        }
+                    }
+                    WM_RBUTTONUP => {
+                        self.show_tray_context_menu();
+                    }
+                    _ => {}
+                }
+                Some(LRESULT(0))
+            }
+            WM_SYSCOMMAND => {
+                if (wparam.0 & 0xFFF0) == SC_MINIMIZE as usize
+                    && self.tray_enabled
+                    && self.app.minimize_to_tray_enabled()
+                {
+                    self.hide_to_tray();
+                    return Some(LRESULT(0));
+                }
+                None
+            }
             WM_ERASEBKGND => Some(LRESULT(1)),
             WM_NCCALCSIZE => {
                 if wparam.0 != 0 && !self.is_fullscreen {
@@ -1463,7 +1691,12 @@ impl<A: NativeEguiApp> HostState<A> {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
+                if !self.force_quit && self.tray_enabled && self.app.minimize_to_tray_enabled() {
+                    self.hide_to_tray();
+                    return Some(LRESULT(0));
+                }
                 self.closing = true;
+                self.remove_tray_icon();
                 self.app.on_close();
                 unsafe {
                     let _ = DestroyWindow(self.hwnd);
@@ -1471,6 +1704,7 @@ impl<A: NativeEguiApp> HostState<A> {
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
+                self.remove_tray_icon();
                 unsafe {
                     PostQuitMessage(0);
                 }
@@ -1753,6 +1987,9 @@ pub fn run_native_d3d11<A: NativeEguiApp>(
 
         let app = make_app(ctx.clone(), hwnd.0 as isize);
 
+        let taskbar_msg_w: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr()));
+
         let mut host = Box::new(HostState {
             hwnd,
             ctx,
@@ -1774,12 +2011,20 @@ pub fn run_native_d3d11<A: NativeEguiApp>(
             in_size_move: false,
             closing: false,
             reentrant_paint: false,
+            tray_enabled: config.enable_tray,
+            tray_added: false,
+            tray_icon: icon,
+            tray_tooltip: config.title.clone(),
+            taskbar_created_msg,
+            force_quit: false,
         });
 
         let host_ptr: *mut c_void = (&mut *host as *mut HostState<A>).cast();
         ACTIVE_HOST_PTR.with(|cell| {
             *cell.borrow_mut() = host_ptr;
         });
+
+        host.add_tray_icon();
 
         // Apply exact centered frameless geometry AFTER host_ptr is bound so WM_NCCALCSIZE removes non-client borders cleanly
         let _ = SetWindowPos(

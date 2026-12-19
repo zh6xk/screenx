@@ -16,6 +16,7 @@ mod recorder;
 mod render_engine;
 mod state;
 mod ui;
+mod updater;
 mod usb_dock;
 mod usb_driver;
 mod vcam;
@@ -71,6 +72,26 @@ fn init_session_logging() {
         .try_init();
 }
 
+fn parse_pinned_device_cli() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--device" {
+            if let Some(val) = args.next() {
+                let t = val.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--device=") {
+            let t = val.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn main() -> anyhow::Result<()> {
     // Handle elevated zero-reboot USB Composite Parent driver installer CLI mode before starting GUI
     if let Some(exit_code) = usb_driver::maybe_run_elevated_driver_cli() {
@@ -79,38 +100,60 @@ fn main() -> anyhow::Result<()> {
 
     init_session_logging();
 
+    let pinned_udid = parse_pinned_device_cli();
+    let is_secondary = pinned_udid.is_some();
+
     // Auto-register ScreenX Virtual Camera & ScreenX Virtual Audio in HKCU (no Admin required)
-    let _ = vcam::ensure_vcam_registered();
+    if !is_secondary {
+        let _ = vcam::ensure_vcam_registered();
+    }
 
     let settings = DisplaySettings::load_or_default();
     let frames = FrameStore::new();
     frames.set_hw_decoder_mode(settings.hw_decoder);
     frames.set_color_space(settings.color_space);
-    let audio = Arc::new(AudioPlayer::new());
+    frames
+        .replay_buffer()
+        .set_duration_secs(settings.replay_duration_secs);
+    frames
+        .replay_buffer()
+        .set_enabled(settings.replay_enabled);
+
+    let audio = Arc::new(AudioPlayer::new_with_device(&settings.audio_output_device));
+    audio.set_replay_buffer(Some(Arc::clone(frames.replay_buffer())));
 
     let backend = backend::start_backend(
         Arc::clone(&frames),
         Arc::clone(&audio),
         settings.airplay_name.clone(),
-        settings.airplay_enabled,
+        settings.airplay_enabled && !is_secondary,
         settings.dock_auto_trim_bars,
         settings.usb_fast_charge,
+        pinned_udid.clone(),
     );
 
     #[cfg(windows)]
     {
+        let title = if is_secondary {
+            "ScreenX • Multi-Device".to_string()
+        } else {
+            "ScreenX".to_string()
+        };
         d3d11_ui_host::run_native_d3d11(
             d3d11_ui_host::HostConfig {
-                title: "ScreenX".to_string(),
+                title,
                 initial_size: egui::Vec2::new(780.0, 560.0),
-                min_size: egui::Vec2::new(220.0, 260.0),
+                min_size: egui::Vec2::new(160.0, 140.0),
+                enable_tray: !is_secondary,
             },
-            move |egui_ctx, _hwnd| ScreenXApp::new(&egui_ctx, frames, audio, backend, settings),
+            move |egui_ctx, _hwnd| {
+                ScreenXApp::new(&egui_ctx, frames, audio, backend, settings, pinned_udid)
+            },
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (frames, audio, backend, settings);
+        let _ = (frames, audio, backend, settings, pinned_udid);
         anyhow::bail!("ScreenX native Direct3D 11 host requires Windows 10/11");
     }
 }

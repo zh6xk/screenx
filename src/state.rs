@@ -434,6 +434,7 @@ pub struct FrameStore {
     stats: Mutex<StreamStats>,
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
+    vcam_wake: Mutex<Option<Arc<(Mutex<u64>, Condvar)>>>,
     recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
     recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
     replay_buffer: Arc<crate::recorder::ReplayBuffer>,
@@ -475,6 +476,7 @@ impl FrameStore {
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
+            vcam_wake: Mutex::new(None),
             recorder_tap: Mutex::new(None),
             recorder_yuv_tap: Mutex::new(None),
             replay_buffer: Arc::new(crate::recorder::ReplayBuffer::new()),
@@ -592,8 +594,24 @@ impl FrameStore {
         *self.repaint_cb.lock() = Some(Box::new(cb));
     }
 
+    #[allow(dead_code)]
     pub fn set_vcam_tap(&self, tap: Option<Sender<Arc<VideoFrame>>>) {
         *self.vcam_tap.lock() = tap;
+    }
+
+    /// Zero-copy latest-frame wake handle for Virtual Camera: avoids CPU YUV->RGBA conversion
+    /// on the live decoder thread and eliminates FIFO queue lag completely.
+    pub fn set_vcam_wake(&self, wake: Option<Arc<(Mutex<u64>, Condvar)>>) {
+        *self.vcam_wake.lock() = wake;
+    }
+
+    fn notify_vcam(&self) {
+        if let Some(wake) = self.vcam_wake.lock().as_ref() {
+            let (lock, cv) = &**wake;
+            let mut g = lock.lock();
+            *g = g.wrapping_add(1);
+            cv.notify_one();
+        }
     }
 
     pub fn set_recorder_tap(&self, tap: Option<Sender<Arc<VideoFrame>>>) {
@@ -686,13 +704,14 @@ impl FrameStore {
 
         // Wake the dedicated Direct3D 11 / Direct3D 9 / OpenGL render thread IMMEDIATELY!
         self.notify_render_engine();
+        self.notify_vcam();
 
         // 2. Zero-copy YUV recorder tap: O(1) atomic Arc clone (0 bytes copied, 0 CPU on decoder thread!)
         if let Some(tx) = self.recorder_yuv_tap.lock().as_ref() {
             let _ = tx.try_send(Arc::clone(&arc_yuv));
         }
 
-        // 3. Only convert YUV -> RGBA when Virtual Camera or legacy RGBA recorder tap is active
+        // 3. Only convert YUV -> RGBA when a legacy RGBA tap is explicitly registered
         let need_rgba_tap =
             self.vcam_tap.lock().is_some() || self.recorder_tap.lock().is_some();
         if need_rgba_tap {
@@ -739,6 +758,7 @@ impl FrameStore {
         }
 
         self.notify_render_engine();
+        self.notify_vcam();
         if let Some(cb) = self.repaint_cb.lock().as_ref() {
             cb();
         }

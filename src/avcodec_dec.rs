@@ -126,12 +126,22 @@ fn candidate_dll_dirs() -> Vec<PathBuf> {
         && let Some(p) = exe.parent()
     {
         dirs.push(p.to_path_buf());
-        // Local dev tree fallback when running from target/release or target/debug
-        if let Some(root) = p.parent().and_then(|d| d.parent()) {
-            let local_lgpl = root.join("third_party").join("ffmpeg-lgpl");
+        let exe_local_lgpl = p.join("third_party").join("ffmpeg-lgpl");
+        if exe_local_lgpl.is_dir() && !dirs.contains(&exe_local_lgpl) {
+            dirs.push(exe_local_lgpl);
+        }
+        // Local dev tree fallback when running from target/release, target/debug, or target/*/deps
+        for anc in p.ancestors().skip(1).take(3) {
+            let local_lgpl = anc.join("third_party").join("ffmpeg-lgpl");
             if local_lgpl.is_dir() && !dirs.contains(&local_lgpl) {
                 dirs.push(local_lgpl);
             }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_lgpl = cwd.join("third_party").join("ffmpeg-lgpl");
+        if cwd_lgpl.is_dir() && !dirs.contains(&cwd_lgpl) {
+            dirs.push(cwd_lgpl);
         }
     }
     dirs.push(PathBuf::from(r"C:\Program Files\douwan"));
@@ -156,13 +166,9 @@ fn candidate_dll_dirs() -> Vec<PathBuf> {
 }
 
 fn try_load_from_dir(dir: &Path) -> Option<AvCodecApi> {
-    const PAIRS: &[(&str, &str, &str)] = &[
-        ("avutil-59.dll", "swresample-5.dll", "avcodec-61.dll"),
-        ("avutil-60.dll", "swresample-6.dll", "avcodec-62.dll"),
-        ("avutil-61.dll", "swresample-7.dll", "avcodec-63.dll"),
-        ("avutil-58.dll", "swresample-4.dll", "avcodec-60.dll"),
-        ("avutil-57.dll", "swresample-4.dll", "avcodec-59.dll"),
-    ];
+    // Strictly load only the ABI-verified FFmpeg 7.x pair (`avcodec-61.dll` + `avutil-59.dll`)
+    // matching our exact struct offsets (`AVCodecContext`, `AVPacket`, `AVFrame`).
+    const PAIRS: &[(&str, &str, &str)] = &[("avutil-59.dll", "swresample-5.dll", "avcodec-61.dll")];
 
     for &(avu_name, swr_name, avc_name) in PAIRS {
         let avu_path = dir.join(avu_name);
@@ -189,6 +195,25 @@ fn try_load_from_dir(dir: &Path) -> Option<AvCodecApi> {
         let loaded = unsafe {
             let ver_fn: FnAvcodecVersion = *avc.get(b"avcodec_version\0").ok()?;
             let avcodec_major = ver_fn() >> 16;
+            if avcodec_major != 61 {
+                warn!(
+                    "Menolak {} karena ABI major={} (butuh avcodec-61)",
+                    avc_path.display(),
+                    avcodec_major
+                );
+                continue;
+            }
+            if let Ok(avu_ver_fn) = avu.get::<FnAvcodecVersion>(b"avutil_version\0") {
+                let avutil_major = avu_ver_fn() >> 16;
+                if avutil_major != 59 {
+                    warn!(
+                        "Menolak {} karena ABI major={} (butuh avutil-59)",
+                        avu_path.display(),
+                        avutil_major
+                    );
+                    continue;
+                }
+            }
             if let Ok(set_lvl) = avu.get::<FnAvLogSetLevel>(b"av_log_set_level\0") {
                 set_lvl(-8); // AV_LOG_QUIET
             }
@@ -991,10 +1016,10 @@ fn extract_yuv_frame_from_avframe(
             // directly to the GPU renderer with zero intermediate Rust 9 MB Vec copy!
             let mut sw_out = (api.av_frame_alloc)();
             if !sw_out.is_null() {
-                if (api.av_hwframe_transfer_data)(sw_out, frm, 0) >= 0 {
-                    if let Some(wrapped) = wrap_owned_software_avframe(api, sw_out, seq) {
-                        return Some(wrapped);
-                    }
+                if (api.av_hwframe_transfer_data)(sw_out, frm, 0) >= 0
+                    && let Some(wrapped) = wrap_owned_software_avframe(api, sw_out, seq)
+                {
+                    return Some(wrapped);
                 }
                 (api.av_frame_free)(&mut sw_out);
                 return None;

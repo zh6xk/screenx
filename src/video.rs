@@ -18,7 +18,7 @@ pub fn native_resolution_for_product_type(product_type: &str) -> Option<(u32, u3
     if pt.is_empty() {
         return None;
     }
-    let raw = match pt {
+    match pt {
         // iPhone 16 Pro Max / 17 Pro Max
         "iPhone17,2" | "iPhone18,2" => Some((1320, 2868)),
         // iPhone 16 Pro / 17 Pro
@@ -95,8 +95,7 @@ pub fn native_resolution_for_product_type(product_type: &str) -> Option<(u32, u3
         // Future unknown iPads default to modern 11" Pro class
         s if s.starts_with("iPad") => Some((1668, 2388)),
         _ => None,
-    };
-    raw
+    }
 }
 
 /// Maps an Apple `ProductType` to its exact physical `short_edge / long_edge` screen aspect ratio
@@ -433,13 +432,13 @@ fn is_non_matte_pixel(c: egui::Color32) -> bool {
 fn canonical_portrait_rect(w: usize, h: usize, r: f32) -> CropRect {
     let (pw, ph) = if (h as f32 * r) <= w as f32 {
         let mut pw = ((h as f32 * r).round() as usize).clamp(64, w) & !1;
-        if (w - pw) % 2 != 0 && pw + 2 <= w {
+        if !(w - pw).is_multiple_of(2) && pw + 2 <= w {
             pw += 2;
         }
         (pw, h & !1)
     } else {
         let mut ph = ((w as f32 / r).round() as usize).clamp(64, h) & !1;
-        if (h - ph) % 2 != 0 && ph + 2 <= h {
+        if !(h - ph).is_multiple_of(2) && ph + 2 <= h {
             ph += 2;
         }
         (w & !1, ph)
@@ -456,13 +455,13 @@ fn canonical_portrait_rect(w: usize, h: usize, r: f32) -> CropRect {
 fn canonical_landscape_rect(w: usize, h: usize, r: f32) -> CropRect {
     let (lw, lh) = if (w as f32 * r) <= h as f32 {
         let mut lh = ((w as f32 * r).round() as usize).clamp(64, h) & !1;
-        if (h - lh) % 2 != 0 && lh + 2 <= h {
+        if !(h - lh).is_multiple_of(2) && lh + 2 <= h {
             lh += 2;
         }
         (w & !1, lh)
     } else {
         let mut lw = ((h as f32 / r).round() as usize).clamp(64, w) & !1;
-        if (w - lw) % 2 != 0 && lw + 2 <= w {
+        if !(w - lw).is_multiple_of(2) && lw + 2 <= w {
             lw += 2;
         }
         (lw, h & !1)
@@ -2505,8 +2504,8 @@ mod tests {
         let y_n = 1920 * 1200;
         let c_n = 960 * 600;
         let mut raw_420 = vec![128u8; y_n + c_n * 2];
-        for i in 0..y_n {
-            raw_420[i] = (16 + (i % 220)) as u8;
+        for (i, slot) in raw_420.iter_mut().enumerate().take(y_n) {
+            *slot = (16 + (i % 220)) as u8;
         }
         for i in 0..c_n {
             raw_420[y_n + i] = (40 + (i % 160)) as u8;

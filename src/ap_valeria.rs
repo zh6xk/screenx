@@ -844,12 +844,10 @@ async fn send_encrypted_activate_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
     let mut plain_http = http_cmd.into_bytes();
     plain_http.extend_from_slice(&bplist);
 
-    let mut tx_cnt = 0u64;
-    for chunk in plain_http.chunks(1024) {
+    for (tx_cnt, chunk) in plain_http.chunks(1024).enumerate() {
         let len_bytes = (chunk.len() as u16).to_le_bytes();
         let mut nonce = [0u8; 12];
-        nonce[4..12].copy_from_slice(&tx_cnt.to_le_bytes());
-        tx_cnt += 1;
+        nonce[4..12].copy_from_slice(&(tx_cnt as u64).to_le_bytes());
         let ct = w_cipher
             .encrypt(
                 Nonce::from_slice(&nonce),

@@ -309,9 +309,9 @@ unsafe fn query_live_ncm_and_idle_configs(
                     max_packet_size: mux_mps,
                 },
             };
-            if preferred_ncm_cfg != 0 && cval == preferred_ncm_cfg {
-                best_ncm = Some(spec);
-            } else if best_ncm.is_none_or(|b| cval >= b.config_value) {
+            if (preferred_ncm_cfg != 0 && cval == preferred_ncm_cfg)
+                || best_ncm.is_none_or(|b| cval >= b.config_value)
+            {
                 best_ncm = Some(spec);
             }
         }
@@ -611,11 +611,11 @@ fn ipv4_upper_checksum(src: &[u8; 4], dst: &[u8; 4], proto: u8, payload: &[u8]) 
 
 fn ipv6_upper_checksum(src: &[u8; 16], dst: &[u8; 16], next_hdr: u8, payload: &[u8]) -> u16 {
     let mut sum = 0u32;
-    for chunk in src.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    for chunk in src.as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*chunk) as u32;
     }
-    for chunk in dst.chunks_exact(2) {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    for chunk in dst.as_chunks::<2>().0 {
+        sum += u16::from_be_bytes(*chunk) as u32;
     }
     let plen = payload.len() as u32;
     sum += (plen >> 16) + (plen & 0xFFFF);
@@ -778,7 +778,7 @@ fn handle_dhcpv4_packet(udp_payload: &[u8], ip_id: &mut u16) -> Option<(Vec<u8>,
     if udp_payload.len() < 240 || udp_payload[0] != 1 {
         return None;
     }
-    if &udp_payload[236..240] != &[99, 130, 83, 99] {
+    if udp_payload[236..240] != [99, 130, 83, 99] {
         return None;
     }
     let xid = &udp_payload[4..8];
@@ -1322,10 +1322,10 @@ impl NcmNetStack {
     pub(crate) async fn wait_for_peer(&self, timeout: Duration) -> Result<NcmPeerInfo> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(info) = self.peer_state.lock().clone() {
-                if info.peer_ipv4.is_some() || info.peer_ipv6.is_some() {
-                    return Ok(info);
-                }
+            if let Some(info) = self.peer_state.lock().clone()
+                && (info.peer_ipv4.is_some() || info.peer_ipv6.is_some())
+            {
+                return Ok(info);
             }
             if Instant::now() >= deadline {
                 bail!("Timeout menunggu iPhone mengaktifkan antarmuka USB DirectLink (en2)");
@@ -1382,6 +1382,7 @@ impl NcmNetStack {
         Ok(rx)
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn bind_udp(
         &self,
         local_port: u16,
@@ -1635,8 +1636,9 @@ fn handle_incoming_tcp_segment(
     }
 
     // No existing flow: check if this is an inbound SYN for an active listener!
-    if (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN {
-        if let Some(accept_tx) = tcp_listeners.get(&local_port) {
+    if (flags & (TCP_SYN | TCP_ACK | TCP_RST)) == TCP_SYN
+        && let Some(accept_tx) = tcp_listeners.get(&local_port)
+    {
             let peer_wscale = parse_tcp_options_wscale(tcp_hdr).unwrap_or(0);
             let (app_io, from_app_rx, to_app_tx) =
                 spawn_tcp_duplex_bridge(rt_handle, key, cmd_tx.clone());
@@ -1679,7 +1681,6 @@ fn handle_incoming_tcp_segment(
                 },
             );
             return;
-        }
     }
 
     // Unmatched non-RST packet -> reply RST so peer fails fast instead of hanging

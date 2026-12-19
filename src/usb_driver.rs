@@ -350,7 +350,7 @@ fn run_elevated_driver_helper(pid: u16, device_name: &str) -> Result<()> {
 }
 
 #[cfg(windows)]
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 mod win_impl {
     use super::*;
 

@@ -58,7 +58,6 @@ pub struct ScreenXApp {
     active_udid: Option<String>,
     blocked_auto_udid: Option<String>,
     connected_at: Option<Instant>,
-    stream_ws_trimmed: bool,
     auto_reconnect_target: Option<(String, String, Instant)>,
     auto_reconnect_attempts: u8,
     auto_connect_usb: bool,
@@ -172,7 +171,6 @@ impl ScreenXApp {
             active_udid: None,
             blocked_auto_udid: None,
             connected_at: None,
-            stream_ws_trimmed: false,
             auto_reconnect_target: None,
             auto_reconnect_attempts: 0,
             auto_connect_usb: true,
@@ -568,6 +566,7 @@ impl ScreenXApp {
     /// Adaptive Device-Aspect Window Sizing (Req #1):
     /// Keeps windowed video stage locked to exact `disp_w : disp_h` ratio (0px black bars)
     /// on first frame, orientation/rotation changes, drawer toggles, and manual edge/corner resizes.
+    #[allow(clippy::too_many_arguments)]
     fn sync_adaptive_window_size(
         &mut self,
         ctx: &egui::Context,
@@ -828,21 +827,21 @@ impl ScreenXApp {
                         self.popup_requested = true;
                     }
 
-                    if let Some(ref blocked) = self.blocked_auto_udid {
-                        if !devs.iter().any(|d| &d.id == blocked) {
-                            self.blocked_auto_udid = None;
-                            self.auto_reconnect_attempts = 0;
-                        }
+                    if let Some(ref blocked) = self.blocked_auto_udid
+                        && !devs.iter().any(|d| &d.id == blocked)
+                    {
+                        self.blocked_auto_udid = None;
+                        self.auto_reconnect_attempts = 0;
                     }
-                    if let Some((ref target_udid, _, _)) = self.auto_reconnect_target {
-                        if !devs.iter().any(|d| &d.id == target_udid) {
-                            // Cable was physically unplugged -> cancel auto-reconnect cleanly
-                            self.auto_reconnect_target = None;
-                            self.auto_reconnect_attempts = 0;
-                            self.pending_restore_home_size = true;
-                            self.status_line =
-                                self.settings.language.strings().status_disconnected.to_string();
-                        }
+                    if let Some((ref target_udid, _, _)) = self.auto_reconnect_target
+                        && !devs.iter().any(|d| &d.id == target_udid)
+                    {
+                        // Cable was physically unplugged -> cancel auto-reconnect cleanly
+                        self.auto_reconnect_target = None;
+                        self.auto_reconnect_attempts = 0;
+                        self.pending_restore_home_size = true;
+                        self.status_line =
+                            self.settings.language.strings().status_disconnected.to_string();
                     }
                     self.devices = devs;
 
@@ -866,10 +865,10 @@ impl ScreenXApp {
                                 .find(|d| !d.needs_driver_install)
                                 .cloned()
                         };
-                        if let Some(ready) = ready_opt {
-                            if self.blocked_auto_udid.as_deref() != Some(ready.id.as_str()) {
-                                self.connect_usb_device(ready.id, &ready.name);
-                            }
+                        if let Some(ready) = ready_opt
+                            && self.blocked_auto_udid.as_deref() != Some(ready.id.as_str())
+                        {
+                            self.connect_usb_device(ready.id, &ready.name);
                         }
                     }
                 }
@@ -940,7 +939,6 @@ impl ScreenXApp {
                     self.connected_name = Some(device_name.clone());
                     self.connected_transport = Some(transport);
                     self.connected_at = Some(Instant::now());
-                    self.stream_ws_trimmed = false;
                     self.auto_reconnect_target = None;
                     self.connecting_udid = None;
                     self.driver_installing = None;
@@ -984,7 +982,6 @@ impl ScreenXApp {
                     self.connected_name = None;
                     self.connected_transport = None;
                     self.connected_at = None;
-                    self.stream_ws_trimmed = false;
                     self.connecting_udid = None;
                     self.active_udid = None;
                     self.texture = None;
@@ -1218,11 +1215,11 @@ impl ScreenXApp {
     }
 
     fn handle_shortcuts_and_pointer(&mut self, ctx: &egui::Context) {
-        if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
-            if pos.distance(self.last_pointer_pos) > 2.0 {
-                self.last_pointer_pos = pos;
-                self.last_pointer_move = Instant::now();
-            }
+        if let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
+            && pos.distance(self.last_pointer_pos) > 2.0
+        {
+            self.last_pointer_pos = pos;
+            self.last_pointer_move = Instant::now();
         }
 
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F11)) {
@@ -1248,20 +1245,20 @@ impl ScreenXApp {
             self.toggle_pip_mode(ctx);
             return;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
-            if self.connected_name.is_some() || self.recorder.is_some() {
-                self.toggle_recording();
-            }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R))
+            && (self.connected_name.is_some() || self.recorder.is_some())
+        {
+            self.toggle_recording();
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P)) {
-            if self.connected_name.is_some() || self.pip_mode {
-                self.toggle_pip_mode(ctx);
-            }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P))
+            && (self.connected_name.is_some() || self.pip_mode)
+        {
+            self.toggle_pip_mode(ctx);
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S)) {
-            if self.connected_name.is_some() {
-                self.trigger_save_replay();
-            }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S))
+            && self.connected_name.is_some()
+        {
+            self.trigger_save_replay();
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::V)) {
             self.toggle_vcam();
@@ -1702,8 +1699,8 @@ impl ScreenXApp {
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 if dev.needs_driver_install {
-                                                    if let Some(pid) = dev.usb_pid {
-                                                        if ui
+                                                    if let Some(pid) = dev.usb_pid
+                                                        && ui
                                                             .add(
                                                                 egui::Button::new(semibold(
                                                                     t.install_driver,
@@ -1721,18 +1718,17 @@ impl ScreenXApp {
                                                                 egui::CursorIcon::PointingHand,
                                                             )
                                                             .clicked()
-                                                        {
-                                                            let comp_name = format!(
-                                                                "{} (Composite Parent)",
-                                                                dev.name
-                                                            );
-                                                            let _ = self.backend.cmd_tx.send(
-                                                                BackendCommand::InstallUsbDriver {
-                                                                    pid,
-                                                                    device_name: comp_name,
-                                                                },
-                                                            );
-                                                        }
+                                                    {
+                                                        let comp_name = format!(
+                                                            "{} (Composite Parent)",
+                                                            dev.name
+                                                        );
+                                                        let _ = self.backend.cmd_tx.send(
+                                                            BackendCommand::InstallUsbDriver {
+                                                                pid,
+                                                                device_name: comp_name,
+                                                            },
+                                                        );
                                                     }
                                                 } else {
                                                     if icon_tile_button(
@@ -2131,8 +2127,8 @@ impl ScreenXApp {
                     }
 
                     // Instant Replay Save Clip icon (shown cleanly when Replay Buffer is armed)
-                    if self.settings.replay_enabled {
-                        if bar_icon_btn(
+                    if self.settings.replay_enabled
+                        && bar_icon_btn(
                             ui,
                             UiIcon::Replay,
                             self.replay_saving,
@@ -2141,9 +2137,8 @@ impl ScreenXApp {
                         )
                         .on_hover_text(t.replay_save_tip)
                         .clicked()
-                        {
-                            self.trigger_save_replay();
-                        }
+                    {
+                        self.trigger_save_replay();
                     }
                 });
             },
@@ -2233,50 +2228,50 @@ impl ScreenXApp {
         let toast_h = if self.toast.is_some() { 26.0 } else { 0.0 };
 
         // Brief non-overlapping notification strip at top of video stage when toast is active
-        if toast_h > 0.0 {
-            if let Some((msg, _)) = self.toast.clone() {
-                let strip_rect = Rect::from_min_size(
-                    full_rect.left_top(),
-                    Vec2::new(full_rect.width(), toast_h),
-                );
-                ui.painter().rect_filled(
-                    strip_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgb(17, 22, 32),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(strip_rect.shrink2(Vec2::new(10.0, 2.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        let clean = sanitize_toast_message(&msg);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(clean)
-                                    .size(tokens::text::MICRO)
-                                    .color(Color32::from_gray(232)),
+        if toast_h > 0.0
+            && let Some((msg, _)) = self.toast.clone()
+        {
+            let strip_rect = Rect::from_min_size(
+                full_rect.left_top(),
+                Vec2::new(full_rect.width(), toast_h),
+            );
+            ui.painter().rect_filled(
+                strip_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgb(17, 22, 32),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(strip_rect.shrink2(Vec2::new(10.0, 2.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let clean = sanitize_toast_message(&msg);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(clean)
+                                .size(tokens::text::MICRO)
+                                .color(Color32::from_gray(232)),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(semibold(
+                                    "×",
+                                    12.5,
+                                    Color32::from_gray(170),
+                                ))
+                                .frame(false),
                             )
-                            .truncate(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(semibold(
-                                        "×",
-                                        12.5,
-                                        Color32::from_gray(170),
-                                    ))
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.toast = None;
-                            }
-                        });
-                    },
-                );
-            }
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.toast = None;
+                        }
+                    });
+                },
+            );
         }
 
         // Flush edge-to-edge video stage (0px inset -> ZERO black margins; child HWND already
@@ -2342,35 +2337,35 @@ impl ScreenXApp {
                     self.toggle_fullscreen(ctx);
                 }
 
-                if ocr_overlay_active {
-                    if let Some(ref res) = self.ocr_result {
-                        for (idx, line) in res.lines.iter().enumerate() {
-                            let r = Rect::from_min_size(
-                                Pos2::new(
-                                    screen_rect.left() + line.bounds.x * screen_rect.width(),
-                                    screen_rect.top() + line.bounds.y * screen_rect.height(),
-                                ),
-                                Vec2::new(
-                                    (line.bounds.w * screen_rect.width()).max(16.0),
-                                    (line.bounds.h * screen_rect.height()).max(14.0),
-                                ),
-                            );
-                            let resp = ui
-                                .interact(r, ui.scope_id().with(("ocr_box", idx)), Sense::click())
-                                .on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let fill = if resp.hovered() {
-                                palette.ocr_fill_hover
-                            } else {
-                                palette.ocr_fill
-                            };
-                            ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-                            if resp.clicked() && ocr::copy_to_clipboard(&line.text).is_ok() {
-                                let t = self.settings.language.strings();
-                                self.toast = Some((
-                                    format!("{} {}", t.ocr_copied_prefix, line.text),
-                                    Instant::now(),
-                                ));
-                            }
+                if ocr_overlay_active
+                    && let Some(ref res) = self.ocr_result
+                {
+                    for (idx, line) in res.lines.iter().enumerate() {
+                        let r = Rect::from_min_size(
+                            Pos2::new(
+                                screen_rect.left() + line.bounds.x * screen_rect.width(),
+                                screen_rect.top() + line.bounds.y * screen_rect.height(),
+                            ),
+                            Vec2::new(
+                                (line.bounds.w * screen_rect.width()).max(16.0),
+                                (line.bounds.h * screen_rect.height()).max(14.0),
+                            ),
+                        );
+                        let resp = ui
+                            .interact(r, ui.scope_id().with(("ocr_box", idx)), Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let fill = if resp.hovered() {
+                            palette.ocr_fill_hover
+                        } else {
+                            palette.ocr_fill
+                        };
+                        ui.painter().rect_filled(r, CornerRadius::same(4), fill);
+                        if resp.clicked() && ocr::copy_to_clipboard(&line.text).is_ok() {
+                            let t = self.settings.language.strings();
+                            self.toast = Some((
+                                format!("{} {}", t.ocr_copied_prefix, line.text),
+                                Instant::now(),
+                            ));
                         }
                     }
                 }
@@ -2491,19 +2486,6 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
         self.poll_backend_events();
         self.handle_shortcuts_and_pointer(&ctx);
 
-        // One-shot working-set trim ~3s after stream start so Windows reclaims cold USB/TLS/
-        // Lockdown/shader-init pages (~20-35 MB) while keeping every active video/audio page hot.
-        if !self.stream_ws_trimmed
-            && self.connected_name.is_some()
-            && self.frames.has_any_frame()
-            && self
-                .connected_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_secs(3))
-        {
-            self.stream_ws_trimmed = true;
-            window_fx::trim_working_set();
-        }
-
         // Reset auto-reconnect retry counter once a mirroring session runs stably for >= 15s
         if self.auto_reconnect_attempts > 0
             && self.connected_name.is_some()
@@ -2563,11 +2545,11 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
             }
         }
 
-        if let Some(os_max) = ctx.input(|i| i.viewport().maximized) {
-            if os_max != self.is_maximized {
-                self.is_maximized = os_max;
-                self.effects_dirty = true;
-            }
+        if let Some(os_max) = ctx.input(|i| i.viewport().maximized)
+            && os_max != self.is_maximized
+        {
+            self.is_maximized = os_max;
+            self.effects_dirty = true;
         }
 
         let palette = MacPalette::from_settings(&self.settings);
@@ -2621,6 +2603,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut close_drawer = false;
                 let mut auto_trim_changed: Option<bool> = None;
                 let mut fast_charge_changed: Option<bool> = None;
+                let mut prefer_low_latency_420_changed: Option<bool> = None;
                 let mut audio_device_changed: Option<String> = None;
                 let mut refresh_audio_devices = false;
                 let mut replay_toggled: Option<bool> = None;
@@ -2752,6 +2735,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 restart_airplay = acts.restart_airplay;
                                 auto_trim_changed = acts.auto_trim_changed;
                                 fast_charge_changed = acts.fast_charge_changed;
+                                prefer_low_latency_420_changed = acts.prefer_low_latency_420_changed;
                                 audio_device_changed = acts.audio_device_changed;
                                 refresh_audio_devices = acts.refresh_audio_devices;
                                 replay_toggled = acts.replay_toggled;
@@ -2801,6 +2785,19 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 }
                 if let Some(enabled) = fast_charge_changed {
                     self.set_usb_fast_charge(enabled);
+                }
+                if let Some(enabled) = prefer_low_latency_420_changed {
+                    let t = self.settings.language.strings();
+                    let _ = self
+                        .backend
+                        .cmd_tx
+                        .send(BackendCommand::SetPreferLowLatency420(enabled));
+                    let msg = if enabled {
+                        t.toast_low_latency_420_on
+                    } else {
+                        t.toast_low_latency_420_off
+                    };
+                    self.toast = Some((msg.to_string(), Instant::now()));
                 }
                 if refresh_audio_devices {
                     self.refresh_audio_devices();
@@ -3458,8 +3455,12 @@ mod tests {
             assert!(!s.language.is_empty());
             assert!(!s.usb_fast_charge.is_empty());
             assert!(!s.usb_fast_charge_tip.is_empty());
+            assert!(!s.low_latency_420.is_empty());
+            assert!(!s.low_latency_420_tip.is_empty());
             assert!(!s.toast_fast_charge_on.is_empty());
             assert!(!s.toast_fast_charge_off.is_empty());
+            assert!(!s.toast_low_latency_420_on.is_empty());
+            assert!(!s.toast_low_latency_420_off.is_empty());
             assert!(!s.pip_tip.is_empty());
             assert!(!s.exit_pip.is_empty());
             assert!(!s.gpu_filters.is_empty());
@@ -3488,8 +3489,10 @@ mod tests {
         assert!(migrated.usb_fast_charge);
 
         // Explicit `false` persists cleanly across save/load
-        let mut off = DisplaySettings::default();
-        off.usb_fast_charge = false;
+        let off = DisplaySettings {
+            usb_fast_charge: false,
+            ..Default::default()
+        };
         let raw = serde_json::to_string(&off).expect("serialize off");
         let loaded: DisplaySettings = serde_json::from_str(&raw).expect("deserialize off");
         assert!(!loaded.usb_fast_charge);

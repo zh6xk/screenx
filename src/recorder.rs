@@ -815,18 +815,18 @@ fn spawn_yuv_video_writer_thread(
                     got_new = true;
                 }
                 let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
-                if got_new || cached_rot != Some(rot) {
-                    if let Some(ref f) = latest_cached {
-                        cached_box = Some(blit_yuv_to_i420_canvas(
-                            f,
-                            rot,
-                            out_w,
-                            out_h,
-                            &mut canvas,
-                            cached_box,
-                        ));
-                        cached_rot = Some(rot);
-                    }
+                if (got_new || cached_rot != Some(rot))
+                    && let Some(ref f) = latest_cached
+                {
+                    cached_box = Some(blit_yuv_to_i420_canvas(
+                        f,
+                        rot,
+                        out_w,
+                        out_h,
+                        &mut canvas,
+                        cached_box,
+                    ));
+                    cached_rot = Some(rot);
                 }
 
                 if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
@@ -935,18 +935,18 @@ fn spawn_video_writer_thread(
                     got_new = true;
                 }
                 let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
-                if got_new || cached_rot != Some(rot) {
-                    if let Some(ref f) = latest_cached {
-                        cached_box = Some(blit_frame_to_rgba_canvas(
-                            f,
-                            rot,
-                            out_w,
-                            out_h,
-                            &mut canvas,
-                            cached_box,
-                        ));
-                        cached_rot = Some(rot);
-                    }
+                if (got_new || cached_rot != Some(rot))
+                    && let Some(ref f) = latest_cached
+                {
+                    cached_box = Some(blit_frame_to_rgba_canvas(
+                        f,
+                        rot,
+                        out_w,
+                        out_h,
+                        &mut canvas,
+                        cached_box,
+                    ));
+                    cached_rot = Some(rot);
                 }
 
                 if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
@@ -2081,10 +2081,10 @@ fn compute_even_record_dims(w: usize, h: usize, max_long_edge: usize) -> (usize,
     };
     let mut ow = ((w * scale).round() as usize).max(64);
     let mut oh = ((h * scale).round() as usize).max(64);
-    if ow % 2 != 0 {
+    if !ow.is_multiple_of(2) {
         ow += 1;
     }
-    if oh % 2 != 0 {
+    if !oh.is_multiple_of(2) {
         oh += 1;
     }
     (ow, oh)
@@ -2334,7 +2334,7 @@ fn blit_yuv_to_i420_canvas(
 }
 
 fn fill_canvas_bg(dst: &mut [u8]) {
-    for px in dst.chunks_exact_mut(4) {
+    for px in dst.as_chunks_mut::<4>().0 {
         px[0] = 8;
         px[1] = 10;
         px[2] = 14;
@@ -2542,6 +2542,7 @@ struct ReplayAudioPacket {
     pcm: Vec<i16>,
 }
 
+#[derive(Default)]
 struct ReplayBufferInner {
     video: VecDeque<ReplayVideoPacket>,
     audio: VecDeque<ReplayAudioPacket>,
@@ -2549,19 +2550,6 @@ struct ReplayBufferInner {
     is_hevc: bool,
     video_bytes: usize,
     audio_bytes: usize,
-}
-
-impl Default for ReplayBufferInner {
-    fn default() -> Self {
-        Self {
-            video: VecDeque::new(),
-            audio: VecDeque::new(),
-            param_sets: Vec::new(),
-            is_hevc: false,
-            video_bytes: 0,
-            audio_bytes: 0,
-        }
-    }
 }
 
 pub struct ReplaySnapshot {
@@ -3221,7 +3209,7 @@ mod tests {
                 recorder.set_rotation(Rotation::Deg270);
                 rotated = true;
             }
-            if seq % 2 == 0 {
+            if seq.is_multiple_of(2) {
                 let (w, h) = if rotated {
                     (2556, 1179)
                 } else {
@@ -3287,7 +3275,7 @@ mod tests {
         let run_start2 = Instant::now();
         let mut seq2 = 101u64;
         while run_start2.elapsed() < Duration::from_millis(800) {
-            if seq2 % 2 == 0 {
+            if seq2.is_multiple_of(2) {
                 frames.push_yuv_frame(
                     make_synthetic_i420_frame(1179, 2556, seq2),
                     "H.264",
@@ -3415,7 +3403,7 @@ mod tests {
         let run_start = Instant::now();
         let mut seq = 2u64;
         while run_start.elapsed() < Duration::from_millis(650) {
-            if seq % 2 == 0 {
+            if seq.is_multiple_of(2) {
                 frames.push_yuv_frame(make_i444(seq), "H.264", "USB Dock Connector");
             }
             let pcm = make_stereo_sine_pcm(&mut phase, 1024);

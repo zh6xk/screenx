@@ -985,6 +985,7 @@ pub fn paint_area_sparkline(
 }
 
 /// Multi-segment rounded-cap donut chart (Royal Blue + Mint Teal on soft track).
+#[allow(clippy::too_many_arguments)]
 pub fn paint_donut_ring(
     painter: &egui::Painter,
     center: Pos2,
@@ -1256,15 +1257,16 @@ pub fn tactile_pill_slider(
 
     let pad = 8.0;
     let mut changed = false;
-    if enabled && (resp.dragged() || resp.clicked()) {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0).max(1.0))
-                .clamp(0.0, 1.0);
-            let next = min + t * span;
-            if (next - *value).abs() > 0.001 {
-                *value = next;
-                changed = true;
-            }
+    if enabled
+        && (resp.dragged() || resp.clicked())
+        && let Some(pos) = resp.interact_pointer_pos()
+    {
+        let t = ((pos.x - (rect.left() + pad)) / (rect.width() - pad * 2.0).max(1.0))
+            .clamp(0.0, 1.0);
+        let next = min + t * span;
+        if (next - *value).abs() > 0.001 {
+            *value = next;
+            changed = true;
         }
     }
 

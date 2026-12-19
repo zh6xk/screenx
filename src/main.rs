@@ -132,6 +132,7 @@ fn main() -> anyhow::Result<()> {
         settings.airplay_enabled && !is_secondary,
         settings.dock_auto_trim_bars,
         settings.usb_fast_charge,
+        settings.prefer_low_latency_420,
         pinned_udid.clone(),
     );
 

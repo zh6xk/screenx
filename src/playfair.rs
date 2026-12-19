@@ -1,3 +1,10 @@
+#![allow(
+    clippy::double_parens,
+    clippy::precedence,
+    clippy::needless_range_loop,
+    clippy::identity_op
+)]
+
 //! Pure-Rust FairPlay v3 (`playfair`) handshake (`/fp-setup`) and `ekey` decryption
 //! for AirPlay Mirroring (Wi-Fi & USB DirectLink).
 //!

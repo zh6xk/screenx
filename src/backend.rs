@@ -99,6 +99,7 @@ pub fn start_backend(
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
     initial_usb_fast_charge: bool,
+    initial_prefer_low_latency_420: bool,
     pinned_udid: Option<String>,
 ) -> BackendChannels {
     install_panic_hook();
@@ -135,6 +136,7 @@ pub fn start_backend(
                 airplay_enabled,
                 initial_dock_auto_trim_bars,
                 initial_usb_fast_charge,
+                initial_prefer_low_latency_420,
                 pinned_udid,
                 cmd_rx,
                 event_tx,
@@ -153,6 +155,7 @@ fn spawn_usb_dock_worker(
     device_name: String,
     dock_auto_trim_bars: bool,
     usb_fast_charge: bool,
+    prefer_low_latency_420: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     input_rx: Receiver<InputCommand>,
@@ -170,6 +173,7 @@ fn spawn_usb_dock_worker(
                 device_name,
                 dock_auto_trim_bars,
                 usb_fast_charge,
+                prefer_low_latency_420,
                 Arc::clone(&frames),
                 Arc::clone(&audio),
                 event_tx.clone(),
@@ -258,6 +262,7 @@ async fn backend_loop(
     airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
     initial_usb_fast_charge: bool,
+    initial_prefer_low_latency_420: bool,
     pinned_udid: Option<String>,
     mut cmd_rx: UnboundedReceiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
@@ -480,6 +485,7 @@ async fn backend_loop(
     let mut active_input_tx: Option<Sender<InputCommand>> = None;
     let mut active_usb_join: Option<std::thread::JoinHandle<()>> = None;
     let mut dock_auto_trim_bars: bool = initial_dock_auto_trim_bars;
+    let mut prefer_low_latency_420: bool = initial_prefer_low_latency_420;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -507,6 +513,7 @@ async fn backend_loop(
                     dev_name,
                     dock_auto_trim_bars,
                     usb_fast_charge_flag.load(Ordering::Relaxed),
+                    prefer_low_latency_420,
                     Arc::clone(&frames),
                     Arc::clone(&audio),
                     in_rx,
@@ -543,6 +550,9 @@ async fn backend_loop(
                         .await;
                     });
                 }
+            }
+            BackendCommand::SetPreferLowLatency420(enabled) => {
+                prefer_low_latency_420 = enabled;
             }
             BackendCommand::Disconnect => {
                 stop_active(
@@ -699,6 +709,7 @@ mod tests {
             false,
             true,
             true,
+            false,
             None,
             cmd_rx,
             event_tx,

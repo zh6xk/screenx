@@ -27,6 +27,7 @@ pub struct SettingsActions {
     pub restart_airplay: bool,
     pub auto_trim_changed: Option<bool>,
     pub fast_charge_changed: Option<bool>,
+    pub prefer_low_latency_420_changed: Option<bool>,
     pub audio_device_changed: Option<String>,
     pub refresh_audio_devices: bool,
     pub replay_toggled: Option<bool>,
@@ -374,6 +375,13 @@ pub fn draw_display_drawer(
 
                 ui.add_space(1.0);
                 ui.checkbox(&mut settings.anti_aliasing, t.anti_aliasing);
+                if ui
+                    .checkbox(&mut settings.prefer_low_latency_420, t.low_latency_420)
+                    .on_hover_text(t.low_latency_420_tip)
+                    .changed()
+                {
+                    actions.prefer_low_latency_420_changed = Some(settings.prefer_low_latency_420);
+                }
                 if ui
                     .checkbox(&mut settings.dock_auto_trim_bars, t.auto_trim_bars)
                     .changed()

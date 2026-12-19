@@ -74,13 +74,6 @@ unsafe extern "system" {
         dwNumberOfBytesToMap: usize,
     ) -> *mut u8;
     fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
-    fn CreateEventW(
-        lpEventAttributes: *mut c_void,
-        bManualReset: i32,
-        bInitialState: i32,
-        lpName: *const u16,
-    ) -> *mut c_void;
-    fn SetEvent(hEvent: *mut c_void) -> i32;
     fn CloseHandle(hObject: *mut c_void) -> i32;
 }
 
@@ -175,14 +168,14 @@ unsafe impl Sync for OwnedNamedEvent {}
 impl OwnedNamedEvent {
     #[cfg(windows)]
     fn create_auto_reset(name: &str) -> Option<Self> {
+        use windows::Win32::System::Threading::CreateEventW;
+        use windows::core::PCWSTR;
         let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
-            let h = CreateEventW(ptr::null_mut(), 0, 0, wide.as_ptr());
-            if h.is_null() {
-                None
-            } else {
-                Some(Self { handle: h })
-            }
+            CreateEventW(None, false, false, PCWSTR(wide.as_ptr()))
+                .ok()
+                .filter(|h| !h.is_invalid() && !h.0.is_null())
+                .map(|h| Self { handle: h.0 })
         }
     }
 
@@ -195,8 +188,10 @@ impl OwnedNamedEvent {
     fn signal(&self) {
         #[cfg(windows)]
         unsafe {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::Threading::SetEvent;
             if !self.handle.is_null() {
-                let _ = SetEvent(self.handle);
+                let _ = SetEvent(HANDLE(self.handle));
             }
         }
     }
@@ -214,21 +209,21 @@ impl Drop for OwnedNamedEvent {
 }
 
 fn find_vcam_dll() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("screenx_vcam.dll");
-            if sibling.exists() {
-                return Some(sibling);
-            }
-            if let Some(root) = dir.parent().and_then(|d| d.parent()) {
-                for rel in [
-                    r"target\release\screenx_vcam.dll",
-                    r"vcam_dll\target\release\screenx_vcam.dll",
-                ] {
-                    let cand = root.join(rel);
-                    if cand.exists() {
-                        return Some(cand);
-                    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("screenx_vcam.dll");
+        if sibling.exists() {
+            return Some(sibling);
+        }
+        if let Some(root) = dir.parent().and_then(|d| d.parent()) {
+            for rel in [
+                r"target\release\screenx_vcam.dll",
+                r"vcam_dll\target\release\screenx_vcam.dll",
+            ] {
+                let cand = root.join(rel);
+                if cand.exists() {
+                    return Some(cand);
                 }
             }
         }
@@ -666,8 +661,8 @@ fn blit_yuv_to_bgr24_bottom_up(
     }
 
     let mut x_lut = [0usize; VCAM_W];
-    for bx in 0..box_w {
-        x_lut[bx] = ((bx * disp_w) / box_w).min(disp_w - 1);
+    for (bx, slot) in x_lut.iter_mut().enumerate().take(box_w) {
+        *slot = ((bx * disp_w) / box_w).min(disp_w - 1);
     }
 
     let (y_off, cy, crv, cgu, cgv, cbu): (i32, i32, i32, i32, i32, i32) =
@@ -690,6 +685,7 @@ fn blit_yuv_to_bgr24_bottom_up(
     let is_nv12 = yuv.layout == YuvChromaLayout::Nv12;
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn write_bgr(
         dst_px: &mut [u8],
         y: u8,
@@ -884,8 +880,8 @@ fn blit_frame_to_bgr24_bottom_up(frame: &VideoFrame, rot: Rotation, dst: &mut [u
 
     // Precompute X lookup table once per frame (only 1920 entries)
     let mut x_lut = [0usize; VCAM_W];
-    for bx in 0..box_w {
-        x_lut[bx] = ((bx * disp_w) / box_w).min(disp_w - 1);
+    for (bx, slot) in x_lut.iter_mut().enumerate().take(box_w) {
+        *slot = ((bx * disp_w) / box_w).min(disp_w - 1);
     }
 
     let rgba = frame.rgba_bytes();
@@ -898,8 +894,8 @@ fn blit_frame_to_bgr24_bottom_up(frame: &VideoFrame, rot: Rotation, dst: &mut [u
         match rot {
             Rotation::Deg0 => {
                 let src_row_base = dy * src_w * 4;
-                for bx in 0..box_w {
-                    let si = src_row_base + x_lut[bx] * 4;
+                for (bx, &sx) in x_lut.iter().enumerate().take(box_w) {
+                    let si = src_row_base + sx * 4;
                     let di = bx * 3;
                     dst_row[di] = rgba[si + 2];
                     dst_row[di + 1] = rgba[si + 1];
@@ -908,9 +904,9 @@ fn blit_frame_to_bgr24_bottom_up(frame: &VideoFrame, rot: Rotation, dst: &mut [u
             }
             Rotation::Deg90 => {
                 let sy_const = src_h - 1;
-                for bx in 0..box_w {
+                for (bx, &lx) in x_lut.iter().enumerate().take(box_w) {
                     let sx = dy;
-                    let sy = sy_const - x_lut[bx];
+                    let sy = sy_const - lx;
                     let si = (sy * src_w + sx) * 4;
                     let di = bx * 3;
                     dst_row[di] = rgba[si + 2];
@@ -922,8 +918,8 @@ fn blit_frame_to_bgr24_bottom_up(frame: &VideoFrame, rot: Rotation, dst: &mut [u
                 let sy = src_h - 1 - dy;
                 let src_row_base = sy * src_w * 4;
                 let sx_max = src_w - 1;
-                for bx in 0..box_w {
-                    let si = src_row_base + (sx_max - x_lut[bx]) * 4;
+                for (bx, &lx) in x_lut.iter().enumerate().take(box_w) {
+                    let si = src_row_base + (sx_max - lx) * 4;
                     let di = bx * 3;
                     dst_row[di] = rgba[si + 2];
                     dst_row[di + 1] = rgba[si + 1];
@@ -932,8 +928,7 @@ fn blit_frame_to_bgr24_bottom_up(frame: &VideoFrame, rot: Rotation, dst: &mut [u
             }
             Rotation::Deg270 => {
                 let sx = src_w - 1 - dy;
-                for bx in 0..box_w {
-                    let sy = x_lut[bx];
+                for (bx, &sy) in x_lut.iter().enumerate().take(box_w) {
                     let si = (sy * src_w + sx) * 4;
                     let di = bx * 3;
                     dst_row[di] = rgba[si + 2];

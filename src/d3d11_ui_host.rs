@@ -41,9 +41,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR,
     D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
     D3D11_VIEWPORT, D3D11CreateDevice, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
-    ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    ID3D11DeviceContext, ID3D11InputLayout, ID3D11Multithread, ID3D11PixelShader,
+    ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+    ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -257,6 +257,9 @@ impl D3d11EguiRenderer {
 
             let device = device_opt.ok_or_else(|| anyhow!("UI D3D11 device null"))?;
             let context = context_opt.ok_or_else(|| anyhow!("UI D3D11 context null"))?;
+            if let Ok(mt) = context.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
 
             let dxgi_dev: IDXGIDevice1 = device
                 .cast()
@@ -730,113 +733,117 @@ impl D3d11EguiRenderer {
         }
 
         let lock = Arc::clone(&self.ctx_lock);
-        let _ctx_guard = lock.lock();
-        unsafe {
-            self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
-            self.context.ClearRenderTargetView(&rtv, &clear_color);
+        {
+            let _ctx_guard = lock.lock();
+            unsafe {
+                self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+                self.context.ClearRenderTargetView(&rtv, &clear_color);
 
-            if !cmds.is_empty() {
-                self.ensure_vertex_buffer(self.scratch_verts.len())?;
-                self.ensure_index_buffer(self.scratch_indices.len())?;
+                if !cmds.is_empty() {
+                    self.ensure_vertex_buffer(self.scratch_verts.len())?;
+                    self.ensure_index_buffer(self.scratch_indices.len())?;
 
-                // Upload constant buffer
-                let mut cb_mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                if self
-                    .context
-                    .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_mapped))
-                    .is_ok()
-                {
-                    let locals = EguiLocalsCb {
-                        screen_size: screen_pts,
-                        _pad: [0.0; 2],
-                    };
-                    ptr::write(cb_mapped.pData.cast::<EguiLocalsCb>(), locals);
-                    self.context.Unmap(&self.cb, 0);
-                }
-
-                // Upload vertex buffer
-                if let Some(ref vb) = self.vb {
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    // Upload constant buffer
+                    let mut cb_mapped = D3D11_MAPPED_SUBRESOURCE::default();
                     if self
                         .context
-                        .Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                        .Map(&self.cb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut cb_mapped))
                         .is_ok()
                     {
-                        ptr::copy_nonoverlapping(
-                            self.scratch_verts.as_ptr(),
-                            mapped.pData.cast::<egui::epaint::Vertex>(),
-                            self.scratch_verts.len(),
-                        );
-                        self.context.Unmap(vb, 0);
+                        let locals = EguiLocalsCb {
+                            screen_size: screen_pts,
+                            _pad: [0.0; 2],
+                        };
+                        ptr::write(cb_mapped.pData.cast::<EguiLocalsCb>(), locals);
+                        self.context.Unmap(&self.cb, 0);
                     }
-                }
 
-                // Upload index buffer
-                if let Some(ref ib) = self.ib {
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    if self
-                        .context
-                        .Map(ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
-                        .is_ok()
-                    {
-                        ptr::copy_nonoverlapping(
-                            self.scratch_indices.as_ptr(),
-                            mapped.pData.cast::<u32>(),
-                            self.scratch_indices.len(),
-                        );
-                        self.context.Unmap(ib, 0);
-                    }
-                }
-
-                let vp = D3D11_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: fb_w as f32,
-                    Height: fb_h as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                };
-                self.context.RSSetViewports(Some(&[vp]));
-                self.context.RSSetState(&self.rast_state);
-                self.context
-                    .OMSetBlendState(&self.blend_state, Some(&[0.0; 4]), 0xFFFF_FFFF);
-                self.context.IASetInputLayout(&self.input_layout);
-                self.context
-                    .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                let stride = size_of::<egui::epaint::Vertex>() as u32;
-                let offset = 0u32;
-                self.context
-                    .IASetVertexBuffers(0, 1, Some(&self.vb), Some(&stride), Some(&offset));
-                if let Some(ref ib) = self.ib {
-                    self.context.IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
-                }
-                self.context.VSSetShader(&self.vs, None);
-                self.context
-                    .VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-                self.context.PSSetShader(&self.ps, None);
-
-                let mut bound_tex: Option<TextureId> = None;
-                for cmd in cmds {
-                    self.context.RSSetScissorRects(Some(&[cmd.clip]));
-                    if bound_tex != Some(cmd.tex_id) {
-                        if let Some(tex) = self.textures.get(&cmd.tex_id) {
-                            let opts = tex.options;
-                            let srv = tex.srv.clone();
-                            self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
-                            if let Some(samp) = self.get_or_create_sampler(opts) {
-                                self.context.PSSetSamplers(0, Some(&[Some(samp)]));
-                            }
-                            bound_tex = Some(cmd.tex_id);
-                        } else {
-                            continue;
+                    // Upload vertex buffer
+                    if let Some(ref vb) = self.vb {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if self
+                            .context
+                            .Map(vb, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                            .is_ok()
+                        {
+                            ptr::copy_nonoverlapping(
+                                self.scratch_verts.as_ptr(),
+                                mapped.pData.cast::<egui::epaint::Vertex>(),
+                                self.scratch_verts.len(),
+                            );
+                            self.context.Unmap(vb, 0);
                         }
                     }
+
+                    // Upload index buffer
+                    if let Some(ref ib) = self.ib {
+                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                        if self
+                            .context
+                            .Map(ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))
+                            .is_ok()
+                        {
+                            ptr::copy_nonoverlapping(
+                                self.scratch_indices.as_ptr(),
+                                mapped.pData.cast::<u32>(),
+                                self.scratch_indices.len(),
+                            );
+                            self.context.Unmap(ib, 0);
+                        }
+                    }
+
+                    let vp = D3D11_VIEWPORT {
+                        TopLeftX: 0.0,
+                        TopLeftY: 0.0,
+                        Width: fb_w as f32,
+                        Height: fb_h as f32,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    };
+                    self.context.RSSetViewports(Some(&[vp]));
+                    self.context.RSSetState(&self.rast_state);
                     self.context
-                        .DrawIndexed(cmd.index_count, cmd.index_start, cmd.base_vertex);
+                        .OMSetBlendState(&self.blend_state, Some(&[0.0; 4]), 0xFFFF_FFFF);
+                    self.context.IASetInputLayout(&self.input_layout);
+                    self.context
+                        .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    let stride = size_of::<egui::epaint::Vertex>() as u32;
+                    let offset = 0u32;
+                    self.context
+                        .IASetVertexBuffers(0, 1, Some(&self.vb), Some(&stride), Some(&offset));
+                    if let Some(ref ib) = self.ib {
+                        self.context.IASetIndexBuffer(ib, DXGI_FORMAT_R32_UINT, 0);
+                    }
+                    self.context.VSSetShader(&self.vs, None);
+                    self.context
+                        .VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+                    self.context.PSSetShader(&self.ps, None);
+
+                    let mut bound_tex: Option<TextureId> = None;
+                    for cmd in cmds {
+                        self.context.RSSetScissorRects(Some(&[cmd.clip]));
+                        if bound_tex != Some(cmd.tex_id) {
+                            if let Some(tex) = self.textures.get(&cmd.tex_id) {
+                                let opts = tex.options;
+                                let srv = tex.srv.clone();
+                                self.context.PSSetShaderResources(0, Some(&[Some(srv)]));
+                                if let Some(samp) = self.get_or_create_sampler(opts) {
+                                    self.context.PSSetSamplers(0, Some(&[Some(samp)]));
+                                }
+                                bound_tex = Some(cmd.tex_id);
+                            } else {
+                                continue;
+                            }
+                        }
+                        self.context
+                            .DrawIndexed(cmd.index_count, cmd.index_start, cmd.base_vertex);
+                    }
                 }
             }
+        }
 
-            // Present immediately (sync interval 0: UI repaints on-demand only, never stalls!)
+        // Present outside `ctx_lock` (protected by `ID3D11Multithread`) so UI and video never block each other.
+        unsafe {
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
         }
         Ok(())

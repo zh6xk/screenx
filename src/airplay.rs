@@ -1718,6 +1718,7 @@ fn length_prefixed_nals_to_annex_b(data: &[u8], nal_len_size: usize) -> Vec<u8> 
     out
 }
 
+#[allow(clippy::large_enum_variant)]
 enum LockedScreenCipher {
     Plain,
     AesCtr {
@@ -2035,21 +2036,20 @@ async fn run_host_mirror_listener(
     };
 
     while !stop_flag.load(Ordering::Relaxed) {
-        match tokio::time::timeout(Duration::from_millis(300), listener.accept()).await {
-            Ok(Ok((stream, peer))) => {
-                handle_mirror_stream(
-                    stream,
-                    peer,
-                    false,
-                    None,
-                    Arc::clone(&frames),
-                    Arc::clone(&crypto),
-                    event_tx.clone(),
-                    Arc::clone(&stop_flag),
-                )
-                .await;
-            }
-            Ok(Err(_)) | Err(_) => {}
+        if let Ok(Ok((stream, peer))) =
+            tokio::time::timeout(Duration::from_millis(300), listener.accept()).await
+        {
+            handle_mirror_stream(
+                stream,
+                peer,
+                false,
+                None,
+                Arc::clone(&frames),
+                Arc::clone(&crypto),
+                event_tx.clone(),
+                Arc::clone(&stop_flag),
+            )
+            .await;
         }
     }
 }
@@ -2369,7 +2369,7 @@ impl AirPlayAacPipe {
 
                             if aligned >= 4 {
                                 let mut pcm = Vec::with_capacity(aligned / 2);
-                                for f4 in raw_buf[..aligned].chunks_exact(4) {
+                                for f4 in raw_buf[..aligned].as_chunks::<4>().0 {
                                     pcm.push(i16::from_le_bytes([f4[0], f4[1]]));
                                     pcm.push(i16::from_le_bytes([f4[2], f4[3]]));
                                 }
@@ -2463,8 +2463,8 @@ fn decrypt_airplay_audio_rtp(pkt: &[u8], state: &AirPlaySessionCrypto) -> Option
         let aligned = (out.len() / 16) * 16;
         if aligned >= 16 {
             let mut dec = Aes128CbcDec::new(&k.into(), &iv.into());
-            for blk in out[..aligned].chunks_exact_mut(16) {
-                let arr: &mut aes::cipher::generic_array::GenericArray<u8, _> = blk.into();
+            for blk in out[..aligned].as_chunks_mut::<16>().0 {
+                let arr: &mut aes::cipher::generic_array::GenericArray<u8, _> = blk.as_mut_slice().into();
                 dec.decrypt_block_mut(arr);
             }
         }
@@ -2502,10 +2502,10 @@ fn handle_incoming_audio_packet(
 
     let is_pcm = pt == 10 || pt == 11 || snap.audio_ct == 1;
     if is_pcm {
-        if plain.len() >= 4 && plain.len() % 2 == 0 {
+        if plain.len() >= 4 && plain.len().is_multiple_of(2) {
             let mut pcm = Vec::with_capacity(plain.len() / 2);
-            for pair in plain.chunks_exact(2) {
-                pcm.push(i16::from_be_bytes([pair[0], pair[1]]));
+            for pair in plain.as_chunks::<2>().0 {
+                pcm.push(i16::from_be_bytes(*pair));
             }
             audio.push_pcm_i16_stereo_at_rate(&pcm, snap.audio_sample_rate.max(44_100));
             frames.set_audio_active(true);
@@ -2885,9 +2885,11 @@ mod tests {
         assert_eq!(ab2.len(), (4 + 4) + (4 + 4) + (4 + 3));
 
         // 3. Test ScreenStreamCipher auto-detection across non-16B-aligned frames
-        let mut st = AirPlaySessionCrypto::default();
-        st.stream_connection_id = 0xCAFE_BABE_1234_5678;
-        st.srp_shared_key = Some(vec![0x77; 64]);
+        let st = AirPlaySessionCrypto {
+            stream_connection_id: 0xCAFE_BABE_1234_5678,
+            srp_shared_key: Some(vec![0x77; 64]),
+            ..Default::default()
+        };
 
         let eaes = hkdf_sha512_32(
             Some(b"DataStream-Salt"),
@@ -3028,8 +3030,8 @@ mod tests {
         }
         let mut audio_ct = audio_plain.clone();
         let mut cbc_enc = Aes128CbcEnc::new(&expected_eaes.into(), &eiv.into());
-        for blk in audio_ct[..48].chunks_exact_mut(16) {
-            let arr: &mut aes::cipher::generic_array::GenericArray<u8, _> = blk.into();
+        for blk in audio_ct[..48].as_chunks_mut::<16>().0 {
+            let arr: &mut aes::cipher::generic_array::GenericArray<u8, _> = blk.as_mut_slice().into();
             cbc_enc.encrypt_block_mut(arr);
         }
         assert_ne!(&audio_ct[..48], &audio_plain[..48]);

@@ -228,6 +228,7 @@ fn open_wasapi_output_stream(
 }
 
 impl AudioPlayer {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::new_with_device("")
     }

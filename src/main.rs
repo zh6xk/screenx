@@ -97,16 +97,19 @@ fn main() -> anyhow::Result<()> {
     if let Some(exit_code) = usb_driver::maybe_run_elevated_driver_cli() {
         std::process::exit(exit_code);
     }
+    if std::env::args().skip(1).any(|a| a == "--unregister-vcam") {
+        vcam::unregister_vcam();
+        return Ok(());
+    }
 
     init_session_logging();
 
     let pinned_udid = parse_pinned_device_cli();
     let is_secondary = pinned_udid.is_some();
 
-    // Auto-register ScreenX Virtual Camera & ScreenX Virtual Audio in HKCU (no Admin required)
-    if !is_secondary {
-        let _ = vcam::ensure_vcam_registered();
-    }
+    // Note: Virtual Camera & Virtual Audio COM registration is strictly on-demand inside
+    // `VirtualCamBridge::start()` so Discord/browsers never preload & lock `screenx_vcam.dll`
+    // unless the user explicitly activates Virtual Camera (zero-restart uninstalls!).
 
     let settings = DisplaySettings::load_or_default();
     let frames = FrameStore::new();

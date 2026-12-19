@@ -2,7 +2,7 @@
 ; Build via: .\scripts\build-installer.ps1  (or: ISCC.exe installer\ScreenX.iss)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.8"
+  #define MyAppVersion "0.0.9"
 #endif
 
 #ifndef BinDir
@@ -60,10 +60,12 @@ SetupIconFile=..\assets\screenx.ico
 UninstallDisplayIcon={app}\screenx.ico
 UninstallDisplayName={#MyAppName}
 
-; Gracefully close any running screenx.exe before upgrading or uninstalling
+; Gracefully close any running screenx.exe before upgrading or uninstalling (zero restart required)
 CloseApplications=yes
-CloseApplicationsFilter=screenx.exe
+CloseApplicationsFilter=screenx.exe,*.dll
 RestartApplications=no
+AlwaysRestart=no
+RestartIfNeededByRun=no
 
 ; Output installer binary into ..\dist\ScreenX-Setup-0.0.3-x64.exe
 OutputDir=..\dist
@@ -98,3 +100,116 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: files; Name: "{localappdata}\ScreenX\session.log"
+Type: files; Name: "{localappdata}\ScreenX\crash.log"
+Type: filesandordirs; Name: "{localappdata}\ScreenX\driver_tmp"
+Type: dirifempty; Name: "{localappdata}\ScreenX"
+Type: dirifempty; Name: "{app}"
+
+[Code]
+function RegisterWindowMessageW(lpString: string): Cardinal;
+  external 'RegisterWindowMessageW@user32.dll stdcall';
+
+function GetTickCount(): Cardinal;
+  external 'GetTickCount@kernel32.dll stdcall';
+
+procedure CleanupEvacuatedTempFiles();
+var
+  TempDir: string;
+  FindRec: TFindRec;
+begin
+  TempDir := ExpandConstant('{localappdata}\Temp');
+  if FindFirst(TempDir + '\screenx_removed_*.tmp', FindRec) then
+  begin
+    try
+      repeat
+        DeleteFile(TempDir + '\' + FindRec.Name);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+end;
+
+procedure StopRunningScreenX();
+var
+  ForceQuitMsg: Cardinal;
+  ResultCode: Integer;
+  I: Integer;
+begin
+  { 1. Broadcast graceful force-quit to all ScreenX instances (including tray-hidden ones) }
+  ForceQuitMsg := RegisterWindowMessageW('ScreenX_ForceQuit');
+  if ForceQuitMsg <> 0 then
+    PostMessage(HWND_BROADCAST, ForceQuitMsg, 0, 0);
+
+  { 2. Also send standard WM_CLOSE for older builds }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM screenx.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+
+  { 3. Wait briefly for clean shutdown so USB/tray/log handles close gracefully }
+  for I := 0 to 5 do
+  begin
+    if FindWindowByClassName('ScreenXNativeD3D11Window') = 0 then
+      Break;
+    Sleep(150);
+  end;
+
+  { 4. Force-terminate any lingering process (e.g. older build minimized to tray) and wait for kernel release }
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM screenx.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
+procedure UnregisterVCamKeys();
+begin
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\CLSID\{8E94A4D0-6D43-4F2C-9C8A-53585643414D}');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\CLSID\{8E94A4D1-6D43-4F2C-9C8A-535856415544}');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\{8E94A4D0-6D43-4F2C-9C8A-53585643414D}');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\CLSID\{33D9A762-90C8-11D0-BD43-00A0C911CE86}\Instance\{8E94A4D1-6D43-4F2C-9C8A-535856415544}');
+end;
+
+procedure EvacuateLockedFile(const FilePath, Tag: string);
+var
+  DestPath: string;
+begin
+  if FileExists(FilePath) then
+  begin
+    if not DeleteFile(FilePath) then
+    begin
+      { NTFS allows renaming a DLL even while mapped into another process (e.g. Discord/OBS/Browser), }
+      { letting the app folder and uninstaller finish cleanly with ZERO Windows restart required! }
+      DestPath := ExpandConstant('{localappdata}\Temp\screenx_removed_') + Tag + '_' + IntToStr(GetTickCount()) + '.tmp';
+      RenameFile(FilePath, DestPath);
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+begin
+  NeedsRestart := False;
+  StopRunningScreenX();
+  CleanupEvacuatedTempFiles();
+  EvacuateLockedFile(ExpandConstant('{app}\screenx_vcam.dll'), 'vcam');
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopRunningScreenX();
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    StopRunningScreenX();
+    UnregisterVCamKeys();
+    EvacuateLockedFile(ExpandConstant('{app}\screenx_vcam.dll'), 'vcam');
+    EvacuateLockedFile(ExpandConstant('{app}\libusb0.dll'), 'libusb');
+    EvacuateLockedFile(ExpandConstant('{app}\avcodec-61.dll'), 'avcodec');
+    EvacuateLockedFile(ExpandConstant('{app}\avutil-59.dll'), 'avutil');
+    EvacuateLockedFile(ExpandConstant('{app}\swresample-5.dll'), 'swr');
+    CleanupEvacuatedTempFiles();
+  end;
+end;

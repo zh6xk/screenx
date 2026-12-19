@@ -86,6 +86,7 @@ unsafe extern "system" {
         lpData: *const u8,
         cbData: u32,
     ) -> i32;
+    fn RegDeleteTreeW(hKey: usize, lpSubKey: *const u16) -> i32;
     fn RegCloseKey(hKey: usize) -> i32;
 }
 
@@ -245,6 +246,26 @@ pub fn ensure_vcam_registered() -> Result<PathBuf> {
     }
 
     Ok(dll_path)
+}
+
+/// Removes `ScreenX Virtual Camera` and `ScreenX Virtual Audio` COM keys from HKCU cleanly
+/// so third-party apps (Discord, OBS, browsers) stop loading `screenx_vcam.dll` and uninstall never locks.
+pub fn unregister_vcam() {
+    #[cfg(windows)]
+    {
+        let keys = [
+            r"Software\Classes\CLSID\{8E94A4D0-6D43-4F2C-9C8A-53585643414D}",
+            r"Software\Classes\CLSID\{8E94A4D1-6D43-4F2C-9C8A-535856415544}",
+            r"Software\Classes\CLSID\{860BB310-5D01-11D0-BD3B-00A0C911CE86}\Instance\{8E94A4D0-6D43-4F2C-9C8A-53585643414D}",
+            r"Software\Classes\CLSID\{33D9A762-90C8-11D0-BD43-00A0C911CE86}\Instance\{8E94A4D1-6D43-4F2C-9C8A-535856415544}",
+        ];
+        for key in keys {
+            let wide: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr());
+            }
+        }
+    }
 }
 
 /// Live Virtual Camera (1080p60) + Virtual Audio (48kHz Stereo iPhone-only) bridge for OBS & Discord.

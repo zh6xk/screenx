@@ -90,7 +90,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCLBUTTONDOWN, WM_NULL,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
+    WM_PAINT, WM_QUERYENDSESSION, WM_ENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
     WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
@@ -869,6 +869,7 @@ struct HostState<A: NativeEguiApp> {
     tray_icon: HICON,
     tray_tooltip: String,
     taskbar_created_msg: u32,
+    force_quit_msg: u32,
     force_quit: bool,
 }
 
@@ -1399,7 +1400,34 @@ impl<A: NativeEguiApp> HostState<A> {
             self.add_tray_icon();
             return Some(LRESULT(0));
         }
+        if self.force_quit_msg != 0 && msg == self.force_quit_msg {
+            self.force_quit = true;
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return Some(LRESULT(0));
+        }
         match msg {
+            WM_QUERYENDSESSION => {
+                // Allow Windows Restart Manager, Inno Setup, Revo Uninstaller, and OS shutdown
+                // to close ScreenX cleanly without being trapped by System Tray minimization.
+                self.force_quit = true;
+                Some(LRESULT(1))
+            }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    self.force_quit = true;
+                    if !self.closing {
+                        self.closing = true;
+                        self.remove_tray_icon();
+                        self.app.on_close();
+                    }
+                    unsafe {
+                        let _ = DestroyWindow(self.hwnd);
+                    }
+                }
+                Some(LRESULT(0))
+            }
             WM_APP_TRAY => {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 match mouse_msg {
@@ -1989,6 +2017,8 @@ pub fn run_native_d3d11<A: NativeEguiApp>(
 
         let taskbar_msg_w: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
         let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_w.as_ptr()));
+        let force_quit_w: Vec<u16> = "ScreenX_ForceQuit\0".encode_utf16().collect();
+        let force_quit_msg = RegisterWindowMessageW(PCWSTR(force_quit_w.as_ptr()));
 
         let mut host = Box::new(HostState {
             hwnd,
@@ -2016,6 +2046,7 @@ pub fn run_native_d3d11<A: NativeEguiApp>(
             tray_icon: icon,
             tray_tooltip: config.title.clone(),
             taskbar_created_msg,
+            force_quit_msg,
             force_quit: false,
         });
 

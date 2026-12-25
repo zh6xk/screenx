@@ -807,13 +807,24 @@ fn spawn_yuv_video_writer_thread(
 
             let pace_origin = Instant::now();
             let mut paced_idx: u64 = 0;
+            // Bounded FIFO (cap 4): smooths USB burst jitter so a frame arriving 1 ms late followed
+            // by one arriving 1 ms early stays a clean 1-frame-per-tick cadence instead of
+            // duplicating one frame and overwriting the next (33.3 ms visual stutter in MP4s).
+            let mut pending: VecDeque<Arc<YuvVideoFrame>> = VecDeque::with_capacity(4);
 
             while !v_stop.load(Ordering::Acquire) {
-                let mut got_new = false;
                 while let Ok(f) = v_rx.try_recv() {
-                    latest_cached = Some(f);
-                    got_new = true;
+                    while pending.len() >= 4 {
+                        pending.pop_front();
+                    }
+                    pending.push_back(f);
                 }
+                let got_new = if let Some(f) = pending.pop_front() {
+                    latest_cached = Some(f);
+                    true
+                } else {
+                    false
+                };
                 let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
                 if (got_new || cached_rot != Some(rot))
                     && let Some(ref f) = latest_cached

@@ -6,7 +6,15 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.16)
+## Features (v0.0.17)
+
+- **Silk-Smooth 60 FPS Pacing & Frame-Drop Fixes (144 Hz / Intel UHD)**:
+  - Restored the **3-slot micro-jitter pacing queue** in `NativeSmooth` mode (eliminates silent burst overwrites while sleeping for VBlank and activates `NativeVSyncPacer` catch-up servo; `LowLatency`/`Off` modes remain strictly 0-queue mailbox).
+  - Upgraded D3D11 Flip Discard swapchain to **triple-buffered (`BufferCount = 3`, fallback `2`)** with `SetMaximumFrameLatency(1)`, enabled `ID3D11Multithread::SetMultithreadProtected(true)`, and **released `ctx_lock` before `Present()`** in both the video stage and `egui` UI host so 1 Hz HUD repaints never stall video flips.
+  - Increased `NativeVSyncPacer` wake lead time from `1.8 ms → 2.8 ms` and switched 4:4:4 chroma taps from Catmull-Rom to linear (`bicubic_chroma = false`, cutting shader taps **15 → 7** with full Catmull-Rom luma sharpness).
+  - Scaled **HEVC 4:4:4** `FF_THREAD_FRAME` decode workers from `3 → 4` on `≥8`-thread CPUs for sustained 60 fps headroom during heavy-motion gameplay.
+  - Replaced the greedy recorder `try_recv()` drain with a bounded 4-slot FIFO popping 1 frame per `16.667 ms` tick to eliminate duplicate-frame stutter in MP4 recordings.
+  - Added 15-second `Stage present stats` (`fps` + `q_drops`) logging to `session.log`.
 
 - **Native Retina HEVC 4:4:4 (`hvc1` / H.265) Enabled by Default**:
   - Negotiates `HEVCDecoderSupports444: true` + `H264DecoderSupports444: true` + `Stevenote: true` (`DisplaySize=4096×4096`, `Valeria=false`) by default — verified on iPhone 14 Pro (`iOS 27.2.1`) to deliver native `1179×2556` **HEVC Main 4:4:4 RExt (`I444`)** at ~58.4 fps decode with ~35–50% better fast-motion sharpness per Mbps than H.264 4:4:4.
@@ -31,7 +39,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 - **Pure Rust Win32 + Direct3D 11 Architecture (Wired USB Only)**:
   - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL driver overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
-  - Dedicated child-HWND **Direct3D 11 Flip Model** double-buffered video renderer (`BufferCount = 2`, 1-slot pacing queue, `1.8 ms` VBlank lead time) with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom bicubic scaling.
+  - Dedicated child-HWND **Direct3D 11 Flip Model** triple-buffered video renderer (`BufferCount = 3`, fallback `2`, 3-slot micro-jitter pacing queue, `2.8 ms` VBlank lead time) with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom luma scaling.
   - **Wired USB Dock Connector only** — wireless Wi-Fi AirPlay / mDNS broadcasting removed; internal loopback listeners bind strictly to `127.0.0.1`.
   - **Instant Auto-Connect After Driver Install** — software USB hub port cycle (`IOCTL_USB_HUB_CYCLE_PORT` + `CM_Reenumerate_DevNode`) and fast post-install rescan so newly plugged iPhones/iPads connect immediately without unplugging the cable.
   - **Clean Responsive Settings Inspector** — fixed panel width & truncation across all 7 languages so controls never clip or collide with the video stage.
@@ -64,7 +72,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.16-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.17-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -98,7 +106,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.16-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.17-x64.exe` with its `.sha256` checksum.
 
 ---
 

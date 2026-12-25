@@ -3494,10 +3494,10 @@ mod tests {
         ];
         let audio_devs: Vec<String> = vec!["Speakers (Realtek High Definition Audio - Very Long Name)".into()];
         let rel = ReleaseInfo {
-            tag_name: "v0.0.16".into(),
-            version: "0.0.16".into(),
-            download_url: "https://github.com/zh6xk/screenx/releases/download/v0.0.16/ScreenX-Setup-0.0.16-x64.exe".into(),
-            release_url: "https://github.com/zh6xk/screenx/releases/tag/v0.0.16".into(),
+            tag_name: "v0.0.17".into(),
+            version: "0.0.17".into(),
+            download_url: "https://github.com/zh6xk/screenx/releases/download/v0.0.17/ScreenX-Setup-0.0.17-x64.exe".into(),
+            release_url: "https://github.com/zh6xk/screenx/releases/tag/v0.0.17".into(),
             sha256_url: None,
             asset_size: Some(26_000_000),
         };

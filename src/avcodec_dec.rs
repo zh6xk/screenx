@@ -256,6 +256,8 @@ pub fn is_inproc_avcodec_available() -> bool {
 struct RawDecoderCtx {
     api: &'static AvCodecApi,
     codec: *const c_void,
+    is_h264: bool,
+    is_444_stream: bool,
     ctx: *mut u8,
     hw_ctx: *mut c_void,
     pkt: *mut u8,
@@ -293,19 +295,21 @@ impl RawDecoderCtx {
             };
 
             for &hw_name in candidates {
-                if let Some(opened) = Self::try_open_hw(api, codec, hw_name) {
+                if let Some(opened) = Self::try_open_hw(api, codec, hw_name, is_h264, is_444_stream) {
                     return Ok(opened);
                 }
             }
         }
 
-        Self::open_cpu(api, codec)
+        Self::open_cpu(api, codec, is_h264, is_444_stream)
     }
 
     fn try_open_hw(
         api: &'static AvCodecApi,
         codec: *const c_void,
         hw_name: &CStr,
+        is_h264: bool,
+        is_444_stream: bool,
     ) -> Option<Self> {
         unsafe {
             let dev_type = (api.av_hwdevice_find_type_by_name)(hw_name.as_ptr());
@@ -396,6 +400,8 @@ impl RawDecoderCtx {
             Some(Self {
                 api,
                 codec,
+                is_h264,
+                is_444_stream,
                 ctx,
                 hw_ctx,
                 pkt,
@@ -407,7 +413,12 @@ impl RawDecoderCtx {
         }
     }
 
-    fn open_cpu(api: &'static AvCodecApi, codec: *const c_void) -> Result<Self> {
+    fn open_cpu(
+        api: &'static AvCodecApi,
+        codec: *const c_void,
+        is_h264: bool,
+        is_444_stream: bool,
+    ) -> Result<Self> {
         unsafe {
             let ctx = (api.avcodec_alloc_context3)(codec);
             if ctx.is_null() {
@@ -415,13 +426,19 @@ impl RawDecoderCtx {
             }
             // Apple's AVEVideoEncoder encodes Native Retina High 4:4:4 (`1179x2556`, ~30-45 Mbps CABAC)
             // as a SINGLE slice per frame (`slices = 1`, `bframes = 0`) with full in-loop deblocking.
-            // Scale `FF_THREAD_FRAME` to 3 workers on >=6-thread CPUs (2 on <=4-thread CPUs) so sustained
-            // heavy-motion 40+ Mbps 4:4:4 CABAC + simultaneous recording maintains >190 FPS headroom
-            // even after laptop CPU thermal boost settles, with minimal DPB memory overhead.
+            // HEVC Main 4:4:4 RExt is ~48% heavier per frame than H.264 4:4:4 on i7-11800H
+            // (201 vs 298 fps @ threads=3), so grant HEVC 4:4:4 a 4th worker on >=8-thread CPUs
+            // (+1 frame / 16.7 ms pipeline depth) to keep heavy-motion gameplay comfortably >60 fps.
             let logical_cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let threads: i64 = if logical_cpus >= 6 { 3 } else { 2 };
+            let threads: i64 = if !is_h264 && is_444_stream && logical_cpus >= 8 {
+                4
+            } else if logical_cpus >= 6 {
+                3
+            } else {
+                2
+            };
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), threads, 0);
             let _ = (api.av_opt_set_int)(
                 ctx.cast(),
@@ -453,13 +470,16 @@ impl RawDecoderCtx {
                 (api.avcodec_free_context)(&mut ctx_p);
                 bail!("Gagal mengalokasikan AVPacket/AVFrame");
             }
+            let codec_label = if is_h264 { "H.264" } else { "HEVC" };
             info!(
-                "In-process Multi-Core Frame CPU Decoder aktif (threads={threads}, avcodec-{})",
+                "In-process Multi-Core Frame CPU Decoder aktif (codec={codec_label}, 444={is_444_stream}, threads={threads}, avcodec-{})",
                 api.avcodec_major
             );
             Ok(Self {
                 api,
                 codec,
+                is_h264,
+                is_444_stream,
                 ctx,
                 hw_ctx: ptr::null_mut(),
                 pkt,
@@ -472,7 +492,7 @@ impl RawDecoderCtx {
     }
 
     fn fallback_to_cpu(&mut self) -> Result<()> {
-        let replacement = Self::open_cpu(self.api, self.codec)?;
+        let replacement = Self::open_cpu(self.api, self.codec, self.is_h264, self.is_444_stream)?;
         *self = replacement;
         Ok(())
     }

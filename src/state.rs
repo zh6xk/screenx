@@ -795,6 +795,12 @@ impl FrameStore {
         }
     }
 
+    /// Drops any queued pacing frames (e.g. during a live decoder switch) while keeping the
+    /// last displayed frame visible so there is zero black blink.
+    pub fn clear_pacing_queue(&self) {
+        self.yuv_pacing_queue.lock().clear();
+    }
+
     pub fn clear(&self) {
         *self.latest.lock() = None;
         *self.latest_yuv.lock() = None;

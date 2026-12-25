@@ -286,6 +286,9 @@ struct StageShared {
     fullscreen_toggle_req: AtomicBool,
     parent_max_or_fs: AtomicBool,
     pip_mode: AtomicBool,
+    drag_armed: AtomicBool,
+    drag_start_x: AtomicI32,
+    drag_start_y: AtomicI32,
     pointer_epoch_ms: AtomicU64,
     last_cursor_screen_x: AtomicI32,
     last_cursor_screen_y: AtomicI32,
@@ -327,6 +330,9 @@ impl VideoStageController {
             fullscreen_toggle_req: AtomicBool::new(false),
             parent_max_or_fs: AtomicBool::new(false),
             pip_mode: AtomicBool::new(false),
+            drag_armed: AtomicBool::new(false),
+            drag_start_x: AtomicI32::new(0),
+            drag_start_y: AtomicI32::new(0),
             pointer_epoch_ms: AtomicU64::new(0),
             last_cursor_screen_x: AtomicI32::new(i32::MIN),
             last_cursor_screen_y: AtomicI32::new(i32::MIN),
@@ -901,6 +907,33 @@ mod win32_stage {
                                 shared.frames.request_repaint();
                             }
                         }
+
+                        // Allow smooth click-and-drag repositioning anywhere on the video stage
+                        // in windowed mode (without interfering with double-click fullscreen!).
+                        let lbtn_down = (w_param & 0x0001) != 0;
+                        if !lbtn_down {
+                            shared.drag_armed.store(false, Ordering::Relaxed);
+                        } else if shared.drag_armed.load(Ordering::Relaxed)
+                            && !shared.parent_max_or_fs.load(Ordering::Relaxed)
+                            && shared.parent_hwnd != 0
+                        {
+                            let sx = shared.drag_start_x.load(Ordering::Relaxed);
+                            let sy = shared.drag_start_y.load(Ordering::Relaxed);
+                            if (screen_pt.x - sx).abs() >= 4 || (screen_pt.y - sy).abs() >= 4 {
+                                shared.drag_armed.store(false, Ordering::Relaxed);
+                                let packed = (((screen_pt.y as i16 as u16) as u32) << 16)
+                                    | ((screen_pt.x as i16 as u16) as u32);
+                                unsafe {
+                                    let _ = ReleaseCapture();
+                                    let _ = PostMessageW(
+                                        shared.parent_hwnd,
+                                        WM_NCLBUTTONDOWN,
+                                        HTCAPTION,
+                                        packed as isize,
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 0
@@ -908,31 +941,31 @@ mod win32_stage {
             WM_LBUTTONDOWN => {
                 if let Some(shared) = shared_opt
                     && !shared.stop.load(Ordering::Acquire)
-                    && shared.pip_mode.load(Ordering::Relaxed)
                     && !shared.parent_max_or_fs.load(Ordering::Relaxed)
                     && shared.parent_hwnd != 0
                 {
                     let mut screen_pt = Point::default();
                     unsafe {
-                        let _ = ReleaseCapture();
                         let _ = GetCursorPos(&mut screen_pt);
-                        let packed = (((screen_pt.y as i16 as u16) as u32) << 16)
-                            | ((screen_pt.x as i16 as u16) as u32);
-                        let _ = PostMessageW(
-                            shared.parent_hwnd,
-                            WM_NCLBUTTONDOWN,
-                            HTCAPTION,
-                            packed as isize,
-                        );
                     }
+                    shared.drag_start_x.store(screen_pt.x, Ordering::Relaxed);
+                    shared.drag_start_y.store(screen_pt.y, Ordering::Relaxed);
+                    shared.drag_armed.store(true, Ordering::Relaxed);
                     return 0;
                 }
                 unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+            }
+            0x0202 /* WM_LBUTTONUP */ => {
+                if let Some(shared) = shared_opt {
+                    shared.drag_armed.store(false, Ordering::Relaxed);
+                }
+                0
             }
             WM_LBUTTONDBLCLK => {
                 if let Some(shared) = shared_opt
                     && !shared.stop.load(Ordering::Acquire)
                 {
+                    shared.drag_armed.store(false, Ordering::Relaxed);
                     shared.fullscreen_toggle_req.store(true, Ordering::Release);
                     shared.frames.request_repaint();
                 }

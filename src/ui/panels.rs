@@ -9,10 +9,58 @@ use crate::state::{
     RecordQualityPreset, VSyncMode, VideoColorSpace, VideoRenderEngine,
 };
 use crate::ui::theme::{
-    MacPalette, UiIcon, drawer_header, ink_pill_button, paint_icon, section_card, segment_button,
-    semibold, tactile_pill_slider, tokens,
+    MacPalette, UiIcon, accordion_section_card, drawer_header, ink_pill_button, paint_icon,
+    section_card, segment_button, semibold, tactile_pill_slider, tokens,
 };
 use crate::updater::ReleaseInfo;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSection {
+    Devices,
+    Video,
+    AudioRecording,
+    Appearance,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsAccordionState {
+    pub open: Option<SettingsSection>,
+    pub show_all: bool,
+}
+
+impl Default for SettingsAccordionState {
+    fn default() -> Self {
+        Self {
+            open: Some(SettingsSection::Video),
+            show_all: false,
+        }
+    }
+}
+
+impl SettingsAccordionState {
+    pub fn is_open(&self, sec: SettingsSection) -> bool {
+        self.show_all || self.open == Some(sec)
+    }
+
+    pub fn toggle(&mut self, sec: SettingsSection) {
+        if self.show_all {
+            self.show_all = false;
+            self.open = Some(sec);
+        } else if self.open == Some(sec) {
+            self.open = None;
+        } else {
+            self.open = Some(sec);
+        }
+    }
+
+    pub fn toggle_show_all(&mut self) {
+        self.show_all = !self.show_all;
+        if !self.show_all && self.open.is_none() {
+            self.open = Some(SettingsSection::Video);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveDrawer {
@@ -243,11 +291,13 @@ fn constrained_combo(
     );
 }
 
-/// Minimalist macOS-style Settings inspector (Devices, Video & GPU Filters, Audio & Recording, Appearance & System).
+/// Minimalist fresh-blue Settings inspector with single-open collapsible accordions
+/// plus a "Show All" / "Single" toggle so users can view all sections at once when desired.
 pub fn draw_display_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
     settings: &mut DisplaySettings,
+    accordion: &mut SettingsAccordionState,
     dctx: &DisplayDrawerContext<'_>,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
@@ -267,6 +317,41 @@ pub fn draw_display_drawer(
         &mut actions.close,
     );
 
+    // Compact blue pill toggle to switch between single-open accordion and "Show All"
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (lbl, fill, stroke, fg) = if accordion.show_all {
+                (
+                    t.single_section,
+                    palette.accent,
+                    Stroke::NONE,
+                    Color32::WHITE,
+                )
+            } else {
+                (
+                    t.show_all_sections,
+                    palette.accent_soft,
+                    Stroke::new(1.0, palette.accent),
+                    palette.accent,
+                )
+            };
+            if ui
+                .add(
+                    egui::Button::new(semibold(lbl, tokens::text::MICRO, fg))
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(tokens::radius::PILL))
+                        .min_size(Vec2::new(68.0, 21.0)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                accordion.toggle_show_all();
+            }
+        });
+    });
+    ui.add_space(4.0);
+
     egui::ScrollArea::vertical()
         .id_salt("screenx-settings-scroll")
         .auto_shrink([false, false])
@@ -281,7 +366,15 @@ pub fn draw_display_drawer(
                 .filter(|d| !d.needs_driver_install)
                 .collect();
             if ready_devices.len() >= 2 || (dctx.has_video && !ready_devices.is_empty()) {
-            section_card(ui, palette, Some(t.section_devices), |ui| {
+                let mut toggle_devices = false;
+                accordion_section_card(
+                    ui,
+                    palette,
+                    "settings-sec-devices",
+                    t.section_devices,
+                    accordion.is_open(SettingsSection::Devices),
+                    || toggle_devices = true,
+                    |ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
                     for dev in &ready_devices {
                         let is_active = dctx
@@ -360,12 +453,24 @@ pub fn draw_display_drawer(
                             });
                         });
                     }
-                });
+                    },
+                );
+                if toggle_devices {
+                    accordion.toggle(SettingsSection::Devices);
+                }
                 ui.add_space(6.0);
             }
 
             // 1. VIDEO & GPU FILTERS
-            section_card(ui, palette, Some(t.section_video), |ui| {
+            let mut toggle_video = false;
+            accordion_section_card(
+                ui,
+                palette,
+                "settings-sec-video",
+                t.section_video,
+                accordion.is_open(SettingsSection::Video),
+                || toggle_video = true,
+                |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 let row_gap = ui.spacing().item_spacing.x;
                 let label_w = 88.0;
@@ -566,12 +671,24 @@ pub fn draw_display_drawer(
                         palette,
                     );
                 });
-            });
+                },
+            );
+            if toggle_video {
+                accordion.toggle(SettingsSection::Video);
+            }
 
             ui.add_space(6.0);
 
             // 2. AUDIO, RECORDING & INSTANT REPLAY
-            section_card(ui, palette, Some(t.section_audio_recording), |ui| {
+            let mut toggle_audio = false;
+            accordion_section_card(
+                ui,
+                palette,
+                "settings-sec-audio",
+                t.section_audio_recording,
+                accordion.is_open(SettingsSection::AudioRecording),
+                || toggle_audio = true,
+                |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 let label_w = 64.0;
 
@@ -945,12 +1062,24 @@ pub fn draw_display_drawer(
                         actions.run_ocr = true;
                     }
                 });
-            });
+                },
+            );
+            if toggle_audio {
+                accordion.toggle(SettingsSection::AudioRecording);
+            }
 
             ui.add_space(6.0);
 
             // 3. APPEARANCE & SYSTEM (Theme, Language, Tray, Auto-Popup, Auto-Updates)
-            section_card(ui, palette, Some(t.section_appearance), |ui| {
+            let mut toggle_appearance = false;
+            accordion_section_card(
+                ui,
+                palette,
+                "settings-sec-appearance",
+                t.section_appearance,
+                accordion.is_open(SettingsSection::Appearance),
+                || toggle_appearance = true,
+                |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
 
                 ui.horizontal(|ui| {
@@ -996,12 +1125,24 @@ pub fn draw_display_drawer(
 
                 ui.checkbox(&mut settings.show_stream_info, t.show_stream_info);
                 ui.checkbox(&mut settings.always_on_top, t.always_on_top);
-            });
+                },
+            );
+            if toggle_appearance {
+                accordion.toggle(SettingsSection::Appearance);
+            }
 
             ui.add_space(6.0);
 
             // 4. SYSTEM TRAY, AUTO-POPUP & AUTO-UPDATES
-            section_card(ui, palette, Some(t.section_system), |ui| {
+            let mut toggle_system = false;
+            accordion_section_card(
+                ui,
+                palette,
+                "settings-sec-system",
+                t.section_system,
+                accordion.is_open(SettingsSection::System),
+                || toggle_system = true,
+                |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.checkbox(&mut settings.minimize_to_tray, t.minimize_to_tray);
                 ui.checkbox(&mut settings.auto_popup_on_usb, t.auto_popup_usb);
@@ -1095,7 +1236,11 @@ pub fn draw_display_drawer(
                         });
                     });
                 }
-            });
+                },
+            );
+            if toggle_system {
+                accordion.toggle(SettingsSection::System);
+            }
         });
 
     actions

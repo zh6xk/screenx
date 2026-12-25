@@ -83,7 +83,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_UNCHECKED, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SC_MINIMIZE, SC_SIZE, SW_HIDE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetCursor, SetForegroundWindow,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
     WINDOW_STYLE, WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
@@ -1107,14 +1107,21 @@ impl<A: NativeEguiApp> HostState<A> {
                     );
                 }
                 ViewportCommand::StartDrag => {
-                    let _ = ReleaseCapture();
-                    self.mouse_buttons_down = 0;
-                    let _ = SendMessageW(
-                        self.hwnd,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(LPARAM(0)),
-                    );
+                    if !self.is_fullscreen {
+                        let _ = ReleaseCapture();
+                        self.mouse_buttons_down = 0;
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let _ = GetCursorPos(&mut pt);
+                        let packed = (((pt.y as i16 as u16) as u32) << 16)
+                            | ((pt.x as i16 as u16) as u32);
+                        self.pending_events.push(Event::PointerGone);
+                        let _ = PostMessageW(
+                            Some(self.hwnd),
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(packed as isize),
+                        );
+                    }
                 }
                 ViewportCommand::BeginResize(dir) => {
                     let wmsz = match dir {
@@ -1127,14 +1134,21 @@ impl<A: NativeEguiApp> HostState<A> {
                         ResizeDirection::SouthWest => 7,
                         ResizeDirection::SouthEast => 8,
                     };
-                    let _ = ReleaseCapture();
-                    self.mouse_buttons_down = 0;
-                    let _ = SendMessageW(
-                        self.hwnd,
-                        WM_SYSCOMMAND,
-                        Some(WPARAM((SC_SIZE as usize) + wmsz)),
-                        Some(LPARAM(0)),
-                    );
+                    if !self.is_fullscreen && !IsZoomed(self.hwnd).as_bool() {
+                        let _ = ReleaseCapture();
+                        self.mouse_buttons_down = 0;
+                        let mut pt = POINT { x: 0, y: 0 };
+                        let _ = GetCursorPos(&mut pt);
+                        let packed = (((pt.y as i16 as u16) as u32) << 16)
+                            | ((pt.x as i16 as u16) as u32);
+                        self.pending_events.push(Event::PointerGone);
+                        let _ = PostMessageW(
+                            Some(self.hwnd),
+                            WM_SYSCOMMAND,
+                            WPARAM((SC_SIZE as usize) + wmsz),
+                            LPARAM(packed as isize),
+                        );
+                    }
                 }
                 _ => {}
             }

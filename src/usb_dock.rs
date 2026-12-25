@@ -2042,11 +2042,22 @@ impl DockVideoSink {
             matte_cfg,
         } = self
         {
-            let mode_changed = is_keyframe && dec.configured_hw_mode() != frames.hw_decoder_mode();
+            let target_mode = frames.hw_decoder_mode();
+            let mode_changed = is_keyframe && dec.configured_hw_mode() != target_mode;
+            if mode_changed && *is_444 && dec.is_alive() {
+                // H.264 High 4:4:4 Predictive cannot use GPU HW decoders (D3D11VA/DXVA2/QSV/CUDA).
+                // Keep the running multi-core CPU worker untouched so switching modes causes zero flicker/ghosting!
+                dec.set_configured_hw_mode(target_mode);
+                return dec.push_nal_nonblocking(annex_b, is_keyframe, cached_params);
+            }
             if mode_changed || !dec.is_alive() {
                 let h264 = *is_h264;
                 let s444 = *is_444;
                 let mcfg = Arc::clone(matte_cfg);
+                // Stop & join the old worker FIRST so old/new decoders never interleave frames
+                // into FrameStore or fight over GPU HW contexts during live decoder switching.
+                dec.stop_and_join();
+                frames.clear_pacing_queue();
                 if let Ok(mut reopened) = crate::avcodec_dec::InProcessVideoDecoder::spawn(
                     Arc::clone(frames),
                     transport.to_string(),
@@ -2055,7 +2066,9 @@ impl DockVideoSink {
                     Some(Arc::clone(&mcfg)),
                 ) {
                     let mut replay = Vec::with_capacity(cached_params.len() + annex_b.len());
-                    if !cached_params.is_empty() && !annex_b.starts_with(cached_params) {
+                    if !cached_params.is_empty()
+                        && !crate::avcodec_dec::annex_b_contains_sps(&annex_b)
+                    {
                         replay.extend_from_slice(cached_params);
                     }
                     replay.extend_from_slice(&annex_b);

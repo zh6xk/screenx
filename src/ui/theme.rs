@@ -197,105 +197,106 @@ impl MacPalette {
         let a = |base: u8| -> u8 { ((base as f32) * alpha_scale).clamp(48.0, 255.0) as u8 };
 
         if s.dark_mode {
+            // Fresh Midnight Sapphire & Vivid Azure Blue Dark Palette
             Self {
                 dark_mode: true,
-                window_bg: Color32::from_rgba_unmultiplied(13, 16, 22, a(255)),
-                sidebar_bg: Color32::from_rgba_unmultiplied(17, 21, 29, a(255)),
-                sidebar_border: Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                topbar_bg: Color32::from_rgba_unmultiplied(15, 18, 25, a(255)),
-                surface_bg: Color32::from_rgba_unmultiplied(17, 21, 30, a(255)),
-                card_bg: Color32::from_rgba_unmultiplied(23, 28, 39, 255),
-                subcard_bg: Color32::from_rgba_unmultiplied(28, 34, 47, 255),
-                control_bg: Color32::from_rgba_unmultiplied(33, 40, 56, 255),
-                control_hover: Color32::from_rgba_unmultiplied(44, 53, 73, 255),
-                pill_bg: Color32::from_rgba_unmultiplied(32, 39, 54, 255),
+                window_bg: Color32::from_rgba_unmultiplied(10, 16, 28, a(255)),
+                sidebar_bg: Color32::from_rgba_unmultiplied(12, 20, 35, a(255)),
+                sidebar_border: Color32::from_rgba_unmultiplied(147, 197, 253, 24),
+                topbar_bg: Color32::from_rgba_unmultiplied(11, 18, 32, a(255)),
+                surface_bg: Color32::from_rgba_unmultiplied(13, 21, 37, a(255)),
+                card_bg: Color32::from_rgba_unmultiplied(19, 30, 52, 255),
+                subcard_bg: Color32::from_rgba_unmultiplied(24, 38, 65, 255),
+                control_bg: Color32::from_rgba_unmultiplied(28, 44, 75, 255),
+                control_hover: Color32::from_rgba_unmultiplied(39, 60, 100, 255),
+                pill_bg: Color32::from_rgba_unmultiplied(26, 41, 70, 255),
 
-                hero_grad_start: Color32::from_rgb(24, 34, 58),
-                hero_grad_end: Color32::from_rgb(30, 40, 72),
-                hero_wave_a: Color32::from_rgba_unmultiplied(99, 102, 241, 30),
-                hero_wave_b: Color32::from_rgba_unmultiplied(45, 212, 191, 24),
-                pastel_mint_top: Color32::from_rgb(20, 54, 52),
-                pastel_mint_bottom: Color32::from_rgb(26, 36, 51),
-                pastel_lavender_tl: Color32::from_rgb(24, 52, 58),
-                pastel_lavender_br: Color32::from_rgb(44, 38, 78),
+                hero_grad_start: Color32::from_rgb(16, 38, 74),
+                hero_grad_end: Color32::from_rgb(20, 54, 102),
+                hero_wave_a: Color32::from_rgba_unmultiplied(56, 189, 248, 38),
+                hero_wave_b: Color32::from_rgba_unmultiplied(37, 140, 255, 34),
+                pastel_mint_top: Color32::from_rgb(16, 52, 74),
+                pastel_mint_bottom: Color32::from_rgb(19, 32, 54),
+                pastel_lavender_tl: Color32::from_rgb(18, 48, 82),
+                pastel_lavender_br: Color32::from_rgb(26, 42, 86),
 
-                ink_bg: Color32::from_rgb(241, 245, 249),
-                ink_fg: Color32::from_rgb(15, 23, 42),
+                ink_bg: Color32::from_rgb(239, 246, 255),
+                ink_fg: Color32::from_rgb(12, 27, 51),
 
-                border: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-                shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+                border: Color32::from_rgba_unmultiplied(147, 197, 253, 24),
+                border_strong: Color32::from_rgba_unmultiplied(96, 165, 250, 52),
+                shadow_color: Color32::from_rgba_unmultiplied(3, 10, 24, 72),
 
-                text_primary: Color32::from_rgb(242, 245, 250),
-                text_secondary: Color32::from_rgb(156, 168, 189),
-                text_muted: Color32::from_rgb(108, 120, 142),
+                text_primary: Color32::from_rgb(240, 246, 255),
+                text_secondary: Color32::from_rgb(158, 184, 222),
+                text_muted: Color32::from_rgb(104, 134, 178),
 
-                accent: Color32::from_rgb(46, 130, 255),
-                accent_soft: Color32::from_rgba_unmultiplied(46, 130, 255, 36),
-                accent_indigo: Color32::from_rgb(112, 108, 255),
-                accent_indigo_soft: Color32::from_rgba_unmultiplied(112, 108, 255, 40),
-                accent_teal: Color32::from_rgb(45, 212, 191),
+                accent: Color32::from_rgb(37, 140, 255),
+                accent_soft: Color32::from_rgba_unmultiplied(37, 140, 255, 42),
+                accent_indigo: Color32::from_rgb(56, 189, 248),
+                accent_indigo_soft: Color32::from_rgba_unmultiplied(56, 189, 248, 40),
+                accent_teal: Color32::from_rgb(14, 165, 233),
                 focus_ring: Color32::from_rgb(96, 165, 250),
                 badge_coral: Color32::from_rgb(244, 63, 94),
                 amber_highlight: Color32::from_rgb(251, 191, 36),
 
                 success: Color32::from_rgb(52, 211, 153),
-                success_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 32),
+                success_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 34),
                 warning: Color32::from_rgb(251, 191, 36),
                 warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 32),
                 danger: Color32::from_rgb(248, 113, 113),
                 danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 34),
 
-                bezel_fill: Color32::from_rgb(12, 14, 19),
-                bezel_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 40),
-                hud_bg: Color32::from_rgba_unmultiplied(15, 20, 30, 230),
-                hud_fg: Color32::from_rgb(241, 245, 249),
-                toast_bg: Color32::from_rgba_unmultiplied(23, 29, 42, 248),
-                toast_fg: Color32::from_rgb(244, 247, 252),
-                ocr_fill: Color32::from_rgba_unmultiplied(46, 130, 255, 40),
-                ocr_fill_hover: Color32::from_rgba_unmultiplied(46, 130, 255, 96),
+                bezel_fill: Color32::from_rgb(9, 14, 24),
+                bezel_stroke: Color32::from_rgba_unmultiplied(147, 197, 253, 44),
+                hud_bg: Color32::from_rgba_unmultiplied(12, 21, 38, 234),
+                hud_fg: Color32::from_rgb(240, 246, 255),
+                toast_bg: Color32::from_rgba_unmultiplied(19, 31, 54, 250),
+                toast_fg: Color32::from_rgb(240, 246, 255),
+                ocr_fill: Color32::from_rgba_unmultiplied(37, 140, 255, 42),
+                ocr_fill_hover: Color32::from_rgba_unmultiplied(56, 189, 248, 96),
             }
         } else {
-            // Crisp macOS Ceramic Light Palette
+            // Crisp Ice-Blue & Electric Royal Blue Light Palette
             Self {
                 dark_mode: false,
-                window_bg: Color32::from_rgba_unmultiplied(243, 245, 249, a(255)),
-                sidebar_bg: Color32::from_rgba_unmultiplied(237, 241, 248, a(255)),
-                sidebar_border: Color32::from_rgba_unmultiplied(15, 23, 42, 18),
-                topbar_bg: Color32::from_rgba_unmultiplied(248, 250, 253, a(255)),
-                surface_bg: Color32::from_rgba_unmultiplied(246, 248, 252, a(255)),
+                window_bg: Color32::from_rgba_unmultiplied(236, 244, 253, a(255)),
+                sidebar_bg: Color32::from_rgba_unmultiplied(230, 240, 252, a(255)),
+                sidebar_border: Color32::from_rgba_unmultiplied(30, 64, 175, 22),
+                topbar_bg: Color32::from_rgba_unmultiplied(244, 249, 255, a(255)),
+                surface_bg: Color32::from_rgba_unmultiplied(241, 247, 254, a(255)),
                 card_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 255),
-                subcard_bg: Color32::from_rgba_unmultiplied(247, 249, 253, 255),
-                control_bg: Color32::from_rgba_unmultiplied(235, 240, 248, 255),
-                control_hover: Color32::from_rgba_unmultiplied(224, 231, 243, 255),
-                pill_bg: Color32::from_rgba_unmultiplied(236, 241, 249, 255),
+                subcard_bg: Color32::from_rgba_unmultiplied(238, 245, 255, 255),
+                control_bg: Color32::from_rgba_unmultiplied(226, 237, 252, 255),
+                control_hover: Color32::from_rgba_unmultiplied(207, 226, 250, 255),
+                pill_bg: Color32::from_rgba_unmultiplied(229, 239, 253, 255),
 
-                hero_grad_start: Color32::from_rgb(230, 239, 255),
-                hero_grad_end: Color32::from_rgb(216, 230, 255),
-                hero_wave_a: Color32::from_rgba_unmultiplied(88, 80, 236, 36),
-                hero_wave_b: Color32::from_rgba_unmultiplied(37, 122, 253, 40),
-                pastel_mint_top: Color32::from_rgb(212, 246, 234),
-                pastel_mint_bottom: Color32::from_rgb(245, 252, 249),
-                pastel_lavender_tl: Color32::from_rgb(212, 245, 237),
-                pastel_lavender_br: Color32::from_rgb(223, 217, 255),
+                hero_grad_start: Color32::from_rgb(219, 234, 254),
+                hero_grad_end: Color32::from_rgb(198, 222, 254),
+                hero_wave_a: Color32::from_rgba_unmultiplied(14, 165, 233, 40),
+                hero_wave_b: Color32::from_rgba_unmultiplied(29, 116, 245, 38),
+                pastel_mint_top: Color32::from_rgb(214, 238, 255),
+                pastel_mint_bottom: Color32::from_rgb(242, 249, 255),
+                pastel_lavender_tl: Color32::from_rgb(216, 240, 255),
+                pastel_lavender_br: Color32::from_rgb(206, 225, 254),
 
-                ink_bg: Color32::from_rgb(17, 24, 39),
+                ink_bg: Color32::from_rgb(12, 27, 51),
                 ink_fg: Color32::WHITE,
 
-                border: Color32::from_rgba_unmultiplied(15, 23, 42, 20),
-                border_strong: Color32::from_rgba_unmultiplied(15, 23, 42, 36),
-                shadow_color: Color32::from_rgba_unmultiplied(15, 23, 42, 14),
+                border: Color32::from_rgba_unmultiplied(30, 64, 175, 24),
+                border_strong: Color32::from_rgba_unmultiplied(29, 116, 245, 52),
+                shadow_color: Color32::from_rgba_unmultiplied(29, 78, 216, 18),
 
-                text_primary: Color32::from_rgb(15, 23, 42),
-                text_secondary: Color32::from_rgb(71, 85, 105),
-                text_muted: Color32::from_rgb(107, 119, 140),
+                text_primary: Color32::from_rgb(12, 27, 51),
+                text_secondary: Color32::from_rgb(56, 84, 126),
+                text_muted: Color32::from_rgb(98, 126, 168),
 
-                accent: Color32::from_rgb(37, 122, 253),
-                accent_soft: Color32::from_rgba_unmultiplied(37, 122, 253, 24),
-                accent_indigo: Color32::from_rgb(88, 80, 236),
-                accent_indigo_soft: Color32::from_rgba_unmultiplied(88, 80, 236, 28),
-                accent_teal: Color32::from_rgb(20, 184, 166),
-                focus_ring: Color32::from_rgb(37, 122, 253),
+                accent: Color32::from_rgb(29, 116, 245),
+                accent_soft: Color32::from_rgba_unmultiplied(29, 116, 245, 28),
+                accent_indigo: Color32::from_rgb(14, 165, 233),
+                accent_indigo_soft: Color32::from_rgba_unmultiplied(14, 165, 233, 30),
+                accent_teal: Color32::from_rgb(6, 182, 212),
+                focus_ring: Color32::from_rgb(59, 130, 246),
                 badge_coral: Color32::from_rgb(244, 63, 94),
                 amber_highlight: Color32::from_rgb(217, 119, 6),
 
@@ -306,14 +307,14 @@ impl MacPalette {
                 danger: Color32::from_rgb(225, 45, 57),
                 danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 22),
 
-                bezel_fill: Color32::from_rgb(18, 21, 28),
-                bezel_stroke: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
-                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 240),
-                hud_fg: Color32::from_rgb(15, 23, 42),
-                toast_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 250),
-                toast_fg: Color32::from_rgb(15, 23, 42),
-                ocr_fill: Color32::from_rgba_unmultiplied(37, 122, 253, 30),
-                ocr_fill_hover: Color32::from_rgba_unmultiplied(37, 122, 253, 82),
+                bezel_fill: Color32::from_rgb(15, 23, 42),
+                bezel_stroke: Color32::from_rgba_unmultiplied(29, 116, 245, 46),
+                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+                hud_fg: Color32::from_rgb(12, 27, 51),
+                toast_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 252),
+                toast_fg: Color32::from_rgb(12, 27, 51),
+                ocr_fill: Color32::from_rgba_unmultiplied(29, 116, 245, 30),
+                ocr_fill_hover: Color32::from_rgba_unmultiplied(14, 165, 233, 82),
             }
         }
     }
@@ -1058,6 +1059,145 @@ pub fn paint_gradient_card_surface(
     painter.add(shadow.as_shape(rect, cr));
     paint_gradient_rounded_rect(painter, rect, radius as f32, tl, tr, bl, br);
     painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
+}
+
+/// Collapsible single-open accordion section card with fresh azure-blue header indicator.
+pub fn accordion_section_card(
+    ui: &mut Ui,
+    palette: &MacPalette,
+    id_salt: &str,
+    title: &str,
+    expanded: bool,
+    on_toggle: impl FnOnce(),
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let outer_w = ui.available_width().max(80.0);
+    let pad_x = 12.0_f32;
+    let pad_y = 9.0_f32;
+    let inner_w = (outer_w - pad_x * 2.0 - 2.0).max(40.0);
+    let border_col = if expanded {
+        palette.border_strong
+    } else {
+        palette.border
+    };
+    let card_fill = if expanded {
+        palette.card_bg
+    } else {
+        palette.subcard_bg
+    };
+
+    Frame::new()
+        .fill(card_fill)
+        .stroke(Stroke::new(1.0, border_col))
+        .shadow(palette.soft_tile_shadow())
+        .corner_radius(CornerRadius::same(tokens::radius::CARD))
+        .inner_margin(Margin::symmetric(pad_x as i8, pad_y as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+
+            // Full-width clickable accordion header row
+            let (hdr_rect, hdr_resp) =
+                ui.allocate_exact_size(Vec2::new(inner_w, 24.0), Sense::click());
+            let hdr_resp = hdr_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if hdr_resp.hovered() {
+                ui.painter().rect_filled(
+                    hdr_rect.expand2(Vec2::new(4.0, 2.0)),
+                    CornerRadius::same(tokens::radius::MD),
+                    palette.accent_soft,
+                );
+            }
+
+            // Crisp blue pill indicator dot when expanded
+            let dot_col = if expanded {
+                palette.accent
+            } else {
+                palette.text_muted
+            };
+            let dot_rect = Rect::from_center_size(
+                Pos2::new(hdr_rect.left() + 3.0, hdr_rect.center().y),
+                Vec2::new(3.5, if expanded { 12.0 } else { 6.0 }),
+            );
+            ui.painter()
+                .rect_filled(dot_rect, CornerRadius::same(2), dot_col);
+
+            let text_col = if expanded || hdr_resp.hovered() {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
+            let label_rect = Rect::from_min_max(
+                Pos2::new(hdr_rect.left() + 12.0, hdr_rect.top()),
+                Pos2::new(hdr_rect.right() - 20.0, hdr_rect.bottom()),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(label_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.set_max_width(label_rect.width().max(20.0));
+                    ui.add(
+                        egui::Label::new(semibold(title, tokens::text::CAPTION, text_col))
+                            .truncate(),
+                    );
+                },
+            );
+
+            // Crisp geometric vector chevron (right when collapsed, down when expanded)
+            let c = Pos2::new(hdr_rect.right() - 8.0, hdr_rect.center().y);
+            let chev_col = if expanded {
+                palette.accent
+            } else {
+                palette.text_muted
+            };
+            let chev_stroke = Stroke::new(1.6, chev_col);
+            if expanded {
+                ui.painter().line_segment(
+                    [Pos2::new(c.x - 4.0, c.y - 2.0), Pos2::new(c.x, c.y + 2.5)],
+                    chev_stroke,
+                );
+                ui.painter().line_segment(
+                    [Pos2::new(c.x, c.y + 2.5), Pos2::new(c.x + 4.0, c.y - 2.0)],
+                    chev_stroke,
+                );
+            } else {
+                ui.painter().line_segment(
+                    [Pos2::new(c.x - 2.0, c.y - 4.0), Pos2::new(c.x + 2.5, c.y)],
+                    chev_stroke,
+                );
+                ui.painter().line_segment(
+                    [Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x - 2.0, c.y + 4.0)],
+                    chev_stroke,
+                );
+            }
+
+            if hdr_resp.clicked() {
+                on_toggle();
+            }
+
+            let _ = id_salt;
+            if expanded {
+                ui.add_space(6.0);
+                let line_y = ui.cursor().top();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(hdr_rect.left(), line_y),
+                        Pos2::new(hdr_rect.right(), line_y),
+                    ],
+                    Stroke::new(1.0, palette.border),
+                );
+                ui.add_space(8.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(inner_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        add_contents(ui);
+                    },
+                );
+            }
+        });
 }
 
 /// Layer 3: Ceramic elevated card with soft ambient drop shadow, guaranteed top-down vertical flow,

@@ -506,7 +506,7 @@ enum DecoderMsg {
     Flush(crossbeam_channel::Sender<()>),
 }
 
-fn annex_b_contains_sps(buf: &[u8]) -> bool {
+pub(crate) fn annex_b_contains_sps(buf: &[u8]) -> bool {
     let mut i = 0usize;
     while i + 4 < buf.len() {
         let sc_len = if buf[i..i + 4] == [0, 0, 0, 1] {
@@ -529,6 +529,10 @@ fn annex_b_contains_sps(buf: &[u8]) -> bool {
     false
 }
 
+/// Monotonic frame sequence counter shared across all `InProcessVideoDecoder` instances so
+/// live decoder switches never reset or collide `seq` numbers in `FrameStore` / renderers.
+static NEXT_YUV_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// DouWan-identical in-process `avcodec` decoder (`DXVA2` / `D3D11VA` / `QSV` / `CUDA` + >105 FPS Multi-Core CPU)
 /// feeding planar/NV12 `YuvVideoFrame`s straight to the GPU without `ffmpeg.exe` subprocesses or pipes.
 pub struct InProcessVideoDecoder {
@@ -536,6 +540,7 @@ pub struct InProcessVideoDecoder {
     drain_rx: crossbeam_channel::Receiver<DecoderMsg>,
     running: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
+    worker_jh: Option<std::thread::JoinHandle<()>>,
     awaiting_keyframe: bool,
     configured_hw_mode: HwDecoderMode,
 }
@@ -569,7 +574,7 @@ impl InProcessVideoDecoder {
         unsafe impl Send for SendRaw {}
         let mut send_dec = SendRaw(raw_dec);
 
-        std::thread::Builder::new()
+        let worker_jh = std::thread::Builder::new()
             .name("avcodec-inproc".into())
             .spawn(move || {
                 #[cfg(windows)]
@@ -583,20 +588,29 @@ impl InProcessVideoDecoder {
                 let dec = &mut send_dec.0;
                 let mut padded_buf: Vec<u8> = Vec::new();
                 let mut matte_trimmer = matte_cfg.map(DockMatteTrimmer::new);
-                let mut seq = 0u64;
+                let mut local_frames = 0u64;
                 let mut pkt_pts: i64 = 0;
                 let mut last_out_pts: i64 = 0;
 
                 let drain_frames = |dec: &mut RawDecoderCtx,
-                                    seq: &mut u64,
+                                    local_frames: &mut u64,
                                     last_out_pts: &mut i64,
                                     matte_trimmer: &mut Option<DockMatteTrimmer>|
                  -> (bool, bool) {
                     let mut got_any = false;
                     let mut hw_failed = false;
                     loop {
+                        if !worker_running.load(Ordering::Acquire) {
+                            break;
+                        }
                         let r_rc = unsafe { (dec.api.avcodec_receive_frame)(dec.ctx, dec.frm) };
                         if r_rc == 0 {
+                            if !worker_running.load(Ordering::Acquire) {
+                                unsafe {
+                                    (dec.api.av_frame_unref)(dec.frm);
+                                }
+                                break;
+                            }
                             got_any = true;
                             // Enforce strictly monotonic presentation order (`AVFrame.pts` @ +0x88 across FFmpeg 58..63)
                             let frm_pts =
@@ -611,31 +625,34 @@ impl InProcessVideoDecoder {
                                 *last_out_pts = frm_pts;
                             }
 
+                            let next_seq = NEXT_YUV_SEQ.fetch_add(1, Ordering::Relaxed);
                             if let Some(raw_yuv) = extract_yuv_frame_from_avframe(
                                 dec.api,
                                 dec.frm,
                                 dec.sw_frm,
                                 &frames,
-                                *seq + 1,
+                                next_seq,
                             ) {
-                                *seq += 1;
+                                *local_frames += 1;
                                 let final_yuv = if let Some(trimmer) = matte_trimmer.as_mut() {
                                     trimmer.process_yuv(raw_yuv, &frames)
                                 } else {
                                     raw_yuv
                                 };
-                                if *seq % 15 == 1 && final_yuv.width > final_yuv.height {
+                                if *local_frames % 15 == 1 && final_yuv.width > final_yuv.height {
                                     frames.report_visual_rotation(Rotation::Deg0);
                                 }
-                                frames.push_yuv_frame(final_yuv, codec_label, &transport_label);
-                            } else if dec.using_hw && *seq == 0 {
+                                if worker_running.load(Ordering::Acquire) {
+                                    frames.push_yuv_frame(final_yuv, codec_label, &transport_label);
+                                }
+                            } else if dec.using_hw && *local_frames == 0 {
                                 hw_failed = true;
                             }
                             unsafe {
                                 (dec.api.av_frame_unref)(dec.frm);
                             }
                         } else {
-                            if r_rc != AVERROR_EAGAIN && dec.using_hw && *seq == 0 {
+                            if r_rc != AVERROR_EAGAIN && dec.using_hw && *local_frames == 0 {
                                 hw_failed = true;
                             }
                             break;
@@ -644,7 +661,7 @@ impl InProcessVideoDecoder {
                     (got_any, hw_failed)
                 };
 
-                while worker_running.load(Ordering::Relaxed) {
+                while worker_running.load(Ordering::Acquire) {
                     let Ok(msg) = nal_rx.recv() else {
                         break;
                     };
@@ -661,8 +678,12 @@ impl InProcessVideoDecoder {
                             unsafe {
                                 let _ = (dec.api.avcodec_send_packet)(dec.ctx, ptr::null());
                             }
-                            let _ =
-                                drain_frames(dec, &mut seq, &mut last_out_pts, &mut matte_trimmer);
+                            let _ = drain_frames(
+                                dec,
+                                &mut local_frames,
+                                &mut last_out_pts,
+                                &mut matte_trimmer,
+                            );
                             if let Some(flush_fn) = dec.api.avcodec_flush_buffers {
                                 unsafe {
                                     flush_fn(dec.ctx);
@@ -746,7 +767,7 @@ impl InProcessVideoDecoder {
                                 if send_rc >= 0 || send_rc == AVERROR_EAGAIN {
                                     let (got, recv_hw_fail) = drain_frames(
                                         dec,
-                                        &mut seq,
+                                        &mut local_frames,
                                         &mut last_out_pts,
                                         &mut matte_trimmer,
                                     );
@@ -834,6 +855,7 @@ impl InProcessVideoDecoder {
             drain_rx,
             running,
             in_flight,
+            worker_jh: Some(worker_jh),
             awaiting_keyframe: false,
             configured_hw_mode: hw_mode,
         })
@@ -849,6 +871,25 @@ impl InProcessVideoDecoder {
 
     pub fn configured_hw_mode(&self) -> HwDecoderMode {
         self.configured_hw_mode
+    }
+
+    pub fn set_configured_hw_mode(&mut self, mode: HwDecoderMode) {
+        self.configured_hw_mode = mode;
+    }
+
+    /// Stops the worker thread synchronously and drains its exit so no stale frames or
+    /// GPU device contexts overlap with a newly opened replacement decoder.
+    pub fn stop_and_join(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.nal_tx.take();
+        while let Ok(stale) = self.drain_rx.try_recv() {
+            if let DecoderMsg::Flush(ack_tx) = stale {
+                let _ = ack_tx.send(());
+            }
+        }
+        if let Some(jh) = self.worker_jh.take() {
+            let _ = jh.join();
+        }
     }
 
     #[allow(dead_code)]
@@ -956,8 +997,7 @@ impl InProcessVideoDecoder {
 
 impl Drop for InProcessVideoDecoder {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
-        self.nal_tx.take();
+        self.stop_and_join();
     }
 }
 

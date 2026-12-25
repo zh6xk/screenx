@@ -23,7 +23,8 @@ use crate::state::{
     DisplaySettings, FrameStore, OcrResult, Rotation, VideoFrame,
 };
 use crate::ui::panels::{
-    ActiveDrawer, DisplayDrawerContext, draw_display_drawer, draw_ocr_drawer,
+    ActiveDrawer, DisplayDrawerContext, SettingsAccordionState, draw_display_drawer,
+    draw_ocr_drawer,
 };
 use crate::ui::theme::{
     MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
@@ -111,6 +112,7 @@ pub struct ScreenXApp {
 
     // Window & Hover HUD state
     drawer: ActiveDrawer,
+    settings_accordion: SettingsAccordionState,
     effects_applied: bool,
     effects_dirty: bool,
     last_always_on_top: bool,
@@ -212,6 +214,7 @@ impl ScreenXApp {
             pip_mode: false,
             pip_window_positioned: false,
             drawer: ActiveDrawer::None,
+            settings_accordion: SettingsAccordionState::default(),
             effects_applied: false,
             effects_dirty: true,
             last_always_on_top,
@@ -1863,14 +1866,14 @@ impl ScreenXApp {
         ui.painter().rect_filled(
             bar_rect,
             CornerRadius::ZERO,
-            Color32::from_rgb(11, 13, 18),
+            Color32::from_rgb(10, 16, 28),
         );
         ui.painter().line_segment(
             [
                 Pos2::new(bar_rect.left(), bar_rect.bottom()),
                 Pos2::new(bar_rect.right(), bar_rect.bottom()),
             ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16)),
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 165, 250, 34)),
         );
 
         let mut right_controls_reserve = if self.recorder.is_some() { 314.0 } else { 284.0 };
@@ -1958,7 +1961,7 @@ impl ScreenXApp {
                             Pos2::new(sep_r.center().x, sep_r.top()),
                             Pos2::new(sep_r.center().x, sep_r.bottom()),
                         ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(147, 197, 253, 38)),
                     );
 
                     ui.spacing_mut().item_spacing.x = 3.0;
@@ -1983,7 +1986,7 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Sliders,
                         self.drawer == ActiveDrawer::Display,
-                        Color32::from_rgb(59, 130, 246),
+                        Color32::from_rgb(37, 140, 255),
                         None,
                     )
                     .on_hover_text(t.settings_tip);
@@ -2010,7 +2013,7 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Fullscreen,
                         self.is_fullscreen,
-                        Color32::from_rgb(59, 130, 246),
+                        Color32::from_rgb(37, 140, 255),
                         None,
                     )
                     .on_hover_text(t.fullscreen_tip)
@@ -2024,7 +2027,7 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Pip,
                         self.pip_mode,
-                        Color32::from_rgb(59, 130, 246),
+                        Color32::from_rgb(37, 140, 255),
                         None,
                     )
                     .on_hover_text(t.pip_tip)
@@ -2038,7 +2041,7 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Rotate,
                         self.settings.rotation != Rotation::Deg0,
-                        Color32::from_rgb(59, 130, 246),
+                        Color32::from_rgb(37, 140, 255),
                         None,
                     )
                     .on_hover_text(format!(
@@ -2107,7 +2110,7 @@ impl ScreenXApp {
                             ui,
                             UiIcon::Replay,
                             self.replay_saving,
-                            Color32::from_rgb(59, 130, 246),
+                            Color32::from_rgb(37, 140, 255),
                             Some(Color32::from_rgb(96, 165, 250)),
                         )
                         .on_hover_text(t.replay_save_tip)
@@ -2126,7 +2129,7 @@ impl ScreenXApp {
         ui.painter().rect_filled(
             bar_rect,
             CornerRadius::ZERO,
-            Color32::from_rgba_unmultiplied(11, 13, 18, 236),
+            Color32::from_rgba_unmultiplied(10, 16, 28, 236),
         );
         let drag_resp = ui.interact(
             Rect::from_min_max(
@@ -2162,7 +2165,7 @@ impl ScreenXApp {
                 if ui
                     .add(
                         egui::Button::new(semibold(t.exit_pip, 10.5, Color32::WHITE))
-                            .fill(Color32::from_rgb(46, 130, 255))
+                            .fill(Color32::from_rgb(37, 140, 255))
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(62.0, 20.0)),
@@ -2201,7 +2204,7 @@ impl ScreenXApp {
 
         if !use_native_stage {
             ui.painter()
-                .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(5, 7, 10));
+                .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(7, 11, 20));
         }
 
         if self.recorder.is_some() || self.rec_saving {
@@ -2220,7 +2223,7 @@ impl ScreenXApp {
                 ui.painter().rect_filled(
                     strip_rect,
                     CornerRadius::ZERO,
-                    Color32::from_rgb(17, 22, 32),
+                    Color32::from_rgb(18, 29, 50),
                 );
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -2573,7 +2576,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
             CornerRadius::same(12)
         };
         let outer_fill = if in_focus_stage {
-            Color32::from_rgb(5, 7, 10)
+            Color32::from_rgb(7, 11, 20)
         } else {
             palette.window_bg
         };
@@ -2723,6 +2726,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     ui,
                                     &palette,
                                     &mut self.settings,
+                                    &mut self.settings_accordion,
                                     &dctx,
                                 );
                                 if acts.effects_dirty {
@@ -2935,7 +2939,7 @@ fn bar_icon_btn(
         if idle_icon_tint.is_some() {
             Color32::from_rgba_unmultiplied(active_tint.r(), active_tint.g(), active_tint.b(), 44)
         } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
+            Color32::from_rgba_unmultiplied(96, 165, 250, 38)
         }
     } else {
         Color32::TRANSPARENT
@@ -3331,6 +3335,10 @@ mod tests {
                 audio_output_device: audio_devs[0].clone(),
                 ..Default::default()
             };
+            let mut accordion = SettingsAccordionState {
+                show_all: true,
+                ..Default::default()
+            };
             let palette = MacPalette::from_settings(&settings);
             let mut insp_outer = Rect::NOTHING;
             let mut stage_rect = Rect::NOTHING;
@@ -3340,7 +3348,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(
                             Frame::new()
-                                .fill(Color32::from_rgb(5, 7, 10))
+                                .fill(Color32::from_rgb(7, 11, 20))
                                 .inner_margin(Margin::ZERO),
                         )
                         .show(ui, |ui| {
@@ -3380,7 +3388,13 @@ mod tests {
                                         available_update: Some(&rel),
                                         show_close: true,
                                     };
-                                    let _ = draw_display_drawer(ui, &palette, &mut settings, &dctx);
+                                    let _ = draw_display_drawer(
+                                        ui,
+                                        &palette,
+                                        &mut settings,
+                                        &mut accordion,
+                                        &dctx,
+                                    );
                                 });
                             insp_outer = rp.response.rect;
                             let avail = ui.available_rect_before_wrap();
@@ -3408,6 +3422,52 @@ mod tests {
                 "[{lang:?}] stage overlaps inspector: stage={stage_rect:?}, insp={insp_outer:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_settings_accordion_single_open_and_show_all() {
+        use crate::ui::panels::SettingsSection;
+
+        let mut acc = SettingsAccordionState::default();
+        assert!(!acc.show_all);
+        assert!(acc.is_open(SettingsSection::Video));
+        assert!(!acc.is_open(SettingsSection::AudioRecording));
+        assert!(!acc.is_open(SettingsSection::Appearance));
+
+        // Opening Audio & Recording automatically closes Video
+        acc.toggle(SettingsSection::AudioRecording);
+        assert!(acc.is_open(SettingsSection::AudioRecording));
+        assert!(!acc.is_open(SettingsSection::Video));
+
+        // Clicking open section collapses it
+        acc.toggle(SettingsSection::AudioRecording);
+        assert!(!acc.is_open(SettingsSection::AudioRecording));
+
+        // Show All expands every section at once
+        acc.toggle_show_all();
+        assert!(acc.show_all);
+        for sec in [
+            SettingsSection::Devices,
+            SettingsSection::Video,
+            SettingsSection::AudioRecording,
+            SettingsSection::Appearance,
+            SettingsSection::System,
+        ] {
+            assert!(acc.is_open(sec));
+        }
+
+        // Clicking a section header while in Show All focuses only that section
+        acc.toggle(SettingsSection::System);
+        assert!(!acc.show_all);
+        assert!(acc.is_open(SettingsSection::System));
+        assert!(!acc.is_open(SettingsSection::Video));
+
+        // Toggling Show All on and off resets cleanly
+        acc.toggle_show_all();
+        assert!(acc.show_all);
+        acc.toggle_show_all();
+        assert!(!acc.show_all);
+        assert!(acc.is_open(SettingsSection::System));
     }
 
     #[test]

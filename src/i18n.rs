@@ -113,6 +113,8 @@ pub struct Strings {
 
     // Settings drawer
     pub settings_title: &'static str,
+    pub show_all_sections: &'static str,
+    pub single_section: &'static str,
     pub section_video: &'static str,
     pub render_engine: &'static str,
     pub vsync: &'static str,
@@ -263,6 +265,8 @@ static EN: Strings = Strings {
     ensure_unlocked: "Make sure your device is unlocked",
 
     settings_title: "Settings",
+    show_all_sections: "Show All",
+    single_section: "Single",
     section_video: "VIDEO",
     render_engine: "Render Engine",
     vsync: "VSync",
@@ -410,6 +414,8 @@ static ID: Strings = Strings {
     ensure_unlocked: "Pastikan layar perangkat tidak terkunci",
 
     settings_title: "Pengaturan",
+    show_all_sections: "Semua",
+    single_section: "Satu",
     section_video: "VIDEO",
     render_engine: "Render Engine",
     vsync: "VSync",
@@ -557,6 +563,8 @@ static ES: Strings = Strings {
     ensure_unlocked: "Asegúrate de que el dispositivo esté desbloqueado",
 
     settings_title: "Ajustes",
+    show_all_sections: "Ver todo",
+    single_section: "Uno",
     section_video: "VIDEO",
     render_engine: "Motor Render",
     vsync: "VSync",
@@ -704,6 +712,8 @@ static FR: Strings = Strings {
     ensure_unlocked: "Assurez-vous que l'appareil est déverrouillé",
 
     settings_title: "Paramètres",
+    show_all_sections: "Tout voir",
+    single_section: "Un seul",
     section_video: "VIDÉO",
     render_engine: "Moteur Rendu",
     vsync: "VSync",
@@ -851,6 +861,8 @@ static DE: Strings = Strings {
     ensure_unlocked: "Stelle sicher, dass das Gerät entsperrt ist",
 
     settings_title: "Einstellungen",
+    show_all_sections: "Alle",
+    single_section: "Einzeln",
     section_video: "VIDEO",
     render_engine: "Render-Engine",
     vsync: "VSync",
@@ -998,6 +1010,8 @@ static PT: Strings = Strings {
     ensure_unlocked: "Certifique-se de que o dispositivo esteja desbloqueado",
 
     settings_title: "Configurações",
+    show_all_sections: "Ver tudo",
+    single_section: "Único",
     section_video: "VÍDEO",
     render_engine: "Motor Render",
     vsync: "VSync",
@@ -1145,6 +1159,8 @@ static VI: Strings = Strings {
     ensure_unlocked: "Đảm bảo thiết bị của bạn đã mở khóa",
 
     settings_title: "Cài đặt",
+    show_all_sections: "Hiện tất cả",
+    single_section: "Một mục",
     section_video: "VIDEO",
     render_engine: "Trình kết xuất",
     vsync: "VSync",

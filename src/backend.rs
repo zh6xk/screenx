@@ -9,7 +9,6 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tracing::{info, warn};
 
-use crate::airplay::run_airplay_receiver;
 use crate::audio::AudioPlayer;
 use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
@@ -89,17 +88,13 @@ pub fn install_panic_hook() {
     });
 }
 
-/// Spawns the async background orchestrator for Pure USB Dock Connector mirroring,
-/// automatic zero-reboot Apple Composite Parent driver setup, and Wi-Fi AirPlay fallback.
-#[allow(clippy::too_many_arguments)]
+/// Spawns the async background orchestrator for Pure USB Dock Connector mirroring
+/// and automatic zero-reboot Apple Composite Parent driver setup (wired USB only).
 pub fn start_backend(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
-    initial_airplay_name: String,
-    airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
     initial_usb_fast_charge: bool,
-    initial_prefer_low_latency_420: bool,
     pinned_udid: Option<String>,
 ) -> BackendChannels {
     install_panic_hook();
@@ -132,11 +127,8 @@ pub fn start_backend(
             rt.block_on(backend_loop(
                 frames,
                 audio,
-                initial_airplay_name,
-                airplay_enabled,
                 initial_dock_auto_trim_bars,
                 initial_usb_fast_charge,
-                initial_prefer_low_latency_420,
                 pinned_udid,
                 cmd_rx,
                 event_tx,
@@ -155,7 +147,6 @@ fn spawn_usb_dock_worker(
     device_name: String,
     dock_auto_trim_bars: bool,
     usb_fast_charge: bool,
-    prefer_low_latency_420: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     input_rx: Receiver<InputCommand>,
@@ -173,7 +164,6 @@ fn spawn_usb_dock_worker(
                 device_name,
                 dock_auto_trim_bars,
                 usb_fast_charge,
-                prefer_low_latency_420,
                 Arc::clone(&frames),
                 Arc::clone(&audio),
                 event_tx.clone(),
@@ -254,21 +244,18 @@ async fn run_driver_install_flow(
     frames.request_repaint();
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn backend_loop(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
-    initial_airplay_name: String,
-    airplay_enabled: bool,
     initial_dock_auto_trim_bars: bool,
     initial_usb_fast_charge: bool,
-    initial_prefer_low_latency_420: bool,
     pinned_udid: Option<String>,
     mut cmd_rx: UnboundedReceiver<BackendCommand>,
     event_tx: Sender<BackendEvent>,
 ) {
     let usb_session_busy = Arc::new(AtomicBool::new(false));
     let driver_install_busy = Arc::new(AtomicBool::new(false));
+    let driver_rescan_boost = Arc::new(AtomicBool::new(false));
     let backend_exiting = Arc::new(AtomicBool::new(false));
     let usb_fast_charge_flag = Arc::new(AtomicBool::new(initial_usb_fast_charge));
     let known_names: Arc<parking_lot::Mutex<HashMap<String, String>>> =
@@ -280,6 +267,7 @@ async fn backend_loop(
     let poll_frames = Arc::clone(&frames);
     let poll_busy = Arc::clone(&usb_session_busy);
     let poll_drv_busy = Arc::clone(&driver_install_busy);
+    let poll_rescan_boost = Arc::clone(&driver_rescan_boost);
     let poll_exit = Arc::clone(&backend_exiting);
     let poll_fast_charge = Arc::clone(&usb_fast_charge_flag);
     let poll_names = Arc::clone(&known_names);
@@ -291,8 +279,13 @@ async fn backend_loop(
         let mut last_sig: Vec<(String, bool)> = Vec::new();
         let mut first_scan = true;
         let mut busy_tick: u32 = 0;
+        let mut fast_rescan_until: Option<tokio::time::Instant> = None;
 
         while !poll_exit.load(Ordering::Acquire) {
+            if poll_rescan_boost.swap(false, Ordering::AcqRel) {
+                last_sig.clear();
+                fast_rescan_until = Some(tokio::time::Instant::now() + Duration::from_secs(12));
+            }
             if !poll_busy.load(Ordering::Relaxed) && !poll_drv_busy.load(Ordering::Relaxed) {
                 busy_tick = 0;
                 let parents = tokio::task::spawn_blocking(scan_apple_composite_parents)
@@ -304,7 +297,7 @@ async fn backend_loop(
                 attempted_driver_pids.retain(|pid| present_pids.contains(pid));
 
                 // Automatically install exact libusb-win32 Composite Parent driver for ANY new
-                // Apple device (e.g. iPad or new iPhone) without reboot!
+                // Apple device (e.g. iPad or new iPhone) without reboot or unplug/replug!
                 // Secondary `--device` multi-device windows skip auto-install to avoid UAC races.
                 if poll_pinned.is_none()
                     && let Some(pending) = parents
@@ -327,9 +320,10 @@ async fn backend_loop(
                         Arc::clone(&poll_frames),
                     )
                     .await;
-                    // Force immediate UI refresh on next iteration
+                    // Force immediate rapid rescan so newly enumerated libusb0 device connects live
                     last_sig.clear();
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    fast_rescan_until = Some(tokio::time::Instant::now() + Duration::from_secs(12));
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                     continue;
                 }
 
@@ -337,6 +331,10 @@ async fn backend_loop(
                 let mut devices = tokio::task::spawn_blocking(discover_dock_usb_devices_fallback)
                     .await
                     .unwrap_or_default();
+                let has_ready_usb = !devices.is_empty();
+                if has_ready_usb {
+                    fast_rescan_until = None;
+                }
 
                 // Append any Apple devices still waiting for driver install (e.g. if user canceled UAC)
                 for p in &parents {
@@ -465,27 +463,22 @@ async fn backend_loop(
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let poll_delay = if fast_rescan_until
+                .is_some_and(|until| tokio::time::Instant::now() < until)
+            {
+                Duration::from_millis(300)
+            } else {
+                fast_rescan_until = None;
+                Duration::from_millis(1500)
+            };
+            tokio::time::sleep(poll_delay).await;
         }
     });
-
-    // 2. Background Wi-Fi AirPlay receiver (optional fallback when no USB cable is plugged)
-    let mut airplay_stop = Arc::new(AtomicBool::new(false));
-    if airplay_enabled {
-        spawn_airplay(
-            initial_airplay_name,
-            Arc::clone(&frames),
-            Arc::clone(&audio),
-            event_tx.clone(),
-            Arc::clone(&airplay_stop),
-        );
-    }
 
     let mut active_stop: Option<Arc<AtomicBool>> = None;
     let mut active_input_tx: Option<Sender<InputCommand>> = None;
     let mut active_usb_join: Option<std::thread::JoinHandle<()>> = None;
     let mut dock_auto_trim_bars: bool = initial_dock_auto_trim_bars;
-    let mut prefer_low_latency_420: bool = initial_prefer_low_latency_420;
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -513,7 +506,6 @@ async fn backend_loop(
                     dev_name,
                     dock_auto_trim_bars,
                     usb_fast_charge_flag.load(Ordering::Relaxed),
-                    prefer_low_latency_420,
                     Arc::clone(&frames),
                     Arc::clone(&audio),
                     in_rx,
@@ -524,10 +516,12 @@ async fn backend_loop(
             }
             BackendCommand::InstallUsbDriver { pid, device_name } => {
                 let drv_busy = Arc::clone(&driver_install_busy);
+                let boost = Arc::clone(&driver_rescan_boost);
                 let ev_tx = event_tx.clone();
                 let fr = Arc::clone(&frames);
                 tokio::spawn(async move {
                     run_driver_install_flow(pid, device_name, drv_busy, ev_tx, fr).await;
+                    boost.store(true, Ordering::Release);
                 });
             }
             BackendCommand::SetAutoTrimBars(enabled) => {
@@ -551,9 +545,6 @@ async fn backend_loop(
                     });
                 }
             }
-            BackendCommand::SetPreferLowLatency420(enabled) => {
-                prefer_low_latency_420 = enabled;
-            }
             BackendCommand::Disconnect => {
                 stop_active(
                     &mut active_stop,
@@ -567,27 +558,12 @@ async fn backend_loop(
                 let _ = event_tx.send(BackendEvent::Disconnected);
                 frames.request_repaint();
             }
-            BackendCommand::RestartAirPlay(new_name) => {
-                airplay_stop.store(true, Ordering::Relaxed);
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                airplay_stop = Arc::new(AtomicBool::new(false));
-                if !new_name.trim().is_empty() {
-                    spawn_airplay(
-                        new_name,
-                        Arc::clone(&frames),
-                        Arc::clone(&audio),
-                        event_tx.clone(),
-                        Arc::clone(&airplay_stop),
-                    );
-                }
-            }
         }
     }
 
     // Channel closed (app is exiting): signal all background tasks to stop cleanly under a tight bound!
     backend_exiting.store(true, Ordering::Release);
     scanner_task.abort();
-    airplay_stop.store(true, Ordering::Release);
     stop_active_bounded(
         &mut active_stop,
         &mut active_input_tx,
@@ -598,18 +574,6 @@ async fn backend_loop(
     )
     .await;
     audio.flush();
-}
-
-fn spawn_airplay(
-    name: String,
-    frames: Arc<FrameStore>,
-    audio: Arc<AudioPlayer>,
-    event_tx: Sender<BackendEvent>,
-    stop: Arc<AtomicBool>,
-) {
-    tokio::spawn(async move {
-        run_airplay_receiver(name, frames, audio, event_tx, stop).await;
-    });
 }
 
 async fn stop_active(
@@ -705,11 +669,8 @@ mod tests {
         rt.block_on(backend_loop(
             frames,
             audio,
-            "ScreenX-Test".into(),
-            false,
             true,
             true,
-            false,
             None,
             cmd_rx,
             event_tx,

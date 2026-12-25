@@ -418,8 +418,6 @@ struct AutoRotationState {
     cvo_seen: bool,
 }
 
-type WakeSignal = Arc<(Mutex<u64>, Condvar)>;
-
 /// Shared latest-frame slot so the dedicated Direct3D 9 / OpenGL render engine always presents
 /// the freshest YUV frame at hardware VSync with zero CPU RGBA conversion and zero queueing lag.
 pub struct FrameStore {
@@ -429,14 +427,15 @@ pub struct FrameStore {
     smooth_vsync_enabled: AtomicBool,
     image_pool: Mutex<Vec<egui::ColorImage>>,
     yuv_pool: Arc<Mutex<Vec<Vec<u8>>>>,
-    render_wake: WakeSignal,
+    render_wake: Arc<(Mutex<u64>, Condvar)>,
     native_stage_active: AtomicBool,
     hw_decoder_mode: AtomicU8,
     color_space_mode: AtomicU8,
     stats: Mutex<StreamStats>,
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
-    vcam_wake: Mutex<Option<WakeSignal>>,
+    #[allow(clippy::type_complexity)]
+    vcam_wake: Mutex<Option<Arc<(Mutex<u64>, Condvar)>>>,
     recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
     recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
     replay_buffer: Arc<crate::recorder::ReplayBuffer>,
@@ -694,9 +693,9 @@ impl FrameStore {
         if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
             let now_qpc = qpc_now_ticks();
             let mut q = self.yuv_pacing_queue.lock();
-            // 3-slot micro-jitter pacing buffer: prevents frame overwrites while `screenx-video-stage`
-            // sleeps until hardware VBlank and activates `remaining_in_queue >= 2` catch-up servo.
-            while q.len() >= 3 {
+            // Hard cap at 1 frame: pins at most ONE ~9.8 MB 4:4:4 AVFrame (shared with latest_yuv)
+            // while preserving exact DWM VBlank locking with minimum latency & minimum RAM!
+            while !q.is_empty() {
                 q.pop_front();
             }
             q.push_back((Arc::clone(&arc_yuv), now_qpc));
@@ -738,10 +737,9 @@ impl FrameStore {
         // Keep `egui` UI thread near 0% CPU when native D3D11/D3D9/OpenGL stage is active:
         // only wake `egui` on frame #1-2 (to dismiss loading state) or every 60 frames (~1 Hz HUD stats refresh).
         if (!self.is_native_stage_active() || count <= 2 || count.is_multiple_of(60))
-            && let Some(cb) = self.repaint_cb.lock().as_ref()
-        {
-            cb();
-        }
+            && let Some(cb) = self.repaint_cb.lock().as_ref() {
+                cb();
+            }
     }
 
     pub fn push_frame(&self, frame: VideoFrame, codec: &str, transport: &str) {
@@ -1181,8 +1179,8 @@ impl VideoColorSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum VSyncMode {
     /// Hardware VBlank Clock (`DwmGetCompositionTimingInfo`) + Adaptive PLL micro-jitter pacer
-    /// and Triple-Buffered Flip Model `Present(1)` for silk-smooth cadence (exact `2-3-2-3` on 144Hz,
-    /// `1-1-1-1` on 60Hz, `2-2-2-2` on 120Hz).
+    /// + Triple-Buffered Flip Model `Present(1)` for silk-smooth cadence (exact 2-3-2-3 on 144Hz,
+    ///   1-1-1-1 on 60Hz, 2-2-2-2 on 120Hz).
     #[default]
     NativeSmooth,
     /// Immediate latest-frame presentation synced directly to hardware VSync (`Present(1)`).
@@ -1221,7 +1219,9 @@ pub struct DisplaySettings {
     pub rotation: Rotation,
     pub audio_muted: bool,
     pub audio_volume: f32,
+    #[serde(default)]
     pub airplay_name: String,
+    #[serde(default)]
     pub airplay_enabled: bool,
     #[serde(default = "default_true")]
     pub dock_auto_trim_bars: bool,
@@ -1266,8 +1266,6 @@ pub struct DisplaySettings {
     #[serde(default)]
     pub show_stream_info: bool,
     #[serde(default)]
-    pub prefer_low_latency_420: bool,
-    #[serde(default)]
     pub language: crate::i18n::AppLanguage,
 }
 
@@ -1282,7 +1280,7 @@ impl Default for DisplaySettings {
             audio_muted: false,
             audio_volume: 0.90,
             airplay_name: "ScreenX".to_string(),
-            airplay_enabled: true,
+            airplay_enabled: false,
             dock_auto_trim_bars: true,
             usb_fast_charge: true,
             record_mic_mode: RecordMicMode::PhoneOnly,
@@ -1304,7 +1302,6 @@ impl Default for DisplaySettings {
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
             show_stream_info: false,
-            prefer_low_latency_420: false,
             language: crate::i18n::AppLanguage::English,
         }
     }
@@ -1389,11 +1386,6 @@ pub enum BackendEvent {
         transport: ConnectionTransport,
     },
     Disconnected,
-    AirPlayReady {
-        service_name: String,
-        local_ip: String,
-        port: u16,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -1402,9 +1394,7 @@ pub enum BackendCommand {
     InstallUsbDriver { pid: u16, device_name: String },
     SetAutoTrimBars(bool),
     SetFastCharge(bool),
-    SetPreferLowLatency420(bool),
     Disconnect,
-    RestartAirPlay(String),
 }
 
 pub struct BackendChannels {
@@ -1442,58 +1432,5 @@ mod tests {
         assert!(!s.minimize_to_tray);
         assert!(s.auto_popup_on_usb);
         assert!(s.auto_check_updates);
-        assert!(!s.prefer_low_latency_420);
-    }
-
-    #[test]
-    fn test_yuv_pacing_queue_buffers_up_to_3_frames_without_overwriting_first() {
-        let store = FrameStore::new();
-        let make_frame = |seq: u64| {
-            YuvVideoFrame::from_packed(
-                4,
-                4,
-                YuvChromaLayout::I420,
-                true,
-                vec![seq as u8; YuvChromaLayout::I420.total_bytes(4, 4)],
-                seq,
-                None,
-            )
-        };
-
-        // NativeSmooth mode (default): pushing 3 frames preserves frame #1, #2, #3 in FIFO order.
-        store.set_smooth_vsync_enabled(true);
-        store.push_yuv_frame(make_frame(1), "H.264", "USB");
-        store.push_yuv_frame(make_frame(2), "H.264", "USB");
-        store.push_yuv_frame(make_frame(3), "H.264", "USB");
-        assert_eq!(store.paced_yuv_len(), 3);
-
-        let (f1, _, rem1) = store.pop_paced_yuv().expect("frame 1");
-        assert_eq!(f1.seq, 1);
-        assert_eq!(rem1, 2); // Enables NativeVSyncPacer `remaining_in_queue >= 2` catch-up servo
-
-        let (f2, _, rem2) = store.pop_paced_yuv().expect("frame 2");
-        assert_eq!(f2.seq, 2);
-        assert_eq!(rem2, 1);
-
-        let (f3, _, rem3) = store.pop_paced_yuv().expect("frame 3");
-        assert_eq!(f3.seq, 3);
-        assert_eq!(rem3, 0);
-        assert!(store.pop_paced_yuv().is_none());
-
-        // Pushing 4 frames caps queue at 3 by evicting only the oldest (#10), keeping #11..#13.
-        for seq in 10..=13 {
-            store.push_yuv_frame(make_frame(seq), "H.264", "USB");
-        }
-        assert_eq!(store.paced_yuv_len(), 3);
-        assert_eq!(store.pop_paced_yuv().unwrap().0.seq, 11);
-        assert_eq!(store.pop_paced_yuv().unwrap().0.seq, 12);
-        assert_eq!(store.pop_paced_yuv().unwrap().0.seq, 13);
-
-        // LowLatency / Off mode (`smooth_vsync_enabled = false`): bypasses pacing queue cleanly.
-        store.set_smooth_vsync_enabled(false);
-        store.push_yuv_frame(make_frame(20), "H.264", "USB");
-        store.push_yuv_frame(make_frame(21), "H.264", "USB");
-        assert_eq!(store.paced_yuv_len(), 0);
-        assert_eq!(store.latest_yuv().expect("mailbox latest").seq, 21);
     }
 }

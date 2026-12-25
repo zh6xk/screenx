@@ -45,7 +45,7 @@ pub mod tokens {
         pub const SIDEBAR_W: f32 = 238.0;
         pub const SIDEBAR_RAIL_W: f32 = 74.0;
         pub const TOPBAR_H: f32 = 38.0;
-        pub const INSPECTOR_W: f32 = 292.0;
+        pub const INSPECTOR_W: f32 = 312.0;
         pub const DOCK_H: f32 = 44.0;
         pub const DOCK_CLEARANCE: f32 = 66.0;
     }
@@ -1069,8 +1069,9 @@ pub fn section_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let pad = tokens::space::MD;
-    let outer_w = ui.available_width();
-    let inner_w = (outer_w - pad * 2.0).max(60.0);
+    let outer_w = ui.available_width().max(80.0);
+    // Reserve padding on both sides plus 1px left/right border stroke so cards never overflow parents.
+    let inner_w = (outer_w - pad * 2.0 - 2.0).max(40.0);
     Frame::new()
         .fill(palette.card_bg)
         .stroke(Stroke::new(1.0, palette.border))
@@ -1078,17 +1079,23 @@ pub fn section_card(
         .corner_radius(CornerRadius::same(tokens::radius::CARD))
         .inner_margin(Margin::same(pad as i8))
         .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.allocate_ui_with_layout(
                 Vec2::new(inner_w, 0.0),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(inner_w);
+                    ui.set_max_width(inner_w);
                     if let Some(heading) = title {
-                        ui.label(semibold(
-                            heading,
-                            tokens::text::MICRO,
-                            palette.text_muted,
-                        ));
+                        ui.add(
+                            egui::Label::new(semibold(
+                                heading,
+                                tokens::text::MICRO,
+                                palette.text_muted,
+                            ))
+                            .truncate(),
+                        );
                         ui.add_space(tokens::space::SM);
                     }
                     add_contents(ui);
@@ -1106,18 +1113,33 @@ pub fn drawer_header(
     show_close: bool,
     on_close: &mut bool,
 ) {
+    let total_w = ui.available_width().max(60.0);
+    let close_reserve = if show_close { 32.0 } else { 0.0 };
+    let text_w = (total_w - close_reserve).max(40.0);
     ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(semibold(title, tokens::text::TITLE, palette.text_primary));
-            if !subtitle.is_empty() {
-                ui.label(
-                    RichText::new(subtitle)
-                        .size(tokens::text::CAPTION)
-                        .color(palette.text_secondary),
+        ui.set_max_width(total_w);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_max_width(text_w);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.add(
+                    egui::Label::new(semibold(title, tokens::text::TITLE, palette.text_primary))
+                        .truncate(),
                 );
-            }
-        });
+                if !subtitle.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(subtitle)
+                                .size(tokens::text::CAPTION)
+                                .color(palette.text_secondary),
+                        )
+                        .truncate(),
+                    );
+                }
+            },
+        );
         if show_close {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close_btn = ui
@@ -1160,12 +1182,13 @@ pub fn segment_button(
             palette.text_secondary,
         )
     };
-    ui.add(
+    ui.add_sized(
+        Vec2::new(min_w.max(24.0), 26.0),
         egui::Button::new(semibold(label, tokens::text::CAPTION, text_col))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(tokens::radius::MD))
-            .min_size(Vec2::new(min_w, 26.0)),
+            .truncate(),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }

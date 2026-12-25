@@ -21,8 +21,7 @@ plist = "1.10"
 # iOS USB communication (only active Pure Dock Connector & pairing modules)
 idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "pair", "heartbeat", "syslog_relay", "remote_pairing", "springboardservices"] }
 
-# AirPlay mDNS announcement & crypto
-mdns-sd = "0.23"
+# Wired USB APValeria crypto (zero Wi-Fi / mDNS broadcasting)
 ring = "0.17"
 aes = "0.8"
 cbc = "0.1"

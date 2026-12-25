@@ -128,11 +128,8 @@ fn main() -> anyhow::Result<()> {
     let backend = backend::start_backend(
         Arc::clone(&frames),
         Arc::clone(&audio),
-        settings.airplay_name.clone(),
-        settings.airplay_enabled && !is_secondary,
         settings.dock_auto_trim_bars,
         settings.usb_fast_charge,
-        settings.prefer_low_latency_420,
         pinned_udid.clone(),
     );
 

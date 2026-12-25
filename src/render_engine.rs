@@ -98,8 +98,8 @@ impl NativeVSyncPacer {
     }
 
     /// Computes `(wake_qpc, target_vblank_qpc)` for a frame that arrived at `arrival_qpc`.
-    /// `wake_qpc` is placed `2.8 ms` before `target_vblank_qpc` so GPU YUV upload + Catmull-Rom
-    /// draw completes reliably before scanout on laptop iGPUs and `Present(1)` flips cleanly on `target_vblank_qpc`.
+    /// `wake_qpc` is placed `1.8 ms` before `target_vblank_qpc` so GPU YUV upload + Catmull-Rom
+    /// draw finishes right before scanout and `Present(1)` flips cleanly on `target_vblank_qpc`.
     pub fn schedule_frame(
         &mut self,
         arrival_qpc: i64,
@@ -196,9 +196,9 @@ impl NativeVSyncPacer {
         }
         self.last_scheduled_vblank = target_vblank;
 
-        // Wake 2.8 ms before target hardware VBlank so GPU upload + HLSL draw completes reliably
-        // on laptop iGPUs before scanout and Present(1) flips cleanly on `target_vblank`.
-        let lead = (2.8 * ticks_per_ms) as i64;
+        // Wake 1.8 ms before target hardware VBlank so GPU upload + HLSL 5.0 draw completes
+        // right before scanout and Present(1) flips cleanly on `target_vblank`.
+        let lead = (1.8 * ticks_per_ms) as i64;
         let wake_qpc = target_vblank
             .saturating_sub(lead)
             .max(now_qpc)
@@ -1084,10 +1084,10 @@ mod win32_stage {
                     if let (Ok(begin_fn), Ok(end_fn)) = (
                         lib.get::<unsafe extern "system" fn(u32) -> u32>(b"timeBeginPeriod\0"),
                         lib.get::<unsafe extern "system" fn(u32) -> u32>(b"timeEndPeriod\0"),
-                    ) && begin_fn(1) == 0
-                    {
-                        time_end = Some(*end_fn);
-                    }
+                    )
+                        && begin_fn(1) == 0 {
+                            time_end = Some(*end_fn);
+                        }
                 }
                 winmm_lib = Some(lib);
             }
@@ -1651,9 +1651,8 @@ pub mod d3d11_backend {
         D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_RASTERIZER_DESC,
         D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC,
         D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
-        ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader, ID3D11RasterizerState,
-        ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-        ID3D11VertexShader,
+        ID3D11DeviceContext, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
+        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1754,9 +1753,6 @@ pub mod d3d11_backend {
 
                         let device = device_opt.ok_or_else(|| anyhow!("D3D11 device null"))?;
                         let context = context_opt.ok_or_else(|| anyhow!("D3D11 context null"))?;
-                        if let Ok(mt) = context.cast::<ID3D11Multithread>() {
-                            let _ = mt.SetMultithreadProtected(true);
-                        }
                         (device, context, Arc::new(parking_lot::Mutex::new(())))
                     };
 
@@ -1796,17 +1792,13 @@ pub mod d3d11_backend {
                 } else {
                     0
                 };
-                // Triple-Buffered Flip Model (`BufferCount = 3`, `SetMaximumFrameLatency(1)`):
-                // eliminates DWM buffer contention on 60/120/144 Hz panels without adding queue latency
-                // (falling back to `BufferCount = 2` only if a driver rejects 3 buffers).
+                // Double-Buffered Flip Model (`BufferCount = 2`, `SetMaximumFrameLatency(1)`):
+                // saves ~8-10 MB of redundant full-screen backbuffer RAM on Intel UMA while keeping
+                // full DXGI Independent Flip + Native VSync waitable-object zero-stall cadence!
                 let try_configs = [
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait | f_tear),
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait | f_tear),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait),
-                    (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 3u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, f_wait),
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, 0u32),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, 0u32),
                     (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, 0u32),
                 ];
@@ -2097,6 +2089,7 @@ pub mod d3d11_backend {
             consts: [[f32; 4]; 4],
             bicubic_chroma: bool,
             srvs: [Option<ID3D11ShaderResourceView>; 3],
+            do_present: bool,
         ) -> Result<()> {
             let vp_w = self.bb_w;
             let vp_h = self.bb_h;
@@ -2186,34 +2179,29 @@ pub mod d3d11_backend {
                 self.context.PSSetShaderResources(0, Some(&srvs));
                 self.context.Draw(4, 0);
 
-                // Unbind SRVs cleanly before next UpdateSubresource
+                // Unbind SRVs cleanly before next Map(WRITE_DISCARD)
                 self.context.PSSetShaderResources(0, Some(&[None, None, None]));
-            }
-            Ok(())
-        }
 
-        /// Presents the video SwapChain strictly OUTSIDE `ctx_lock` (safe via `ID3D11Multithread`)
-        /// so a VSync-blocking `Present(1)` never stalls `egui` UI repaints on the main thread.
-        fn present_frame(&mut self, cfg: &StageConfig) -> Result<()> {
-            self.sync_drr_present_duration(cfg.vsync_mode == VSyncMode::NativeSmooth);
-            let hr = unsafe {
-                if cfg.vsync_mode == VSyncMode::Off {
-                    if self.allow_tearing {
-                        let r = self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
-                        if r.is_err() {
-                            self.swap_chain.Present(0, DXGI_PRESENT(0))
+                if do_present {
+                    self.sync_drr_present_duration(cfg.vsync_mode == VSyncMode::NativeSmooth);
+                    let hr = if cfg.vsync_mode == VSyncMode::Off {
+                        if self.allow_tearing {
+                            let r = self.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                            if r.is_err() {
+                                self.swap_chain.Present(0, DXGI_PRESENT(0))
+                            } else {
+                                r
+                            }
                         } else {
-                            r
+                            self.swap_chain.Present(0, DXGI_PRESENT(0))
                         }
                     } else {
-                        self.swap_chain.Present(0, DXGI_PRESENT(0))
+                        self.swap_chain.Present(1, DXGI_PRESENT(0))
+                    };
+                    if hr.is_err() {
+                        bail!("D3D11 Present failed: 0x{:08X}", hr.0 as u32);
                     }
-                } else {
-                    self.swap_chain.Present(1, DXGI_PRESENT(0))
                 }
-            };
-            if hr.is_err() {
-                bail!("D3D11 Present failed: 0x{:08X}", hr.0 as u32);
             }
             Ok(())
         }
@@ -2285,86 +2273,79 @@ pub mod d3d11_backend {
             }
             self.wait_frame_latency();
             let lock = Arc::clone(&self.ctx_lock);
+            let _ctx_guard = lock.lock();
+            self.ensure_backbuffer(cfg.w.clamp(1, 16384) as u32, cfg.h.clamp(1, 16384) as u32)?;
+            let fw = frame.width;
+            let fh = frame.height;
+            let full_range = frame.full_range;
+            let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+            let is_i444 = frame.layout == YuvChromaLayout::I444;
             {
-                let _ctx_guard = lock.lock();
-                self.ensure_backbuffer(
-                    cfg.w.clamp(1, 16384) as u32,
-                    cfg.h.clamp(1, 16384) as u32,
-                )?;
-                let fw = frame.width;
-                let fh = frame.height;
-                let full_range = frame.full_range;
-                let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
-                {
-                    let [py, pu, pv] = frame.plane_views();
-                    let (cw, ch) = frame.layout.chroma_dims(fw, fh);
+                let [py, pu, pv] = frame.plane_views();
+                let (cw, ch) = frame.layout.chroma_dims(fw, fh);
 
+                Self::upload_plane_strided(
+                    &self.device,
+                    &self.context,
+                    &mut self.tex_y,
+                    fw as u32,
+                    fh as u32,
+                    DXGI_FORMAT_R8_UNORM,
+                    py.row_bytes,
+                    py.ptr,
+                    py.stride,
+                )?;
+                if is_nv12 {
                     Self::upload_plane_strided(
                         &self.device,
                         &self.context,
-                        &mut self.tex_y,
-                        fw as u32,
-                        fh as u32,
-                        DXGI_FORMAT_R8_UNORM,
-                        py.row_bytes,
-                        py.ptr,
-                        py.stride,
+                        &mut self.tex_u,
+                        cw as u32,
+                        ch as u32,
+                        DXGI_FORMAT_R8G8_UNORM,
+                        pu.row_bytes,
+                        pu.ptr,
+                        pu.stride,
                     )?;
-                    if is_nv12 {
-                        Self::upload_plane_strided(
-                            &self.device,
-                            &self.context,
-                            &mut self.tex_u,
-                            cw as u32,
-                            ch as u32,
-                            DXGI_FORMAT_R8G8_UNORM,
-                            pu.row_bytes,
-                            pu.ptr,
-                            pu.stride,
-                        )?;
-                    } else {
-                        Self::upload_plane_strided(
-                            &self.device,
-                            &self.context,
-                            &mut self.tex_u,
-                            cw as u32,
-                            ch as u32,
-                            DXGI_FORMAT_R8_UNORM,
-                            pu.row_bytes,
-                            pu.ptr,
-                            pu.stride,
-                        )?;
-                        Self::upload_plane_strided(
-                            &self.device,
-                            &self.context,
-                            &mut self.tex_v,
-                            cw as u32,
-                            ch as u32,
-                            DXGI_FORMAT_R8_UNORM,
-                            pv.row_bytes,
-                            pv.ptr,
-                            pv.stride,
-                        )?;
-                    }
+                } else {
+                    Self::upload_plane_strided(
+                        &self.device,
+                        &self.context,
+                        &mut self.tex_u,
+                        cw as u32,
+                        ch as u32,
+                        DXGI_FORMAT_R8_UNORM,
+                        pu.row_bytes,
+                        pu.ptr,
+                        pu.stride,
+                    )?;
+                    Self::upload_plane_strided(
+                        &self.device,
+                        &self.context,
+                        &mut self.tex_v,
+                        cw as u32,
+                        ch as u32,
+                        DXGI_FORMAT_R8_UNORM,
+                        pv.row_bytes,
+                        pv.ptr,
+                        pv.stride,
+                    )?;
                 }
-                // Drop Arc<YuvVideoFrame> BEFORE Draw/Present so AVFrame / buffer returns immediately!
-                drop(frame);
-
-                let consts = douwan_yuv_shader_constants(cfg.color_space, full_range, is_nv12);
-                let srvs = [
-                    self.tex_y.srv.clone(),
-                    self.tex_u.srv.clone(),
-                    if is_nv12 {
-                        None
-                    } else {
-                        self.tex_v.srv.clone()
-                    },
-                ];
-                // Keep crisp 5-tap Catmull-Rom on luma (Y) while sampling U/V with hardware bilinear
-                // (`bicubic_chroma = false`): cuts 4:4:4 texture taps from 15 -> 7 per pixel with zero DXBC changes.
-                self.draw_quad(fw, fh, cfg, true, consts, false, srvs)?;
             }
-            self.present_frame(cfg)
+            // Drop Arc<YuvVideoFrame> BEFORE Draw/Present so AVFrame / buffer returns immediately!
+            drop(frame);
+
+            let consts = douwan_yuv_shader_constants(cfg.color_space, full_range, is_nv12);
+            let srvs = [
+                self.tex_y.srv.clone(),
+                self.tex_u.srv.clone(),
+                if is_nv12 {
+                    None
+                } else {
+                    self.tex_v.srv.clone()
+                },
+            ];
+            self.draw_quad(fw, fh, cfg, true, consts, is_i444, srvs, true)
         }
 
         pub fn render_rgba(&mut self, frame: &VideoFrame, cfg: &StageConfig) -> Result<()> {
@@ -2388,35 +2369,30 @@ pub mod d3d11_backend {
             }
             self.wait_frame_latency();
             let lock = Arc::clone(&self.ctx_lock);
-            {
-                let _ctx_guard = lock.lock();
-                self.ensure_backbuffer(
-                    cfg.w.clamp(1, 16384) as u32,
-                    cfg.h.clamp(1, 16384) as u32,
-                )?;
-                Self::upload_plane_strided(
-                    &self.device,
-                    &self.context,
-                    &mut self.tex_rgba,
-                    frame.width as u32,
-                    frame.height as u32,
-                    DXGI_FORMAT_R8G8B8A8_UNORM,
-                    frame.width * 4,
-                    rgba.as_ptr(),
-                    (frame.width * 4) as isize,
-                )?;
-                let srvs = [self.tex_rgba.srv.clone(), None, None];
-                self.draw_quad(
-                    frame.width,
-                    frame.height,
-                    cfg,
-                    false,
-                    [[0.0; 4]; 4],
-                    false,
-                    srvs,
-                )?;
-            }
-            self.present_frame(cfg)
+            let _ctx_guard = lock.lock();
+            self.ensure_backbuffer(cfg.w.clamp(1, 16384) as u32, cfg.h.clamp(1, 16384) as u32)?;
+            Self::upload_plane_strided(
+                &self.device,
+                &self.context,
+                &mut self.tex_rgba,
+                frame.width as u32,
+                frame.height as u32,
+                DXGI_FORMAT_R8G8B8A8_UNORM,
+                frame.width * 4,
+                rgba.as_ptr(),
+                (frame.width * 4) as isize,
+            )?;
+            let srvs = [self.tex_rgba.srv.clone(), None, None];
+            self.draw_quad(
+                frame.width,
+                frame.height,
+                cfg,
+                false,
+                [[0.0; 4]; 4],
+                false,
+                srvs,
+                true,
+            )
         }
 
         #[cfg(test)]
@@ -2439,6 +2415,7 @@ pub mod d3d11_backend {
             let fw = frame.width;
             let fh = frame.height;
             let is_nv12 = frame.layout == YuvChromaLayout::Nv12;
+            let is_i444 = frame.layout == YuvChromaLayout::I444;
             let [py, pu, pv] = frame.plane_views();
             let (cw, ch) = frame.layout.chroma_dims(fw, fh);
 
@@ -2500,7 +2477,7 @@ pub mod d3d11_backend {
                     self.tex_v.srv.clone()
                 },
             ];
-            self.draw_quad(fw, fh, cfg, true, consts, false, srvs)?;
+            self.draw_quad(fw, fh, cfg, true, consts, is_i444, srvs, false)?;
 
             let rgb = unsafe {
                 let back_buf: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;

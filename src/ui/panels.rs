@@ -24,10 +24,8 @@ pub enum ActiveDrawer {
 #[derive(Default)]
 pub struct SettingsActions {
     pub effects_dirty: bool,
-    pub restart_airplay: bool,
     pub auto_trim_changed: Option<bool>,
     pub fast_charge_changed: Option<bool>,
-    pub prefer_low_latency_420_changed: Option<bool>,
     pub audio_device_changed: Option<String>,
     pub refresh_audio_devices: bool,
     pub replay_toggled: Option<bool>,
@@ -213,7 +211,34 @@ fn left_field_label(ui: &mut Ui, width: f32, height: f32, text: &str, color: Col
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_min_size(Vec2::new(width, height));
-            ui.label(RichText::new(text).size(tokens::text::CAPTION).color(color));
+            ui.set_max_width(width);
+            ui.add(
+                egui::Label::new(RichText::new(text).size(tokens::text::CAPTION).color(color))
+                    .truncate(),
+            );
+        },
+    );
+}
+
+fn constrained_combo(
+    ui: &mut Ui,
+    slot_w: f32,
+    id_salt: &str,
+    selected_text: &str,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let w = slot_w.max(48.0);
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, 22.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.set_max_width(w);
+            egui::ComboBox::from_id_salt(id_salt)
+                .width(w)
+                .truncate()
+                .selected_text(selected_text)
+                .show_ui(ui, add_contents);
         },
     );
 }
@@ -223,12 +248,15 @@ pub fn draw_display_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
     settings: &mut DisplaySettings,
-    airplay_name_draft: &mut String,
     dctx: &DisplayDrawerContext<'_>,
 ) -> SettingsActions {
     let mut actions = SettingsActions::default();
     let lang = settings.language;
     let t = lang.strings();
+
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    let content_w = ui.available_width().max(120.0);
+    ui.set_max_width(content_w);
 
     drawer_header(
         ui,
@@ -240,8 +268,12 @@ pub fn draw_display_drawer(
     );
 
     egui::ScrollArea::vertical()
+        .id_salt("screenx-settings-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let scroll_inner_w = (content_w - 14.0).max(120.0);
+            ui.set_max_width(scroll_inner_w);
+            ui.set_width(scroll_inner_w);
             // 0. MULTI-DEVICE SWITCHER (shown whenever 2+ USB devices are connected, or while streaming with any device)
             let ready_devices: Vec<&DiscoveredDevice> = dctx
                 .devices
@@ -249,22 +281,35 @@ pub fn draw_display_drawer(
                 .filter(|d| !d.needs_driver_install)
                 .collect();
             if ready_devices.len() >= 2 || (dctx.has_video && !ready_devices.is_empty()) {
-                section_card(ui, palette, Some(t.section_devices), |ui| {
+            section_card(ui, palette, Some(t.section_devices), |ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
                     for dev in &ready_devices {
                         let is_active = dctx
                             .active_udid
                             .is_some_and(|a| crate::usb_dock::udids_match(a, &dev.id));
                         ui.horizontal(|ui| {
-                            ui.label(semibold(
-                                &dev.name,
-                                tokens::text::CAPTION,
-                                palette.text_primary,
-                            ));
+                            let row_w = ui.available_width();
+                            let name_w = (row_w - 116.0).max(48.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_w, 22.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(name_w);
+                                    ui.add(
+                                        egui::Label::new(semibold(
+                                            &dev.name,
+                                            tokens::text::CAPTION,
+                                            palette.text_primary,
+                                        ))
+                                        .truncate(),
+                                    );
+                                },
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        Vec2::new(50.0, 21.0),
                                         egui::Button::new(semibold(
                                             t.new_window_btn,
                                             tokens::text::MICRO,
@@ -273,7 +318,7 @@ pub fn draw_display_drawer(
                                         .fill(palette.control_bg)
                                         .stroke(Stroke::new(1.0, palette.border))
                                         .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .min_size(Vec2::new(50.0, 21.0)),
+                                        .truncate(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .on_hover_text(t.open_new_window_tip)
@@ -294,7 +339,8 @@ pub fn draw_display_drawer(
                                             ));
                                         });
                                 } else if ui
-                                    .add(
+                                    .add_sized(
+                                        Vec2::new(48.0, 21.0),
                                         egui::Button::new(semibold(
                                             t.switch_device_btn,
                                             tokens::text::MICRO,
@@ -303,7 +349,7 @@ pub fn draw_display_drawer(
                                         .fill(palette.accent)
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .min_size(Vec2::new(48.0, 21.0)),
+                                        .truncate(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
@@ -321,49 +367,59 @@ pub fn draw_display_drawer(
             // 1. VIDEO & GPU FILTERS
             section_card(ui, palette, Some(t.section_video), |ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
+                let row_gap = ui.spacing().item_spacing.x;
                 let label_w = 88.0;
-                let combo_w = (ui.available_width() - label_w - 8.0).max(115.0);
+                let combo_w = (ui.available_width() - label_w - row_gap).max(80.0);
 
                 ui.horizontal(|ui| {
                     left_field_label(ui, label_w, 22.0, t.render_engine, palette.text_secondary);
-                    egui::ComboBox::from_id_salt("video-render-engine")
-                        .width(combo_w)
-                        .selected_text(settings.render_engine.label())
-                        .show_ui(ui, |ui| {
+                    constrained_combo(
+                        ui,
+                        combo_w,
+                        "video-render-engine",
+                        settings.render_engine.label(),
+                        |ui| {
                             for eng in VideoRenderEngine::ALL {
                                 ui.selectable_value(&mut settings.render_engine, eng, eng.label());
                             }
-                        });
+                        },
+                    );
                 });
 
                 ui.horizontal(|ui| {
                     left_field_label(ui, label_w, 22.0, t.vsync, palette.text_secondary);
-                    egui::ComboBox::from_id_salt("video-vsync-mode")
-                        .width(combo_w)
-                        .selected_text(settings.vsync_mode.label())
-                        .show_ui(ui, |ui| {
+                    constrained_combo(
+                        ui,
+                        combo_w,
+                        "video-vsync-mode",
+                        settings.vsync_mode.label(),
+                        |ui| {
                             for vm in VSyncMode::ALL {
                                 ui.selectable_value(&mut settings.vsync_mode, vm, vm.label());
                             }
-                        });
+                        },
+                    );
                 });
 
                 ui.horizontal(|ui| {
                     left_field_label(ui, label_w, 22.0, t.decoder, palette.text_secondary);
-                    egui::ComboBox::from_id_salt("video-hw-decoder")
-                        .width(combo_w)
-                        .selected_text(settings.hw_decoder.label())
-                        .show_ui(ui, |ui| {
+                    constrained_combo(
+                        ui,
+                        combo_w,
+                        "video-hw-decoder",
+                        settings.hw_decoder.label(),
+                        |ui| {
                             for mode in HwDecoderMode::ALL {
                                 ui.selectable_value(&mut settings.hw_decoder, mode, mode.label());
                             }
-                        });
+                        },
+                    );
                 });
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 24.0, t.color_space, palette.text_secondary);
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    left_field_label(ui, label_w, 24.0, t.color_space, palette.text_secondary);
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(40.0);
                     for cs in VideoColorSpace::ALL {
                         if segment_button(ui, cs.label(), settings.color_space == cs, palette, half_w)
                             .clicked()
@@ -376,25 +432,29 @@ pub fn draw_display_drawer(
                 ui.add_space(1.0);
                 ui.checkbox(&mut settings.anti_aliasing, t.anti_aliasing);
                 if ui
-                    .checkbox(&mut settings.prefer_low_latency_420, t.low_latency_420)
-                    .on_hover_text(t.low_latency_420_tip)
-                    .changed()
-                {
-                    actions.prefer_low_latency_420_changed = Some(settings.prefer_low_latency_420);
-                }
-                if ui
                     .checkbox(&mut settings.dock_auto_trim_bars, t.auto_trim_bars)
                     .changed()
                 {
                     actions.auto_trim_changed = Some(settings.dock_auto_trim_bars);
                 }
                 ui.horizontal(|ui| {
-                    let fc_resp = ui
-                        .checkbox(&mut settings.usb_fast_charge, t.usb_fast_charge)
-                        .on_hover_text(t.usb_fast_charge_tip);
-                    if fc_resp.changed() {
-                        actions.fast_charge_changed = Some(settings.usb_fast_charge);
-                    }
+                    let row_w = ui.available_width();
+                    let bolt_reserve = 18.0;
+                    let gap = ui.spacing().item_spacing.x;
+                    let chk_w = (row_w - bolt_reserve - gap).max(60.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(chk_w, 0.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(chk_w);
+                            let fc_resp = ui
+                                .checkbox(&mut settings.usb_fast_charge, t.usb_fast_charge)
+                                .on_hover_text(t.usb_fast_charge_tip);
+                            if fc_resp.changed() {
+                                actions.fast_charge_changed = Some(settings.usb_fast_charge);
+                            }
+                        },
+                    );
                     let (bolt_r, _) =
                         ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
                     let bolt_col = if settings.usb_fast_charge {
@@ -517,17 +577,22 @@ pub fn draw_display_drawer(
 
                 // WASAPI Audio Output Device Selector (live hot-swap!)
                 ui.horizontal(|ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let refresh_w = 24.0;
+                    let combo_w =
+                        (ui.available_width() - label_w - refresh_w - gap * 2.0).max(60.0);
                     left_field_label(ui, label_w, 22.0, t.audio_output, palette.text_secondary);
-                    let combo_w = (ui.available_width() - 28.0).max(105.0);
                     let current_audio_label = if settings.audio_output_device.trim().is_empty() {
-                        t.audio_default
+                        t.audio_default.to_string()
                     } else {
-                        settings.audio_output_device.as_str()
+                        settings.audio_output_device.clone()
                     };
-                    egui::ComboBox::from_id_salt("audio-output-device")
-                        .width(combo_w)
-                        .selected_text(current_audio_label)
-                        .show_ui(ui, |ui| {
+                    constrained_combo(
+                        ui,
+                        combo_w,
+                        "audio-output-device",
+                        &current_audio_label,
+                        |ui| {
                             let mut sel = settings.audio_output_device.clone();
                             if ui
                                 .selectable_value(&mut sel, String::new(), t.audio_default)
@@ -548,14 +613,15 @@ pub fn draw_display_drawer(
                                     actions.audio_device_changed = Some(s2);
                                 }
                             }
-                        });
+                        },
+                    );
                     if ui
-                        .add(
+                        .add_sized(
+                            Vec2::new(refresh_w, 22.0),
                             egui::Button::new(semibold("↻", 12.0, palette.text_secondary))
                                 .fill(palette.control_bg)
                                 .stroke(Stroke::new(1.0, palette.border))
-                                .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                .min_size(Vec2::splat(22.0)),
+                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -583,8 +649,8 @@ pub fn draw_display_drawer(
                 );
 
                 ui.horizontal(|ui| {
-                    let third_w = ((ui.available_width() - 10.0) / 3.0).max(60.0);
                     ui.spacing_mut().item_spacing.x = 5.0;
+                    let third_w = ((ui.available_width() - 10.0) / 3.0).max(40.0);
                     for mode in [
                         RecordMicMode::PhoneOnly,
                         RecordMicMode::LaptopMic,
@@ -607,9 +673,9 @@ pub fn draw_display_drawer(
 
                 // Recording Quality Preset (Balanced / High / Ultra)
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 24.0, t.record_quality, palette.text_secondary);
-                    let seg_w = ((ui.available_width() - 8.0) / 3.0).max(48.0);
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    left_field_label(ui, label_w, 24.0, t.record_quality, palette.text_secondary);
+                    let seg_w = ((ui.available_width() - 8.0) / 3.0).max(36.0);
                     for preset in RecordQualityPreset::ALL {
                         if segment_button(
                             ui,
@@ -627,16 +693,20 @@ pub fn draw_display_drawer(
 
                 // Hardware Encoder Selector (Auto / NVENC / QSV / AMF / CPU)
                 ui.horizontal(|ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let combo_w = (ui.available_width() - label_w - gap).max(70.0);
                     left_field_label(ui, label_w, 22.0, t.record_encoder, palette.text_secondary);
-                    let combo_w = (ui.available_width() - 4.0).max(115.0);
-                    egui::ComboBox::from_id_salt("record-encoder-mode")
-                        .width(combo_w)
-                        .selected_text(settings.record_encoder.label())
-                        .show_ui(ui, |ui| {
+                    constrained_combo(
+                        ui,
+                        combo_w,
+                        "record-encoder-mode",
+                        settings.record_encoder.label(),
+                        |ui| {
                             for enc in RecordEncoderMode::ALL {
                                 ui.selectable_value(&mut settings.record_encoder, enc, enc.label());
                             }
-                        });
+                        },
+                    );
                 });
 
                 // Instant Replay Buffer (15s / 30s / 60s + 1-click Save Clip)
@@ -678,7 +748,7 @@ pub fn draw_display_drawer(
                                 actions.replay_duration_changed = Some(secs);
                             }
                         }
-                        let save_w = ui.available_width().max(72.0);
+                        let save_w = ui.available_width().max(56.0);
                         let can_save =
                             dctx.has_video && !dctx.replay_saving && dctx.replay_buffered_secs >= 0.5;
                         let btn_lbl = if dctx.replay_saving {
@@ -705,7 +775,8 @@ pub fn draw_display_drawer(
                                 })
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                .min_size(Vec2::new(save_w, 24.0)),
+                                .min_size(Vec2::new(save_w, 24.0))
+                                .truncate(),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(t.replay_save_tip)
@@ -771,10 +842,11 @@ pub fn draw_display_drawer(
                 .on_hover_text(&full_dir_str);
 
                 ui.horizontal(|ui| {
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
                     if ui
-                        .add(
+                        .add_sized(
+                            Vec2::new(half_w, 26.0),
                             egui::Button::new(semibold(
                                 t.choose_folder,
                                 tokens::text::CAPTION,
@@ -783,7 +855,7 @@ pub fn draw_display_drawer(
                             .fill(palette.control_bg)
                             .stroke(Stroke::new(1.0, palette.border))
                             .corner_radius(CornerRadius::same(tokens::radius::MD))
-                            .min_size(Vec2::new(half_w, 26.0)),
+                            .truncate(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(t.choose_folder_tip)
@@ -792,7 +864,8 @@ pub fn draw_display_drawer(
                         actions.pick_recording_dir = true;
                     }
                     if ui
-                        .add(
+                        .add_sized(
+                            Vec2::new(half_w, 26.0),
                             egui::Button::new(semibold(
                                 t.open_folder,
                                 tokens::text::CAPTION,
@@ -801,7 +874,7 @@ pub fn draw_display_drawer(
                             .fill(palette.control_bg)
                             .stroke(Stroke::new(1.0, palette.border))
                             .corner_radius(CornerRadius::same(tokens::radius::MD))
-                            .min_size(Vec2::new(half_w, 26.0)),
+                            .truncate(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(&full_dir_str)
@@ -813,8 +886,8 @@ pub fn draw_display_drawer(
 
                 // Quick actions: Virtual Camera & OCR
                 ui.horizontal(|ui| {
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
 
                     let (vcam_fill, vcam_stroke, vcam_fg, vcam_lbl) = if dctx.vcam_active {
                         (
@@ -832,12 +905,13 @@ pub fn draw_display_drawer(
                         )
                     };
                     if ui
-                        .add(
+                        .add_sized(
+                            Vec2::new(half_w, 26.0),
                             egui::Button::new(semibold(vcam_lbl, tokens::text::CAPTION, vcam_fg))
                                 .fill(vcam_fill)
                                 .stroke(vcam_stroke)
                                 .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                .min_size(Vec2::new(half_w, 26.0)),
+                                .truncate(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(t.vcam_tip)
@@ -847,22 +921,25 @@ pub fn draw_display_drawer(
                     }
 
                     let ocr_btn = ui
-                        .add_enabled(
-                            dctx.has_video,
-                            egui::Button::new(semibold(
-                                t.copy_text_ocr,
-                                tokens::text::CAPTION,
-                                if dctx.has_video {
-                                    palette.text_primary
-                                } else {
-                                    palette.text_muted
-                                },
-                            ))
-                            .fill(palette.control_bg)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(CornerRadius::same(tokens::radius::MD))
-                            .min_size(Vec2::new(half_w, 26.0)),
-                        )
+                        .add_enabled_ui(dctx.has_video, |ui| {
+                            ui.add_sized(
+                                Vec2::new(half_w, 26.0),
+                                egui::Button::new(semibold(
+                                    t.copy_text_ocr,
+                                    tokens::text::CAPTION,
+                                    if dctx.has_video {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                ))
+                                .fill(palette.control_bg)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                .truncate(),
+                            )
+                        })
+                        .inner
                         .on_hover_text(t.ocr_tip);
                     if ocr_btn.clicked() {
                         actions.run_ocr = true;
@@ -877,8 +954,8 @@ pub fn draw_display_drawer(
                 ui.spacing_mut().item_spacing.y = 6.0;
 
                 ui.horizontal(|ui| {
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
                     if segment_button(ui, t.theme_dark, settings.dark_mode, palette, half_w)
                         .clicked()
                         && !settings.dark_mode
@@ -896,13 +973,16 @@ pub fn draw_display_drawer(
                 });
 
                 let label_w = 88.0;
-                let combo_w = (ui.available_width() - label_w - 8.0).max(115.0);
                 ui.horizontal(|ui| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let combo_w = (ui.available_width() - label_w - gap).max(70.0);
                     left_field_label(ui, label_w, 22.0, t.language, palette.text_secondary);
-                    egui::ComboBox::from_id_salt("app-language-select")
-                        .width(combo_w)
-                        .selected_text(settings.language.native_name())
-                        .show_ui(ui, |ui| {
+                    constrained_combo(
+                        ui,
+                        combo_w,
+                        "app-language-select",
+                        settings.language.native_name(),
+                        |ui| {
                             for option in AppLanguage::ALL {
                                 ui.selectable_value(
                                     &mut settings.language,
@@ -910,7 +990,8 @@ pub fn draw_display_drawer(
                                     option.native_name(),
                                 );
                             }
-                        });
+                        },
+                    );
                 });
 
                 ui.checkbox(&mut settings.show_stream_info, t.show_stream_info);
@@ -929,14 +1010,27 @@ pub fn draw_display_drawer(
                 ui.add_space(2.0);
                 if let Some(rel) = dctx.available_update {
                     ui.horizontal(|ui| {
-                        ui.label(semibold(
-                            format!("{} v{}", t.update_available_prefix, rel.version),
-                            tokens::text::CAPTION,
-                            palette.accent,
-                        ));
+                        let row_w = ui.available_width();
+                        let txt_w = (row_w - 86.0).max(56.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(txt_w, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(txt_w);
+                                ui.add(
+                                    egui::Label::new(semibold(
+                                        format!("{} v{}", t.update_available_prefix, rel.version),
+                                        tokens::text::CAPTION,
+                                        palette.accent,
+                                    ))
+                                    .truncate(),
+                                );
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add(
+                                .add_sized(
+                                    Vec2::new(76.0, 24.0),
                                     egui::Button::new(semibold(
                                         t.download_update_btn,
                                         tokens::text::CAPTION,
@@ -945,7 +1039,7 @@ pub fn draw_display_drawer(
                                     .fill(palette.accent)
                                     .stroke(Stroke::NONE)
                                     .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                    .min_size(Vec2::new(76.0, 24.0)),
+                                    .truncate(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
@@ -956,10 +1050,22 @@ pub fn draw_display_drawer(
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(concat!("ScreenX v", env!("CARGO_PKG_VERSION")))
-                                .size(tokens::text::MICRO)
-                                .color(palette.text_muted),
+                        let row_w = ui.available_width();
+                        let txt_w = (row_w - 108.0).max(56.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(txt_w, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(txt_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(concat!("ScreenX v", env!("CARGO_PKG_VERSION")))
+                                            .size(tokens::text::MICRO)
+                                            .color(palette.text_muted),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let lbl = if dctx.update_checking {
@@ -978,7 +1084,8 @@ pub fn draw_display_drawer(
                                     .fill(palette.control_bg)
                                     .stroke(Stroke::new(1.0, palette.border))
                                     .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                    .min_size(Vec2::new(98.0, 24.0)),
+                                    .min_size(Vec2::new(98.0, 24.0))
+                                    .truncate(),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
@@ -988,46 +1095,6 @@ pub fn draw_display_drawer(
                         });
                     });
                 }
-            });
-
-            ui.add_space(4.0);
-
-            // Compact collapsible AirPlay receiver name (unobtrusive)
-            egui::CollapsingHeader::new(
-                RichText::new(t.wifi_airplay)
-                    .size(tokens::text::CAPTION)
-                    .color(palette.text_muted),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(airplay_name_draft)
-                            .desired_width((ui.available_width() - 68.0).max(100.0)),
-                    );
-                    if ui
-                        .add(
-                            egui::Button::new(semibold(
-                                t.save,
-                                tokens::text::CAPTION,
-                                Color32::WHITE,
-                            ))
-                            .fill(palette.accent)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(tokens::radius::MD))
-                            .min_size(Vec2::new(60.0, 24.0)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        let trimmed = airplay_name_draft.trim();
-                        if !trimmed.is_empty() {
-                            settings.airplay_name = trimmed.to_string();
-                            actions.restart_airplay = true;
-                        }
-                    }
-                });
             });
         });
 

@@ -19,7 +19,6 @@ use ctr::cipher::StreamCipher;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use idevice_srp::{client::SrpClient, groups::G_3072, server::SrpServer};
-use mdns_sd::{ServiceDaemon, ServiceInfo};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha512};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -221,7 +220,8 @@ fn random_bytes_32() -> [u8; 32] {
     out
 }
 
-/// Starts the native Rust AirPlay v2 Receiver on Windows host sockets (`0.0.0.0:7000/7001/7100/7010/7011/7012`).
+/// Starts the loopback-only (`127.0.0.1`) AirPlay v2 endpoint used internally by wired USB Dock sessions.
+/// Wireless Wi-Fi / LAN listening and Bonjour mDNS broadcasting are disabled (wired USB only).
 pub async fn run_airplay_receiver(
     service_name: String,
     frames: Arc<FrameStore>,
@@ -229,47 +229,26 @@ pub async fn run_airplay_receiver(
     event_tx: Sender<BackendEvent>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let listener = match TcpListener::bind(("0.0.0.0", AIRPLAY_RTSP_PORT)).await {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, AIRPLAY_RTSP_PORT)).await {
         Ok(l) => l,
         Err(e) => {
-            warn!("Failed to bind AirPlay RTSP port {AIRPLAY_RTSP_PORT}: {e}");
+            warn!("Failed to bind local loopback RTSP port {AIRPLAY_RTSP_PORT}: {e}");
             let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                "AirPlay port {AIRPLAY_RTSP_PORT} busy: {e}"
+                "USB loopback port {AIRPLAY_RTSP_PORT} busy: {e}"
             )));
             return;
         }
     };
 
-    let local_ip = detect_local_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
     let mac_hex = generate_stable_mac(&service_name);
-
-    let mdns = match register_mdns(&service_name, &mac_hex, local_ip) {
-        Ok(d) => {
-            info!(
-                "AirPlay v2 receiver '{service_name}' advertised on {local_ip}:{AIRPLAY_RTSP_PORT}"
-            );
-            let _ = event_tx.send(BackendEvent::AirPlayReady {
-                service_name: service_name.clone(),
-                local_ip: local_ip.to_string(),
-                port: AIRPLAY_RTSP_PORT,
-            });
-            Some(d)
-        }
-        Err(e) => {
-            warn!("AirPlay mDNS advertisement failed: {e}");
-            let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
-                "AirPlay mDNS warning: {e}"
-            )));
-            None
-        }
-    };
+    info!("Wired-only loopback receiver '{service_name}' bound on 127.0.0.1:{AIRPLAY_RTSP_PORT} (Wi-Fi AirPlay disabled)");
 
     let crypto = Arc::new(Mutex::new(AirPlaySessionCrypto::default()));
 
-    // Spawn Event TCP sink (port 7001)
+    // Spawn Event TCP sink (port 7001, loopback only)
     let event_stop = Arc::clone(&stop_flag);
     let event_task = tokio::spawn(async move {
-        if let Ok(ev_listener) = TcpListener::bind(("0.0.0.0", AIRPLAY_EVENT_PORT)).await {
+        if let Ok(ev_listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, AIRPLAY_EVENT_PORT)).await {
             while !event_stop.load(Ordering::Relaxed) {
                 if let Ok(Ok((mut st, _))) =
                     tokio::time::timeout(Duration::from_millis(300), ev_listener.accept()).await
@@ -291,17 +270,17 @@ pub async fn run_airplay_receiver(
         }
     });
 
-    // Spawn NTP Timing UDP responder (port 7012)
+    // Spawn NTP Timing UDP responder (port 7012, loopback only)
     let timing_crypto = Arc::clone(&crypto);
     let timing_stop = Arc::clone(&stop_flag);
     let timing_task = tokio::spawn(async move {
         run_host_timing_listener(timing_crypto, timing_stop).await;
     });
 
-    // Spawn Audio Control RTCP UDP drain (port 7011)
+    // Spawn Audio Control RTCP UDP drain (port 7011, loopback only)
     let ctrl_stop = Arc::clone(&stop_flag);
     let audio_ctrl_task = tokio::spawn(async move {
-        if let Ok(sock) = UdpSocket::bind(("0.0.0.0", AIRPLAY_AUDIO_CONTROL_PORT)).await {
+        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, AIRPLAY_AUDIO_CONTROL_PORT)).await {
             let mut buf = [0u8; 1500];
             while !ctrl_stop.load(Ordering::Relaxed) {
                 let _ =
@@ -357,10 +336,7 @@ pub async fn run_airplay_receiver(
     audio_ctrl_task.abort();
     mirror_task.abort();
     audio_task.abort();
-    if let Some(daemon) = mdns {
-        let _ = daemon.shutdown();
-    }
-    info!("AirPlay receiver stopped");
+    info!("Wired loopback receiver stopped");
 }
 
 /// Runs the native Rust AirPlay v2 Receiver directly over USB Configuration #6 CDC-NCM DirectLink
@@ -506,80 +482,6 @@ pub(crate) async fn run_airplay_on_ncm(
     mirror_task.abort();
     audio_task.abort();
     Ok(())
-}
-
-fn register_mdns(service_name: &str, mac: &str, local_ip: Ipv4Addr) -> Result<ServiceDaemon> {
-    let daemon = ServiceDaemon::new()?;
-    let clean_host: String = service_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect::<String>()
-        .to_lowercase();
-    let host_name = format!(
-        "{}.local.",
-        if clean_host.is_empty() {
-            "screenx"
-        } else {
-            &clean_host
-        }
-    );
-    let pk_hex = airplay_public_key_hex(service_name);
-
-    let airplay_props = HashMap::from([
-        ("acl".to_string(), "0".to_string()),
-        ("deviceid".to_string(), mac.to_string()),
-        ("features".to_string(), AIRPLAY2_FEATURES_TXT.to_string()),
-        ("flags".to_string(), AIRPLAY2_FLAGS_TXT.to_string()),
-        ("gcgl".to_string(), "0".to_string()),
-        ("gid".to_string(), AIRPLAY2_PI_UUID.to_string()),
-        ("model".to_string(), AIRPLAY2_MODEL.to_string()),
-        ("pi".to_string(), AIRPLAY2_PI_UUID.to_string()),
-        ("pk".to_string(), pk_hex.clone()),
-        ("protovers".to_string(), "1.1".to_string()),
-        ("srcvers".to_string(), AIRPLAY2_SRCVERS.to_string()),
-        ("vv".to_string(), "2".to_string()),
-    ]);
-
-    let airplay_info = ServiceInfo::new(
-        "_airplay._tcp.local.",
-        service_name,
-        &host_name,
-        IpAddr::V4(local_ip),
-        AIRPLAY_RTSP_PORT,
-        airplay_props,
-    )?;
-    daemon.register(airplay_info)?;
-
-    let raop_instance = format!("{}@{}", mac.replace(':', ""), service_name);
-    let raop_props = HashMap::from([
-        ("am".to_string(), AIRPLAY2_MODEL.to_string()),
-        ("ch".to_string(), "2".to_string()),
-        ("cn".to_string(), "0,1,2,3".to_string()),
-        ("da".to_string(), "true".to_string()),
-        ("et".to_string(), "0,4".to_string()),
-        ("ft".to_string(), AIRPLAY2_FEATURES_TXT.to_string()),
-        ("md".to_string(), "0,1,2".to_string()),
-        ("pk".to_string(), pk_hex),
-        ("sf".to_string(), AIRPLAY2_FLAGS_TXT.to_string()),
-        ("sr".to_string(), "44100".to_string()),
-        ("ss".to_string(), "16".to_string()),
-        ("tp".to_string(), "UDP".to_string()),
-        ("vn".to_string(), "65537".to_string()),
-        ("vs".to_string(), AIRPLAY2_SRCVERS.to_string()),
-        ("vv".to_string(), "2".to_string()),
-    ]);
-
-    let raop_info = ServiceInfo::new(
-        "_raop._tcp.local.",
-        &raop_instance,
-        &host_name,
-        IpAddr::V4(local_ip),
-        AIRPLAY_RTSP_PORT,
-        raop_props,
-    )?;
-    daemon.register(raop_info)?;
-
-    Ok(daemon)
 }
 
 // ============================================================================
@@ -1495,7 +1397,7 @@ async fn run_host_timing_listener(
     crypto: Arc<Mutex<AirPlaySessionCrypto>>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let Ok(sock) = UdpSocket::bind(("0.0.0.0", AIRPLAY_TIMING_PORT)).await else {
+    let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, AIRPLAY_TIMING_PORT)).await else {
         return;
     };
     let mut buf = [0u8; 128];
@@ -2027,7 +1929,7 @@ async fn run_host_mirror_listener(
     event_tx: Sender<BackendEvent>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let listener = match TcpListener::bind(("0.0.0.0", AIRPLAY_MIRROR_PORT)).await {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, AIRPLAY_MIRROR_PORT)).await {
         Ok(l) => l,
         Err(e) => {
             warn!("Failed to bind AirPlay mirror port {AIRPLAY_MIRROR_PORT}: {e}");
@@ -2538,7 +2440,7 @@ async fn run_host_audio_listener(
     crypto: Arc<Mutex<AirPlaySessionCrypto>>,
     stop_flag: Arc<AtomicBool>,
 ) {
-    let Ok(socket) = UdpSocket::bind(("0.0.0.0", AIRPLAY_AUDIO_PORT)).await else {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::LOCALHOST, AIRPLAY_AUDIO_PORT)).await else {
         warn!("Failed to bind AirPlay audio port {AIRPLAY_AUDIO_PORT}");
         return;
     };
@@ -2763,15 +2665,6 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
-}
-
-fn detect_local_ipv4() -> Option<Ipv4Addr> {
-    let socket = StdUdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) => Some(v4),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

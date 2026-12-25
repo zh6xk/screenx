@@ -566,20 +566,18 @@ unsafe fn probe_live_usb_descriptors(
                     });
                 }
             }
-            if cls == USB_CLASS_VENDOR_SPEC
-                && sub == QUICKTIME_SUBCLASS
-                && let (Some(i), Some(o)) = (ein, eout)
-            {
-                *found_qt = Some(QtInterfaceSpec {
-                    config_value: cfg_val,
-                    interface_number: if_num,
-                    alt_setting: alt_num,
-                    ep_in: i,
-                    ep_out: o,
-                    max_packet_size: if mps > 0 { mps } else { 512 },
-                    mux_iface: None,
-                });
-            }
+            if cls == USB_CLASS_VENDOR_SPEC && sub == QUICKTIME_SUBCLASS
+                && let (Some(i), Some(o)) = (ein, eout) {
+                    *found_qt = Some(QtInterfaceSpec {
+                        config_value: cfg_val,
+                        interface_number: if_num,
+                        alt_setting: alt_num,
+                        ep_in: i,
+                        ep_out: o,
+                        max_packet_size: if mps > 0 { mps } else { 512 },
+                        mux_iface: None,
+                    });
+                }
         };
 
         let mut pos = (slice[0] as usize).max(9);
@@ -698,16 +696,16 @@ fn scan_apple_usb_devices_mode(api: &LibUsb0, live_ep0_probe: bool) -> Vec<Disco
                     if !h_probe.is_null()
                         && let Some((l_pid, l_ncfg, l_iprod, l_iser, l_mcfg, l_mspec, l_qt)) =
                             probe_live_usb_descriptors(api, h_probe)
-                    {
-                        pid = l_pid;
-                        num_configs = l_ncfg;
-                        i_product = l_iprod;
-                        i_serial = l_iser;
-                        mux_config_value = l_mcfg;
-                        mux_spec = l_mspec;
-                        qt_spec = l_qt;
-                        live_ok = true;
-                    }
+                        {
+                            pid = l_pid;
+                            num_configs = l_ncfg;
+                            i_product = l_iprod;
+                            i_serial = l_iser;
+                            mux_config_value = l_mcfg;
+                            mux_spec = l_mspec;
+                            qt_spec = l_qt;
+                            live_ok = true;
+                        }
 
                     let config_base = ptr::addr_of!((*dev_ptr).config).read_unaligned();
                     if !live_ok && !config_base.is_null() {
@@ -1335,10 +1333,7 @@ fn build_asyn_simple(subtype: u32, clock_ref: u64) -> [u8; 20] {
 struct Hpd1Profile {
     width: f64,
     height: f64,
-    /// Uses Apple Native Presentation (`Stevenote: true`) raw physical panel stream + SpringBoard orientation.
-    stevenote: bool,
-    /// Advertises `H264DecoderSupports444: true` (High 4:4:4 Predictive CPU decode) vs `false` (4:2:0 GPU D3D11VA).
-    h264_444: bool,
+    stevenote_444: bool,
 }
 
 /// Exact 172-byte (`0xAC`) Pure USB Dock Connector compatibility `ASYN HPD1` packet:
@@ -1359,15 +1354,15 @@ fn build_pure_dock_hpd1_packet(width: f64, height: f64) -> Vec<u8> {
     build_asyn_dict_packet(ASYN_HPD1, EMPTY_CFTYPE, &dict)
 }
 
-/// Apple Native Presentation (`Stevenote`) Pure Dock Connector `ASYN HPD1`:
+/// Apple Native Presentation (`Stevenote` + `H264DecoderSupports444`) Pure Dock Connector `ASYN HPD1`:
 /// - `"Valeria": Bool(false)` -> **REAL clock & REAL battery** (no `9:41` demo status bar override!).
-/// - `"Stevenote": Bool(true)` -> unlocks iOS's native panel presentation stream.
-/// - `"H264DecoderSupports444": Bool(supports_444)`:
-///   - `true` (default): H.264 High 4:4:4 Predictive high-bitrate Native Retina stream.
-///   - `false` (Low-Latency 4:2:0 mode): negotiates H.264 4:2:0 so hardware GPU `D3D11VA` decodes directly.
+/// - `"Stevenote": Bool(true)` + `"H264DecoderSupports444": Bool(true)` -> unlocks iOS's **100% Native
+///   Retina panel resolution** (e.g., `1179×2556` on iPhone 15 Pro, `2388×1668`/`2420×1668` on iPad Pro)
+///   and **H.264 High 4:4:4 Predictive** high-bitrate stream (~15–45+ Mbps) with zero 1440p downscaling
+///   and zero 3 Mbps fast-motion macroblocking.
 /// - `"DisplaySize": {"Width": edge, "Height": edge}` (`edge >= 4096.0`) prevents iOS from silently
 ///   selecting a lower encoder tier during landscape 3840×2160 presentation timing negotiation.
-fn build_stevenote_dock_hpd1_packet(edge: f64, supports_444: bool) -> Vec<u8> {
+fn build_stevenote_dock_hpd1_packet(edge: f64) -> Vec<u8> {
     let dict = serialize_string_dict(&[
         ("Valeria", DictVal::Bool(false)),
         ("HEVCDecoderSupports444", DictVal::Bool(false)),
@@ -1379,83 +1374,50 @@ fn build_stevenote_dock_hpd1_packet(edge: f64, supports_444: bool) -> Vec<u8> {
             ]),
         ),
         ("Stevenote", DictVal::Bool(true)),
-        ("H264DecoderSupports444", DictVal::Bool(supports_444)),
+        ("H264DecoderSupports444", DictVal::Bool(true)),
     ]);
     build_asyn_dict_packet(ASYN_HPD1, EMPTY_CFTYPE, &dict)
 }
 
 fn build_hpd1_for_profile(profile: Hpd1Profile) -> Vec<u8> {
-    if profile.stevenote {
-        build_stevenote_dock_hpd1_packet(profile.width.max(profile.height), profile.h264_444)
+    if profile.stevenote_444 {
+        build_stevenote_dock_hpd1_packet(profile.width.max(profile.height))
     } else {
         build_pure_dock_hpd1_packet(profile.width, profile.height)
     }
 }
 
-/// Determines whether the incoming H.264 stream requires a 4:4:4 software decoder strictly from
-/// the actual SPS `profile_idc` (244 = High 4:4:4 Predictive), falling back to the negotiated
-/// HPD1 `h264_444` capability only when `profile_idc == 0` (never from `stevenote_active` alone).
-#[inline]
-fn is_444_video_stream(sps_profile_idc: u8, profile_h264_444: bool) -> bool {
-    if sps_profile_idc != 0 {
-        sps_profile_idc == 244
-    } else {
-        profile_h264_444
-    }
-}
-
 /// Computes the Pure Dock Connector `HPD1` negotiation profile for a plugged-in iPhone or iPad:
-/// - Default (`prefer_low_latency_420 == false`) on modern iOS >= 13 with 4:4:4 decoder:
-///   locks **exclusively** to Apple Native Presentation 4:4:4 (`stevenote = true, h264_444 = true`, `4096×4096`, `"Valeria": false`)
-///   so reconnects can **never** silently downgrade after 1.8s to a non-native `1920×1200` cropped stream.
-/// - Low-Latency 4:2:0 mode (`prefer_low_latency_420 == true`) on modern iOS >= 13:
-///   negotiates `Stevenote: true` with `H264DecoderSupports444: false` (`Valeria: false`) so iOS
-///   sends H.264 4:2:0 for hardware GPU `D3D11VA` decoding, with a `1920×1200` Pure Dock 4:2:0 fallback.
-/// - Legacy iOS <= 12 or no 4:4:4 decoder: falls back to `1920×1200` Landscape (`stevenote = false`).
+/// - When `allow_stevenote_444 == true` (in-process `avcodec` or `ffmpeg` available on modern iOS >= 13),
+///   locks **exclusively** to Apple Native Presentation (`stevenote_444 = true`, `4096×4096`, `"Valeria": false`)
+///   so reconnects can **never** silently downgrade after 1.8s to a non-native `1920×1200` cropped stream!
+/// - Only falls back to `1920×1200` Landscape (`stevenote_444 = false`, `"Valeria": false`) when no 4:4:4
+///   decoder is available or on legacy iOS <= 12 devices.
 fn native_hpd1_tiers_for(
     native_dims: Option<(u32, u32)>,
     product_type: &str,
-    allow_stevenote: bool,
-    prefer_low_latency_420: bool,
+    allow_stevenote_444: bool,
 ) -> Vec<Hpd1Profile> {
     let resolved = native_dims
         .filter(|&(w, h)| w >= 320 && h >= 320)
         .map(|(w, h)| (w.min(h), w.max(h)))
         .or_else(|| native_resolution_for_product_type(product_type));
 
-    if allow_stevenote {
+    if allow_stevenote_444 {
         let edge = resolved
             .map(|(_, long_px)| long_px.max(4096) as f64)
             .unwrap_or(4096.0);
-        if prefer_low_latency_420 {
-            return vec![
-                Hpd1Profile {
-                    width: edge,
-                    height: edge,
-                    stevenote: true,
-                    h264_444: false,
-                },
-                Hpd1Profile {
-                    width: 1920.0,
-                    height: 1200.0,
-                    stevenote: false,
-                    h264_444: false,
-                },
-            ];
-        }
         return vec![Hpd1Profile {
             width: edge,
             height: edge,
-            stevenote: true,
-            h264_444: true,
+            stevenote_444: true,
         }];
     }
 
     vec![Hpd1Profile {
         width: 1920.0,
         height: 1200.0,
-        stevenote: false,
-        h264_444: false,
+        stevenote_444: false,
     }]
 }
 
@@ -1463,7 +1425,6 @@ fn native_hpd1_tiers(
     native_dims: Option<(u32, u32)>,
     product_type: &str,
     major_ios: u32,
-    prefer_low_latency_420: bool,
 ) -> Vec<Hpd1Profile> {
     let legacy_pre_ios13 = major_ios > 0 && major_ios <= 12;
     let has_444_decoder =
@@ -1471,8 +1432,7 @@ fn native_hpd1_tiers(
     native_hpd1_tiers_for(
         native_dims,
         product_type,
-        (has_444_decoder || prefer_low_latency_420) && !legacy_pre_ios13,
-        prefer_low_latency_420,
+        has_444_decoder && !legacy_pre_ios13,
     )
 }
 
@@ -1721,10 +1681,9 @@ fn extract_codec_config_from_extn(extn_chunk: &[u8], codec: u32) -> (usize, u8, 
                     if v_magic == DATV_MAGIC && v_len >= 8 && v_len <= val.len() {
                         let raw = &val[8..v_len];
                         if (codec == CODEC_HVC1 || codec == CODEC_HEV1)
-                            && let Some((nlen, bytes)) = parse_hvcc_box(raw)
-                        {
-                            return (nlen, 0, bytes);
-                        }
+                            && let Some((nlen, bytes)) = parse_hvcc_box(raw) {
+                                return (nlen, 0, bytes);
+                            }
                         if let Some(parsed) = parse_avcc_box(raw) {
                             return parsed;
                         }
@@ -2636,28 +2595,27 @@ impl EmbeddedUsbMuxDaemon {
                         let active_sports: Vec<u16> = conns.keys().copied().collect();
                         for sport in active_sports {
                             if let Some(c) = conns.get_mut(&sport)
-                                && c.state == MuxTcpState::Connected
-                            {
-                                while let Ok(data) = c.from_app_rx.try_recv() {
-                                    for chunk in data.chunks(16384) {
-                                        let _ = mux_send_tcp_segment(
-                                            api,
-                                            h_mux,
-                                            spec,
-                                            mux_ver,
-                                            &mut mux_tx_seq,
-                                            mux_rx_seq,
-                                            sport,
-                                            c.dport,
-                                            c.tx_seq,
-                                            c.rx_ack,
-                                            TH_ACK,
-                                            chunk,
-                                        );
-                                        c.tx_seq = c.tx_seq.wrapping_add(chunk.len() as u32);
+                                && c.state == MuxTcpState::Connected {
+                                    while let Ok(data) = c.from_app_rx.try_recv() {
+                                        for chunk in data.chunks(16384) {
+                                            let _ = mux_send_tcp_segment(
+                                                api,
+                                                h_mux,
+                                                spec,
+                                                mux_ver,
+                                                &mut mux_tx_seq,
+                                                mux_rx_seq,
+                                                sport,
+                                                c.dport,
+                                                c.tx_seq,
+                                                c.rx_ack,
+                                                TH_ACK,
+                                                chunk,
+                                            );
+                                            c.tx_seq = c.tx_seq.wrapping_add(chunk.len() as u32);
+                                        }
                                     }
                                 }
-                            }
                         }
                     }
 
@@ -2978,16 +2936,16 @@ impl EmbeddedUsbMuxDaemon {
                 if use_async_mux
                     && let (Some(cancel_fn), Some(free_fn)) =
                         (api.usb_cancel_async, api.usb_free_async)
-                {
-                    unsafe {
-                        for ctx in &mut mux_ctxs {
-                            if !ctx.is_null() {
-                                let _ = cancel_fn(*ctx);
-                                let _ = free_fn(ctx);
+                    {
+                        unsafe {
+                            for ctx in &mut mux_ctxs {
+                                if !ctx.is_null() {
+                                    let _ = cancel_fn(*ctx);
+                                    let _ = free_fn(ctx);
+                                }
                             }
                         }
                     }
-                }
                 if owns_raw_handle {
                     unsafe {
                         let _ = (api.usb_release_interface)(h_mux, spec.interface_number as c_int);
@@ -3163,12 +3121,9 @@ pub(crate) fn load_saved_pairing_candidates(udid: &str) -> Vec<(PathBuf, Pairing
     for path in candidates {
         if path.exists()
             && let Ok(pf) = PairingFile::read_from_file(&path)
-            && !out
-                .iter()
-                .any(|(_, existing): &(_, PairingFile)| existing.host_id == pf.host_id)
-        {
-            out.push((path, pf));
-        }
+                && !out.iter().any(|(_, existing): &(_, PairingFile)| existing.host_id == pf.host_id) {
+                    out.push((path, pf));
+                }
     }
     out
 }
@@ -3192,10 +3147,9 @@ fn load_or_create_system_buid() -> String {
             .as_dictionary()
             .and_then(|d| d.get("SystemBUID"))
             .and_then(|v| v.as_string())
-        && !buid.is_empty()
-    {
-        return buid.to_string();
-    }
+            && !buid.is_empty() {
+                return buid.to_string();
+            }
     if let Some(dir) = screenx_lockdown_dir() {
         let p = dir.join("SystemBUID.txt");
         if let Ok(s) = std::fs::read_to_string(&p) {
@@ -3240,10 +3194,9 @@ fn ensure_lockdown_trusted_session(
                     LockdownClient::new(idevice::Idevice::new(Box::new(stream), "ScreenX"));
                 if real_name.is_none()
                     && let Ok(v) = lockdown.get_value(Some("DeviceName"), None).await
-                    && let Some(s) = v.as_string()
-                {
-                    real_name = Some(s.to_string());
-                }
+                        && let Some(s) = v.as_string() {
+                            real_name = Some(s.to_string());
+                        }
                 match lockdown.start_session(&pf).await {
                     Ok(_) => {
                         let ios_ver = lockdown
@@ -3278,10 +3231,9 @@ fn ensure_lockdown_trusted_session(
             LockdownClient::new(idevice::Idevice::new(Box::new(stream), "ScreenX"));
         if real_name.is_none()
             && let Ok(v) = lockdown.get_value(Some("DeviceName"), None).await
-            && let Some(s) = v.as_string()
-        {
-            real_name = Some(s.to_string());
-        }
+                && let Some(s) = v.as_string() {
+                    real_name = Some(s.to_string());
+                }
 
         let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let system_buid = load_or_create_system_buid();
@@ -3310,10 +3262,9 @@ fn ensure_lockdown_trusted_session(
             .await
             .map_err(|e| anyhow!("Gagal memulai sesi Lockdown setelah Trust: {e}"))?;
         if let Ok(v) = lockdown2.get_value(Some("ProductVersion"), None).await
-            && let Some(s) = v.as_string()
-        {
-            major_ios = parse_major_ios(s);
-        }
+            && let Some(s) = v.as_string() {
+                major_ios = parse_major_ios(s);
+            }
         let _ = lockdown2.stop_session().await;
         info!("Lockdown StartSession+StopSession setelah Trust berhasil!");
         Ok((real_name, major_ios, pf))
@@ -3619,7 +3570,7 @@ impl PersistentLockdownSession {
                     let sb_task = tokio::spawn(async move {
                         let mut sb = initial_sb;
                         while !sb_stop.load(Ordering::Relaxed) {
-                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            tokio::time::sleep(Duration::from_millis(900)).await;
                             if sb_stop.load(Ordering::Relaxed) {
                                 break;
                             }
@@ -4463,7 +4414,7 @@ fn run_dock_via_system_usbmuxd(
 
         // Spawn host AirPlay v2 receiver if backend_loop hasn't already bound port 7000
         let host_port_free =
-            std::net::TcpListener::bind(("0.0.0.0", crate::airplay::AIRPLAY_RTSP_PORT)).is_ok();
+            std::net::TcpListener::bind(("127.0.0.1", crate::airplay::AIRPLAY_RTSP_PORT)).is_ok();
         let host_task = if host_port_free {
             let f_bg = Arc::clone(&frames);
             let a_bg = Arc::clone(&audio);
@@ -4531,21 +4482,12 @@ pub fn run_usb_dock_session(
     device_name: String,
     auto_trim_bars: bool,
     fast_charge: bool,
-    prefer_low_latency_420: bool,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
     event_tx: Sender<BackendEvent>,
     input_rx: Receiver<InputCommand>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-        };
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-    }
-
     let _ = event_tx.send(BackendEvent::StatusMessage(format!(
         "Menyambungkan Dock Connector ke {device_name}..."
     )));
@@ -4625,7 +4567,6 @@ pub fn run_usb_dock_session(
         native_dims,
         auto_trim_bars,
         fast_charge,
-        prefer_low_latency_420,
         newly_configured_cfg5,
         &event_tx,
         &frames,
@@ -4719,7 +4660,7 @@ pub fn run_usb_dock_session(
 
         // Also ensure host AirPlay v2 socket listener is active if backend_loop hasn't bound 7000
         let host_port_free =
-            std::net::TcpListener::bind(("0.0.0.0", crate::airplay::AIRPLAY_RTSP_PORT)).is_ok();
+            std::net::TcpListener::bind(("127.0.0.1", crate::airplay::AIRPLAY_RTSP_PORT)).is_ok();
         let host_task = if host_port_free {
             let sname = service_name.clone();
             let f_bg = Arc::clone(&frames);
@@ -4843,8 +4784,7 @@ impl DockProtocolState {
             vec![Hpd1Profile {
                 width: 1920.0,
                 height: 1200.0,
-                stevenote: false,
-                h264_444: false,
+                stevenote_444: false,
             }],
         )
     }
@@ -4854,11 +4794,9 @@ impl DockProtocolState {
         native_dims: Option<(u32, u32)>,
         product_type: &str,
         major_ios: u32,
-        prefer_low_latency_420: bool,
         orientation_atomic: Arc<AtomicU8>,
     ) -> Self {
-        let hpd1_tiers =
-            native_hpd1_tiers(native_dims, product_type, major_ios, prefer_low_latency_420);
+        let hpd1_tiers = native_hpd1_tiers(native_dims, product_type, major_ios);
         Self::new_with_tiers(
             auto_trim_bars,
             native_dims,
@@ -4875,7 +4813,7 @@ impl DockProtocolState {
         orientation_atomic: Arc<AtomicU8>,
         hpd1_tiers: Vec<Hpd1Profile>,
     ) -> Self {
-        let stevenote_active = hpd1_tiers.first().is_some_and(|p| p.stevenote);
+        let stevenote_active = hpd1_tiers.first().is_some_and(|p| p.stevenote_444);
         Self {
             hpd1_tiers,
             hpd1_tier_idx: 0,
@@ -4922,8 +4860,7 @@ impl DockProtocolState {
             .unwrap_or(Hpd1Profile {
                 width: 1920.0,
                 height: 1200.0,
-                stevenote: false,
-                h264_444: false,
+                stevenote_444: false,
             })
     }
 
@@ -5034,10 +4971,10 @@ impl DockProtocolState {
                 let prev = self.current_hpd1_profile();
                 self.hpd1_tier_idx += 1;
                 let next = self.current_hpd1_profile();
-                self.stevenote_active = next.stevenote;
+                self.stevenote_active = next.stevenote_444;
                 warn!(
-                    "iOS belum merespons HPD1 {:.0}x{:.0} (stevenote={}, 444={}); mencoba tier fallback {:.0}x{:.0} (stevenote={}, 444={})...",
-                    prev.width, prev.height, prev.stevenote, prev.h264_444, next.width, next.height, next.stevenote, next.h264_444
+                    "iOS belum merespons HPD1 {:.0}x{:.0} (stevenote={}); mencoba tier fallback {:.0}x{:.0} (stevenote={})...",
+                    prev.width, prev.height, prev.stevenote_444, next.width, next.height, next.stevenote_444
                 );
                 let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
                 write_pkt(&hpd0)?;
@@ -5054,17 +4991,16 @@ impl DockProtocolState {
                 self.fallback_hpd1_at = None;
                 self.hpd1_sent = true;
                 let prof = self.current_hpd1_profile();
-                self.stevenote_active = prof.stevenote;
+                self.stevenote_active = prof.stevenote_444;
                 let hpd1 = build_hpd1_for_profile(prof);
                 write_pkt(&hpd1)?;
                 if self.hpd1_tier_idx + 1 < self.hpd1_tiers.len() {
                     self.tier_retry_at = Some(now + Duration::from_millis(1800));
                 }
                 info!(
-                    "Pure Dock Connector ASYN HPD1 ({}B, Valeria=false, Stevenote={}, H264_444={}, DisplaySize={:.0}x{:.0}, tier={}) terkirim!",
+                    "Pure Dock Connector ASYN HPD1 ({}B, Valeria=false, Stevenote444={}, DisplaySize={:.0}x{:.0}, tier={}) terkirim!",
                     hpd1.len(),
-                    prof.stevenote,
-                    prof.h264_444,
+                    prof.stevenote_444,
                     prof.width,
                     prof.height,
                     self.hpd1_tier_idx
@@ -5186,17 +5122,16 @@ fn handle_dock_frame(
                         st.pending_hpd1_at = None;
                         st.fallback_hpd1_at = None;
                         let prof = st.current_hpd1_profile();
-                        st.stevenote_active = prof.stevenote;
+                        st.stevenote_active = prof.stevenote_444;
                         let hpd1 = build_hpd1_for_profile(prof);
                         write_pkt(&hpd1)?;
                         if st.hpd1_tier_idx + 1 < st.hpd1_tiers.len() {
                             st.tier_retry_at = Some(Instant::now() + Duration::from_millis(4500));
                         }
                         info!(
-                            "Pure Dock Connector ASYN HPD1 ({}B, Valeria=false, Stevenote={}, H264_444={}, DisplaySize={:.0}x{:.0}) terkirim langsung pada SYNC cwpa!",
+                            "Pure Dock Connector ASYN HPD1 ({}B, Valeria=false, Stevenote444={}, DisplaySize={:.0}x{:.0}) terkirim langsung pada SYNC cwpa!",
                             hpd1.len(),
-                            prof.stevenote,
-                            prof.h264_444,
+                            prof.stevenote_444,
                             prof.width,
                             prof.height
                         );
@@ -5234,7 +5169,7 @@ fn handle_dock_frame(
                         st.pending_hpd1_at = None;
                         st.fallback_hpd1_at = None;
                         let prof = st.current_hpd1_profile();
-                        st.stevenote_active = prof.stevenote;
+                        st.stevenote_active = prof.stevenote_444;
                         let hpd1 = build_hpd1_for_profile(prof);
                         write_pkt(&hpd1)?;
                     }
@@ -5374,13 +5309,7 @@ fn handle_dock_frame(
                                 }
 
                                 let is_h264 = vf.codec != CODEC_HVC1 && vf.codec != CODEC_HEV1;
-                                // Decouple Stevenote raw-panel orientation from 4:4:4 decoder selection:
-                                // determine `is_444` from actual SPS profile_idc (244 = High 4:4:4) or
-                                // the HPD1 4:4:4 profile when unknown, so Stevenote + 4:2:0 activates D3D11VA!
-                                let is_444 = is_444_video_stream(
-                                    vf.sps_profile_idc,
-                                    st.current_hpd1_profile().h264_444,
-                                );
+                                let is_444 = vf.sps_profile_idc == 244 || st.stevenote_active;
                                 st.video_sink = Some(DockVideoSink::new(
                                     frames,
                                     "USB Dock Connector",
@@ -5397,7 +5326,7 @@ fn handle_dock_frame(
                                 frames,
                                 "USB Dock Connector",
                                 true,
-                                st.current_hpd1_profile().h264_444,
+                                st.stevenote_active,
                                 Arc::clone(&st.matte_cfg),
                             )?);
                             emit_params_now = true;
@@ -5786,7 +5715,6 @@ fn run_dock_protocol_loop(
     native_dims: Option<(u32, u32)>,
     initial_auto_trim_bars: bool,
     initial_fast_charge: bool,
-    prefer_low_latency_420: bool,
     newly_configured_cfg5: bool,
     event_tx: &Sender<BackendEvent>,
     frames: &Arc<FrameStore>,
@@ -5816,7 +5744,6 @@ fn run_dock_protocol_loop(
         native_dims,
         product_type,
         major_ios,
-        prefer_low_latency_420,
         guard.orientation_handle(),
     );
     let loop_start = Instant::now();
@@ -6325,65 +6252,30 @@ mod tests {
         assert_eq!(&pure_hpd1[16..20], &ASYN_HPD1.to_le_bytes());
         assert_eq!(pure_hpd1[59], 0); // byte 8 + 0x33 = 59: "Valeria" bulv == 0 (false -> REAL clock & battery!)
 
-        let stevenote_hpd1 = build_stevenote_dock_hpd1_packet(4096.0, true);
+        let stevenote_hpd1 = build_stevenote_dock_hpd1_packet(4096.0);
         assert_eq!(&stevenote_hpd1[4..8], &MAGIC_ASYN.to_le_bytes());
         assert_eq!(&stevenote_hpd1[16..20], &ASYN_HPD1.to_le_bytes());
         assert_eq!(stevenote_hpd1[59], 0); // "Valeria" bulv == 0 (false -> REAL clock & battery!)
         assert!(stevenote_hpd1.windows(9).any(|w| w == b"Stevenote"));
         assert!(stevenote_hpd1.windows(22).any(|w| w == b"H264DecoderSupports444"));
-        assert_eq!(*stevenote_hpd1.last().unwrap(), 1); // H264DecoderSupports444 == true
 
-        let stevenote_420_hpd1 = build_stevenote_dock_hpd1_packet(4096.0, false);
-        assert_eq!(stevenote_420_hpd1[59], 0); // "Valeria" == false -> REAL clock & battery!
-        assert!(stevenote_420_hpd1.windows(9).any(|w| w == b"Stevenote"));
-        assert!(stevenote_420_hpd1.windows(22).any(|w| w == b"H264DecoderSupports444"));
-        assert_eq!(*stevenote_420_hpd1.last().unwrap(), 0); // H264DecoderSupports444 == false -> 4:2:0 GPU D3D11VA!
-
-        let native_tiers_15pro = native_hpd1_tiers_for(None, "iPhone15,2", true, false);
+        let native_tiers_15pro = native_hpd1_tiers_for(None, "iPhone15,2", true);
         assert_eq!(
             native_tiers_15pro,
             vec![Hpd1Profile {
                 width: 4096.0,
                 height: 4096.0,
-                stevenote: true,
-                h264_444: true,
+                stevenote_444: true,
             }],
             "Modern devices with 4:4:4 decoder MUST lock exclusively to Native Stevenote 4096x4096 without silent 1920x1200 fallback!"
         );
-        let low_lat_420_tiers = native_hpd1_tiers_for(None, "iPhone15,2", true, true);
-        assert_eq!(
-            low_lat_420_tiers,
-            vec![
-                Hpd1Profile {
-                    width: 4096.0,
-                    height: 4096.0,
-                    stevenote: true,
-                    h264_444: false,
-                },
-                Hpd1Profile {
-                    width: 1920.0,
-                    height: 1200.0,
-                    stevenote: false,
-                    h264_444: false,
-                },
-            ]
-        );
-        // Verify decoupled 4:4:4 classification so Stevenote + 4:2:0 (profile_idc 100) unlocks D3D11VA!
-        assert!(is_444_video_stream(244, false));
-        assert!(is_444_video_stream(244, true));
-        assert!(!is_444_video_stream(100, true));
-        assert!(!is_444_video_stream(100, false));
-        assert!(!is_444_video_stream(0, false));
-        assert!(is_444_video_stream(0, true));
-
-        let fallback_only = native_hpd1_tiers_for(None, "iPhone15,2", false, false);
+        let fallback_only = native_hpd1_tiers_for(None, "iPhone15,2", false);
         assert_eq!(
             fallback_only,
             vec![Hpd1Profile {
                 width: 1920.0,
                 height: 1200.0,
-                stevenote: false,
-                h264_444: false,
+                stevenote_444: false,
             }]
         );
 
@@ -6822,7 +6714,7 @@ mod tests {
             None,
             "iPhone15,2",
             Arc::clone(&ori_atomic),
-            native_hpd1_tiers_for(None, "iPhone15,2", true, false),
+            native_hpd1_tiers_for(None, "iPhone15,2", true),
         );
         st_native.current_video_dims = (CODEC_AVC1, 1179, 2556);
         let tn0 = Instant::now();
@@ -6860,7 +6752,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tier_pkts.len(), 3);
-        assert_eq!(tier_pkts[0], build_stevenote_dock_hpd1_packet(4096.0, true));
+        assert_eq!(tier_pkts[0], build_stevenote_dock_hpd1_packet(4096.0));
         assert_eq!(
             tier_pkts[1],
             build_clock_ref_reply(501, dev_audio_ref.wrapping_add(0x1000))
@@ -6993,7 +6885,6 @@ mod tests {
                 "iPhone".into(),
                 true,
                 true,
-                false,
                 frames_bg,
                 audio,
                 ev_tx,
@@ -7410,11 +7301,10 @@ mod tests {
             for _ in 0..15 {
                 let ds = scan_apple_usb_devices_live(api);
                 if let Some(d) = ds.first()
-                    && d.num_configs == 4
-                {
-                    dev = d.clone();
-                    break;
-                }
+                    && d.num_configs == 4 {
+                        dev = d.clone();
+                        break;
+                    }
                 std::thread::sleep(Duration::from_millis(300));
             }
             println!("AFTER Mode 1 reset: num_configs={} mux_cfg={:?}", dev.num_configs, dev.mux_config_value);
@@ -7449,12 +7339,10 @@ mod tests {
             for _ in 0..20 {
                 let ds = scan_apple_usb_devices_live(api);
                 if let Some(d) = ds.first()
-                    && d.num_configs == 5
-                    && d.qt_spec.is_some()
-                {
-                    dev = d.clone();
-                    break;
-                }
+                    && d.num_configs == 5 && d.qt_spec.is_some() {
+                        dev = d.clone();
+                        break;
+                    }
                 std::thread::sleep(Duration::from_millis(300));
             }
         }

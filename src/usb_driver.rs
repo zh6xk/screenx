@@ -369,6 +369,18 @@ mod win_impl {
     const SPDRP_DEVICEDESC: DWORD = 0x0000_0000;
     const SPDRP_SERVICE: DWORD = 0x0000_0004;
     const SPDRP_FRIENDLYNAME: DWORD = 0x0000_000C;
+    const SPDRP_ADDRESS: DWORD = 0x0000_001C;
+    const CM_REENUMERATE_SYNCHRONOUS: DWORD = 0x0000_0001;
+    const CM_GET_DEVICE_INTERFACE_LIST_PRESENT: DWORD = 0x0000_0000;
+    const IOCTL_USB_HUB_CYCLE_PORT: DWORD = 0x0022_0444;
+    const GENERIC_WRITE: DWORD = 0x4000_0000;
+    const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
+    const GUID_DEVINTERFACE_USB_HUB: GUID = GUID {
+        data1: 0xF18A_0E88,
+        data2: 0xC30C,
+        data3: 0x11D0,
+        data4: [0x88, 0x15, 0x00, 0xA0, 0xC9, 0x06, 0xBE, 0xD8],
+    };
 
     const SPOST_PATH: DWORD = 1;
     const INSTALLFLAG_FORCE: DWORD = 0x0000_0001;
@@ -623,6 +635,16 @@ mod win_impl {
             flags: DWORD,
             tmpl: HANDLE,
         ) -> HANDLE;
+        fn DeviceIoControl(
+            h_device: HANDLE,
+            dw_io_control_code: DWORD,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: DWORD,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: DWORD,
+            lp_bytes_returned: *mut DWORD,
+            lp_overlapped: *mut c_void,
+        ) -> BOOL;
         fn LocalFree(hmem: *mut c_void) -> *mut c_void;
     }
 
@@ -719,6 +741,31 @@ mod win_impl {
             dev_inst: DWORD,
             flags: DWORD,
         ) -> DWORD;
+        fn CM_Get_Parent(
+            pdn_dev_inst: *mut DWORD,
+            dn_dev_inst: DWORD,
+            ul_flags: DWORD,
+        ) -> DWORD;
+        fn CM_Get_Device_IDW(
+            dn_dev_inst: DWORD,
+            buffer: *mut u16,
+            buffer_len: DWORD,
+            ul_flags: DWORD,
+        ) -> DWORD;
+        fn CM_Get_Device_Interface_List_SizeW(
+            pul_len: *mut DWORD,
+            interface_class_guid: *const GUID,
+            p_device_id: *const u16,
+            ul_flags: DWORD,
+        ) -> DWORD;
+        fn CM_Get_Device_Interface_ListW(
+            interface_class_guid: *const GUID,
+            p_device_id: *const u16,
+            buffer: *mut u16,
+            buffer_len: DWORD,
+            ul_flags: DWORD,
+        ) -> DWORD;
+        fn CM_Reenumerate_DevNode(dn_dev_inst: DWORD, ul_flags: DWORD) -> DWORD;
     }
 
     #[link(name = "crypt32")]
@@ -1893,6 +1940,181 @@ mod win_impl {
         cycled
     }
 
+    /// Performs a true software USB hub port cycle (`IOCTL_USB_HUB_CYCLE_PORT`) + synchronous
+    /// parent hub re-enumeration so a freshly bound `libusb0.sys` device immediately disconnects
+    /// from the legacy `usbccgp`/MTP stack and re-enumerates live with zero cable unplug/replug.
+    fn try_cycle_usb_hub_port(pid: u16) -> bool {
+        #[repr(C)]
+        struct USB_CYCLE_PORT_PARAMS {
+            connection_index: DWORD,
+            status_returned: DWORD,
+        }
+
+        let target_prefix = format!("USB\\VID_{APPLE_VID:04X}&PID_{pid:04X}\\");
+        let enum_usb = to_wide("USB");
+        let set = unsafe {
+            SetupDiGetClassDevsW(
+                ptr::null(),
+                enum_usb.as_ptr(),
+                ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_ALLCLASSES,
+            )
+        };
+        if set.is_null() || set == INVALID_HANDLE_VALUE {
+            return false;
+        }
+
+        let mut cycled = false;
+        let mut idx = 0u32;
+        loop {
+            let mut dev_info = SP_DEVINFO_DATA {
+                cb_size: std::mem::size_of::<SP_DEVINFO_DATA>() as DWORD,
+                class_guid: GUID::default(),
+                dev_inst: 0,
+                reserved: 0,
+            };
+            if unsafe { SetupDiEnumDeviceInfo(set, idx, &mut dev_info) } == 0 {
+                break;
+            }
+            idx += 1;
+
+            let mut id_buf = [0u16; 320];
+            if unsafe {
+                SetupDiGetDeviceInstanceIdW(
+                    set,
+                    &mut dev_info,
+                    id_buf.as_mut_ptr(),
+                    id_buf.len() as DWORD,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                continue;
+            }
+            let upper = wide_to_string(&id_buf).to_ascii_uppercase();
+            if !upper.starts_with(&target_prefix) || upper.contains("&MI_") {
+                continue;
+            }
+
+            let mut port_num: DWORD = 0;
+            let mut reg_type: DWORD = 0;
+            let mut req: DWORD = 0;
+            let got_port = unsafe {
+                SetupDiGetDeviceRegistryPropertyW(
+                    set,
+                    &mut dev_info,
+                    SPDRP_ADDRESS,
+                    &mut reg_type,
+                    (&mut port_num as *mut DWORD).cast::<u8>(),
+                    std::mem::size_of::<DWORD>() as DWORD,
+                    &mut req,
+                )
+            } != 0
+                && port_num > 0;
+
+            let mut parent_inst: DWORD = 0;
+            if unsafe { CM_Get_Parent(&mut parent_inst, dev_info.dev_inst, 0) } != 0
+                || parent_inst == 0
+            {
+                continue;
+            }
+
+            if got_port {
+                let mut parent_id_buf = [0u16; 320];
+                if unsafe {
+                    CM_Get_Device_IDW(
+                        parent_inst,
+                        parent_id_buf.as_mut_ptr(),
+                        parent_id_buf.len() as DWORD,
+                        0,
+                    )
+                } == 0
+                {
+                    let mut list_len: DWORD = 0;
+                    if unsafe {
+                        CM_Get_Device_Interface_List_SizeW(
+                            &mut list_len,
+                            &GUID_DEVINTERFACE_USB_HUB,
+                            parent_id_buf.as_ptr(),
+                            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                        )
+                    } == 0
+                        && list_len > 1
+                    {
+                        let mut iface_buf = vec![0u16; list_len as usize];
+                        if unsafe {
+                            CM_Get_Device_Interface_ListW(
+                                &GUID_DEVINTERFACE_USB_HUB,
+                                parent_id_buf.as_ptr(),
+                                iface_buf.as_mut_ptr(),
+                                list_len,
+                                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+                            )
+                        } == 0
+                            && iface_buf[0] != 0
+                        {
+                            let hub_path = wide_to_string(&iface_buf);
+                            let hub_w = to_wide(&hub_path);
+                            let h_hub = unsafe {
+                                CreateFileW(
+                                    hub_w.as_ptr(),
+                                    GENERIC_READ | GENERIC_WRITE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    ptr::null_mut(),
+                                    OPEN_EXISTING,
+                                    0,
+                                    ptr::null_mut(),
+                                )
+                            };
+                            if !h_hub.is_null() && h_hub != INVALID_HANDLE_VALUE {
+                                let mut params = USB_CYCLE_PORT_PARAMS {
+                                    connection_index: port_num,
+                                    status_returned: 0,
+                                };
+                                let mut returned: DWORD = 0;
+                                let ok_ioctl = unsafe {
+                                    DeviceIoControl(
+                                        h_hub,
+                                        IOCTL_USB_HUB_CYCLE_PORT,
+                                        (&mut params as *mut USB_CYCLE_PORT_PARAMS)
+                                            .cast::<c_void>(),
+                                        std::mem::size_of::<USB_CYCLE_PORT_PARAMS>() as DWORD,
+                                        (&mut params as *mut USB_CYCLE_PORT_PARAMS)
+                                            .cast::<c_void>(),
+                                        std::mem::size_of::<USB_CYCLE_PORT_PARAMS>() as DWORD,
+                                        &mut returned,
+                                        ptr::null_mut(),
+                                    )
+                                };
+                                unsafe {
+                                    let _ = CloseHandle(h_hub);
+                                }
+                                if ok_ioctl != 0 {
+                                    info!(
+                                        "USB hub port cycle berhasil (hub={hub_path}, port={port_num}, PID=0x{pid:04X})"
+                                    );
+                                    cycled = true;
+                                } else {
+                                    warn!(
+                                        "IOCTL_USB_HUB_CYCLE_PORT gagal (port={port_num}, err={})",
+                                        unsafe { GetLastError() }
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = unsafe { CM_Reenumerate_DevNode(parent_inst, CM_REENUMERATE_SYNCHRONOUS) };
+        }
+
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(set);
+        }
+        cycled
+    }
+
     pub(super) fn install_driver_direct_impl(pid: u16, device_name: &str) -> Result<()> {
         info!("Memulai instalasi otomatis driver Composite Parent: {device_name} (VID_05AC&PID_{pid:04X})");
 
@@ -1990,8 +2212,10 @@ mod win_impl {
             "UpdateDriverForPlugAndPlayDevicesW berhasil untuk {hwid_str} (reboot_req={reboot_req})"
         );
 
-        // 3. If Windows requested a reboot or device still has a pending restart code,
-        //    soft-cycle the USB parent DevNode live so ZERO Windows restart is needed!
+        // 3. Re-enumerate the USB device live so ZERO cable unplug/replug & ZERO Windows restart is needed!
+        //    First try DevNode soft-cycle; if still not ready (e.g. legacy usbccgp/MTP held a handle or
+        //    Windows flagged CM_PROB_NEED_RESTART), fire a true software USB hub port cycle
+        //    (`IOCTL_USB_HUB_CYCLE_PORT` + `CM_Reenumerate_DevNode`).
         let check_ready = || -> bool {
             scan_apple_composite_parents_impl()
                 .iter()
@@ -2001,26 +2225,39 @@ mod win_impl {
         if reboot_req != 0 || !check_ready() {
             info!("Melakukan re-enumerasi USB live agar driver libusb0 aktif tanpa restart Windows...");
             let _ = soft_cycle_apple_usb_parent(pid);
+            let settle = Instant::now();
+            while settle.elapsed() < Duration::from_millis(1200) {
+                if check_ready() {
+                    info!("Driver {device_name} (libusb0) aktif 100% tanpa restart!");
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            info!("Menjalankan software USB hub port cycle (IOCTL_USB_HUB_CYCLE_PORT) untuk PID=0x{pid:04X}...");
+            let _ = try_cycle_usb_hub_port(pid);
         }
 
         let wait_start = Instant::now();
-        while wait_start.elapsed() < Duration::from_secs(5) {
+        let mut retried_cycle = false;
+        while wait_start.elapsed() < Duration::from_secs(10) {
             if check_ready() {
-                info!("Driver {device_name} (libusb0) aktif 100% tanpa restart!");
+                // Allow a brief settle so the `\\.\libusb0-XXXX` device interface finishes registering
+                std::thread::sleep(Duration::from_millis(300));
+                info!("Driver {device_name} (libusb0) aktif 100% tanpa restart/cabut-colok!");
                 return Ok(());
+            }
+            if !retried_cycle && wait_start.elapsed() >= Duration::from_secs(4) {
+                retried_cycle = true;
+                let _ = soft_cycle_apple_usb_parent(pid);
+                let _ = try_cycle_usb_hub_port(pid);
             }
             std::thread::sleep(Duration::from_millis(250));
         }
 
-        // One final soft cycle attempt if still settling
-        let _ = soft_cycle_apple_usb_parent(pid);
-        std::thread::sleep(Duration::from_millis(600));
-        if check_ready() {
-            Ok(())
-        } else {
-            // Driver is already bound in registry; cabut-colok kabel USB if OS held an old child handle
-            Ok(())
+        if !check_ready() {
+            warn!("Driver {device_name} (PID=0x{pid:04X}) terpasang di registry tetapi DevNode belum siap sepenuhnya");
         }
+        Ok(())
     }
 
     pub(super) fn run_elevated_driver_helper_impl(pid: u16, device_name: &str) -> Result<()> {

@@ -2,7 +2,7 @@
 ; Build via: .\scripts\build-installer.ps1  (or: ISCC.exe installer\ScreenX.iss)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.15"
+  #define MyAppVersion "0.0.16"
 #endif
 
 #ifndef BinDir

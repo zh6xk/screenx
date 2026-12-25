@@ -431,6 +431,7 @@ pub struct FrameStore {
     native_stage_active: AtomicBool,
     hw_decoder_mode: AtomicU8,
     color_space_mode: AtomicU8,
+    prefer_hevc_444: AtomicBool,
     stats: Mutex<StreamStats>,
     repaint_cb: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     vcam_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
@@ -474,6 +475,7 @@ impl FrameStore {
             native_stage_active: AtomicBool::new(false),
             hw_decoder_mode: AtomicU8::new(HwDecoderMode::Auto as u8),
             color_space_mode: AtomicU8::new(VideoColorSpace::Bt601 as u8),
+            prefer_hevc_444: AtomicBool::new(true),
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
@@ -549,6 +551,14 @@ impl FrameStore {
 
     pub fn set_hw_decoder_label(&self, label: impl Into<String>) {
         self.stats.lock().hw_decoder_active = label.into();
+    }
+
+    pub fn prefer_hevc_444(&self) -> bool {
+        self.prefer_hevc_444.load(Ordering::Relaxed)
+    }
+
+    pub fn set_prefer_hevc_444(&self, enabled: bool) {
+        self.prefer_hevc_444.store(enabled, Ordering::Relaxed);
     }
 
     pub fn yuv_pool_handle(&self) -> Arc<Mutex<Vec<Vec<u8>>>> {
@@ -1278,6 +1288,8 @@ pub struct DisplaySettings {
     pub vsync_mode: VSyncMode,
     #[serde(default = "default_true")]
     pub anti_aliasing: bool,
+    #[serde(default = "default_true")]
+    pub prefer_hevc_444: bool,
     #[serde(default)]
     pub show_stream_info: bool,
     #[serde(default)]
@@ -1316,6 +1328,7 @@ impl Default for DisplaySettings {
             color_space: VideoColorSpace::Bt601,
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
+            prefer_hevc_444: true,
             show_stream_info: false,
             language: crate::i18n::AppLanguage::English,
         }
@@ -1447,6 +1460,7 @@ mod tests {
         assert!(!s.minimize_to_tray);
         assert!(s.auto_popup_on_usb);
         assert!(s.auto_check_updates);
+        assert!(s.prefer_hevc_444);
     }
 
     #[test]

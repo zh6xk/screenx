@@ -73,6 +73,7 @@ pub enum ActiveDrawer {
 pub struct SettingsActions {
     pub effects_dirty: bool,
     pub auto_trim_changed: Option<bool>,
+    pub hevc_444_changed: Option<bool>,
     pub fast_charge_changed: Option<bool>,
     pub audio_device_changed: Option<String>,
     pub refresh_audio_devices: bool,
@@ -537,6 +538,13 @@ pub fn draw_display_drawer(
 
                 ui.add_space(1.0);
                 ui.checkbox(&mut settings.anti_aliasing, t.anti_aliasing);
+                if ui
+                    .checkbox(&mut settings.prefer_hevc_444, t.prefer_hevc_444)
+                    .on_hover_text(t.prefer_hevc_444_tip)
+                    .changed()
+                {
+                    actions.hevc_444_changed = Some(settings.prefer_hevc_444);
+                }
                 if ui
                     .checkbox(&mut settings.dock_auto_trim_bars, t.auto_trim_bars)
                     .changed()

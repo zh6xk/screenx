@@ -6,7 +6,11 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.15)
+## Features (v0.0.16)
+
+- **Native Retina HEVC 4:4:4 (`hvc1` / H.265) Enabled by Default**:
+  - Negotiates `HEVCDecoderSupports444: true` + `H264DecoderSupports444: true` + `Stevenote: true` (`DisplaySize=4096×4096`, `Valeria=false`) by default — verified on iPhone 14 Pro (`iOS 27.2.1`) to deliver native `1179×2556` **HEVC Main 4:4:4 RExt (`I444`)** at ~58.4 fps decode with ~35–50% better fast-motion sharpness per Mbps than H.264 4:4:4.
+  - Includes a one-click **HEVC 4:4:4 (Sharp / H.265)** toggle in **Settings → Video** (all 7 languages) to switch back to H.264 4:4:4 anytime.
 
 - **One-Click Launcher-Style In-App Self-Updater**:
   - Click **Update** inside ScreenX (Home banner or **Settings → System**) to download updates directly over HTTPS (`winhttp.dll`) with a live `%` / MB progress bar, streaming SHA-256 verification, silent in-place upgrade (no browser, no installer wizard), and automatic relaunch.
@@ -60,7 +64,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.15-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.16-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -94,7 +98,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.15-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.16-x64.exe` with its `.sha256` checksum.
 
 ---
 

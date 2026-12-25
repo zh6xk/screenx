@@ -164,6 +164,7 @@ impl ScreenXApp {
         let last_always_on_top = settings.always_on_top;
         let last_saved_settings = settings.clone();
         let auto_check_updates = settings.auto_check_updates && pinned_udid.is_none();
+        frames.set_prefer_hevc_444(settings.prefer_hevc_444);
 
         let initial_status = settings.language.strings().status_ready_usb.to_string();
 
@@ -2755,6 +2756,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut run_ocr = false;
                 let mut close_drawer = false;
                 let mut auto_trim_changed: Option<bool> = None;
+                let mut hevc_444_changed: Option<bool> = None;
                 let mut fast_charge_changed: Option<bool> = None;
                 let mut audio_device_changed: Option<String> = None;
                 let mut refresh_audio_devices = false;
@@ -2892,6 +2894,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     self.effects_dirty = true;
                                 }
                                 auto_trim_changed = acts.auto_trim_changed;
+                                hevc_444_changed = acts.hevc_444_changed;
                                 fast_charge_changed = acts.fast_charge_changed;
                                 audio_device_changed = acts.audio_device_changed;
                                 refresh_audio_devices = acts.refresh_audio_devices;
@@ -2945,6 +2948,16 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                         t.toast_auto_trim_on
                     } else {
                         t.toast_auto_trim_off
+                    };
+                    self.toast = Some((msg.to_string(), Instant::now()));
+                }
+                if let Some(enabled) = hevc_444_changed {
+                    let t = self.settings.language.strings();
+                    self.frames.set_prefer_hevc_444(enabled);
+                    let msg = if enabled {
+                        t.toast_hevc_444_next_on
+                    } else {
+                        t.toast_hevc_444_next_off
                     };
                     self.toast = Some((msg.to_string(), Instant::now()));
                 }
@@ -3481,10 +3494,10 @@ mod tests {
         ];
         let audio_devs: Vec<String> = vec!["Speakers (Realtek High Definition Audio - Very Long Name)".into()];
         let rel = ReleaseInfo {
-            tag_name: "v0.0.15".into(),
-            version: "0.0.15".into(),
-            download_url: "https://github.com/zh6xk/screenx/releases/download/v0.0.15/ScreenX-Setup-0.0.15-x64.exe".into(),
-            release_url: "https://github.com/zh6xk/screenx/releases/tag/v0.0.15".into(),
+            tag_name: "v0.0.16".into(),
+            version: "0.0.16".into(),
+            download_url: "https://github.com/zh6xk/screenx/releases/download/v0.0.16/ScreenX-Setup-0.0.16-x64.exe".into(),
+            release_url: "https://github.com/zh6xk/screenx/releases/tag/v0.0.16".into(),
             sha256_url: None,
             asset_size: Some(26_000_000),
         };

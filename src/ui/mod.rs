@@ -2294,10 +2294,12 @@ impl ScreenXApp {
         };
 
         if use_native_stage {
-            // Release any temporary 12 MB RGBA OCR texture immediately when native D3D11 stage resumes
+            // Release temporary ~12 MB RGBA OCR texture and ~12-24 MB CPU ColorImage cache
+            // immediately when native D3D11 stage resumes.
             if self.texture.is_some() {
                 self.texture = None;
                 self.last_uploaded_seq = 0;
+                self.frames.clear_rgba_cache();
             }
             return;
         }

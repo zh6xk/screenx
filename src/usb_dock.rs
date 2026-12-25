@@ -4501,6 +4501,14 @@ pub fn run_usb_dock_session(
     input_rx: Receiver<InputCommand>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+
     let _ = event_tx.send(BackendEvent::StatusMessage(format!(
         "Menyambungkan Dock Connector ke {device_name}..."
     )));
@@ -5584,7 +5592,7 @@ fn drain_framed_packets(
     if *rx_pos > 0 && (*rx_pos >= rx_buf.len() || *rx_pos >= 512 * 1024) {
         rx_buf.drain(..*rx_pos);
         *rx_pos = 0;
-        if rx_buf.is_empty() && rx_buf.capacity() > 2 * 1024 * 1024 {
+        if rx_buf.is_empty() && rx_buf.capacity() > 1024 * 1024 {
             rx_buf.shrink_to(512 * 1024);
         }
     }
@@ -5784,6 +5792,15 @@ fn run_dock_protocol_loop(
         st.sync_stevenote_orientation(frames, false);
     };
 
+    // Sync USB Fast Charge BEFORE Phase 1 handshake reads on warm-adopted CFG=5 reconnects!
+    // Sending this blocking control transfer (up to 600ms) right after SYNC_CVRP/ASYN_NEED stalled
+    // initial ASYN_FEED reaping and triggered iOS `ConsumedAtLeast16msLate` low-Mbps QoS latching.
+    if !newly_configured_cfg5 {
+        let fc = cur_fast_charge.get();
+        let rc = unsafe { send_apple_usb_fast_charge_raw(api, h_raw, fc, 600) };
+        info!("USB Fast Charge pre-synced on warm-adopted CFG=5 session: enabled={fc}, rc={rc}");
+    }
+
     // Phase 1: Synchronous initial handshake read
     // Short 40ms timeout ensures +5ms HPA1 and +100ms PING / HPD1 timers fire with millisecond precision!
     let mut hs_buf = vec![0u8; URB_BUF_SIZE];
@@ -5847,6 +5864,9 @@ fn run_dock_protocol_loop(
         }
     }
 
+    // Reclaim the 64 KB handshake scratch buffer immediately before Phase 2 starts.
+    drop(hs_buf);
+
     if stop.load(Ordering::Relaxed) {
         perform_graceful_dock_teardown(
             api,
@@ -5864,14 +5884,7 @@ fn run_dock_protocol_loop(
         return Ok(());
     }
 
-    // On warm-adopted CFG=5 reconnects, apply the user's USB Fast Charge preference once handshake completes
-    if !newly_configured_cfg5 {
-        let fc = cur_fast_charge.get();
-        let rc = unsafe { send_apple_usb_fast_charge_raw(api, h_raw, fc, 600) };
-        info!("USB Fast Charge synced on warm-adopted CFG=5 session: enabled={fc}, rc={rc}");
-    }
-
-    // Phase 2: 4-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
+    // Phase 2: 16-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
     if let (Some(setup_fn), Some(submit_fn), Some(reap_fn), Some(cancel_fn), Some(free_fn)) = (
         api.usb_bulk_setup_async,
         api.usb_submit_async,

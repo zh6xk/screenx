@@ -801,6 +801,15 @@ impl FrameStore {
         self.yuv_pacing_queue.lock().clear();
     }
 
+    /// Reclaims temporary CPU-side RGBA OCR/fallback buffers (`latest` + `image_pool`) without
+    /// touching the active zero-copy YUV stream (`latest_yuv`).
+    pub fn clear_rgba_cache(&self) {
+        *self.latest.lock() = None;
+        let mut p = self.image_pool.lock();
+        p.clear();
+        p.shrink_to_fit();
+    }
+
     pub fn clear(&self) {
         *self.latest.lock() = None;
         *self.latest_yuv.lock() = None;
@@ -1438,5 +1447,19 @@ mod tests {
         assert!(!s.minimize_to_tray);
         assert!(s.auto_popup_on_usb);
         assert!(s.auto_check_updates);
+    }
+
+    #[test]
+    fn test_clear_rgba_cache_preserves_latest_yuv() {
+        let frames = FrameStore::new();
+        let data = vec![128u8; 4 * 4 + 2 * 2 * 2];
+        let yuv = YuvVideoFrame::from_packed(4, 4, YuvChromaLayout::I420, true, data, 1, None);
+        frames.push_yuv_frame(yuv, "H.264", "test");
+        assert!(frames.latest().is_some());
+        assert!(frames.has_cached_rgba());
+
+        frames.clear_rgba_cache();
+        assert!(!frames.has_cached_rgba());
+        assert!(frames.latest_yuv().is_some());
     }
 }

@@ -6,7 +6,12 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.13)
+## Features (v0.0.14)
+
+- **Consistent Plug-In Bitrate & Lower RAM Overhead**:
+  - Moved warm-adopted `CFG=5` USB Fast Charge syncing before Phase 1 handshake reads so a blocking vendor control transfer can no longer stall `ASYN_FEED` startup past iOS's 16.67 ms QoS threshold.
+  - Raised the USB Dock ingest thread priority to `THREAD_PRIORITY_ABOVE_NORMAL` so `ASYN_NEED` replies stay deterministic under background load.
+  - Reclaimed temporary CPU RGBA/OCR caches (`FrameStore::clear_rgba_cache()`), dropped the 64 KB handshake buffer after Phase 1, and tightened `rx_buf` shrink threshold (`> 1 MB → 512 KB`).
 
 - **Fresh Blue UI, Accordion Settings & Smooth Controls**:
   - Updated Dark (**Midnight Sapphire**) & Light (**Ice-Blue**) palettes with crisp azure accents across the titlebar, inspector, PiP bar, and status chrome.
@@ -49,7 +54,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.13-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.14-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -83,7 +88,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.13-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.14-x64.exe` with its `.sha256` checksum.
 
 ---
 

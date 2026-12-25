@@ -6,7 +6,13 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.12)
+## Features (v0.0.13)
+
+- **Fresh Blue UI, Accordion Settings & Smooth Controls**:
+  - Updated Dark (**Midnight Sapphire**) & Light (**Ice-Blue**) palettes with crisp azure accents across the titlebar, inspector, PiP bar, and status chrome.
+  - Collapsible single-open **Settings** accordions (**Devices**, **Video**, **Audio & Recording**, **Appearance**, **System**) with a **Show All / Single** pill toggle in all 7 languages.
+  - Smooth native window dragging & resizing via `GetCursorPos` + `PostMessageW` (drag from the top bar or directly on the video stage in windowed mode).
+  - Flicker-free & ghost-free live **Decoder** switching (`stop_and_join`, global monotonic frame sequence IDs, pacing queue clear without black blink, and zero teardown on 4:4:4 mode changes).
 
 - **Pure Rust Win32 + Direct3D 11 Architecture (Wired USB Only)**:
   - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL driver overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
@@ -43,7 +49,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.12-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.13-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -77,7 +83,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.12-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.13-x64.exe` with its `.sha256` checksum.
 
 ---
 

@@ -2,7 +2,7 @@
 ; Build via: .\scripts\build-installer.ps1  (or: ISCC.exe installer\ScreenX.iss)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.14"
+  #define MyAppVersion "0.0.15"
 #endif
 
 #ifndef BinDir
@@ -197,6 +197,16 @@ function InitializeUninstall(): Boolean;
 begin
   StopRunningScreenX();
   Result := True;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssDone) and (ExpandConstant('{param:RELAUNCH|0}') = '1') then
+  begin
+    Exec(ExpandConstant('{app}\{#MyAppExeName}'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

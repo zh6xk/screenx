@@ -12,7 +12,7 @@ use crate::ui::theme::{
     MacPalette, UiIcon, accordion_section_card, drawer_header, ink_pill_button, paint_icon,
     section_card, segment_button, semibold, tactile_pill_slider, tokens,
 };
-use crate::updater::ReleaseInfo;
+use crate::updater::{ReleaseInfo, UpdateInstallState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
@@ -80,7 +80,7 @@ pub struct SettingsActions {
     pub replay_duration_changed: Option<u16>,
     pub save_replay_now: bool,
     pub check_updates_now: bool,
-    pub download_update_url: Option<String>,
+    pub start_update_install: Option<ReleaseInfo>,
     pub switch_usb_device: Option<(String, String)>,
     pub open_device_window: Option<String>,
     pub open_recordings: bool,
@@ -102,6 +102,7 @@ pub struct DisplayDrawerContext<'a> {
     pub replay_saving: bool,
     pub update_checking: bool,
     pub available_update: Option<&'a ReleaseInfo>,
+    pub update_state: &'a UpdateInstallState,
     pub show_close: bool,
 }
 
@@ -1149,92 +1150,159 @@ pub fn draw_display_drawer(
                 ui.checkbox(&mut settings.auto_check_updates, t.auto_check_updates);
 
                 ui.add_space(2.0);
-                if let Some(rel) = dctx.available_update {
-                    ui.horizontal(|ui| {
-                        let row_w = ui.available_width();
-                        let txt_w = (row_w - 86.0).max(56.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(txt_w, 24.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_max_width(txt_w);
-                                ui.add(
-                                    egui::Label::new(semibold(
-                                        format!("{} v{}", t.update_available_prefix, rel.version),
-                                        tokens::text::CAPTION,
-                                        palette.accent,
-                                    ))
-                                    .truncate(),
-                                );
-                            },
+                match dctx.update_state {
+                    UpdateInstallState::Downloading {
+                        version,
+                        downloaded,
+                        total,
+                    } => {
+                        let frac = if *total > 0 {
+                            (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let label = if *total > 0 {
+                            format!(
+                                "{} v{} • {:.0}% ({:.1}/{:.1} MB)",
+                                t.update_downloading_prefix,
+                                version,
+                                frac * 100.0,
+                                *downloaded as f64 / 1_048_576.0,
+                                *total as f64 / 1_048_576.0
+                            )
+                        } else {
+                            format!(
+                                "{} v{} • {:.1} MB",
+                                t.update_downloading_prefix,
+                                version,
+                                *downloaded as f64 / 1_048_576.0
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(semibold(label, tokens::text::MICRO, palette.accent))
+                                .truncate(),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_sized(
-                                    Vec2::new(76.0, 24.0),
-                                    egui::Button::new(semibold(
-                                        t.download_update_btn,
-                                        tokens::text::CAPTION,
-                                        Color32::WHITE,
-                                    ))
-                                    .fill(palette.accent)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                    .truncate(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                actions.download_update_url = Some(rel.download_url.clone());
-                            }
-                        });
-                    });
-                } else {
-                    ui.horizontal(|ui| {
-                        let row_w = ui.available_width();
-                        let txt_w = (row_w - 108.0).max(56.0);
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(txt_w, 24.0),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_max_width(txt_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(concat!("ScreenX v", env!("CARGO_PKG_VERSION")))
-                                            .size(tokens::text::MICRO)
-                                            .color(palette.text_muted),
-                                    )
-                                    .truncate(),
-                                );
-                            },
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_height(6.0)
+                                .fill(palette.accent),
                         );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let lbl = if dctx.update_checking {
-                                t.checking_updates
-                            } else {
-                                t.check_updates_btn
-                            };
-                            if ui
-                                .add_enabled(
-                                    !dctx.update_checking,
-                                    egui::Button::new(semibold(
-                                        lbl,
-                                        tokens::text::CAPTION,
-                                        palette.text_primary,
-                                    ))
-                                    .fill(palette.control_bg)
-                                    .stroke(Stroke::new(1.0, palette.border))
-                                    .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                    .min_size(Vec2::new(98.0, 24.0))
-                                    .truncate(),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                actions.check_updates_now = true;
-                            }
+                    }
+                    UpdateInstallState::Verifying { version } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(semibold(
+                                format!("{} v{}", t.update_verifying, version),
+                                tokens::text::CAPTION,
+                                palette.accent,
+                            ));
                         });
-                    });
+                    }
+                    UpdateInstallState::Installing { version } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(semibold(
+                                format!("{} v{}", t.update_restarting, version),
+                                tokens::text::CAPTION,
+                                palette.accent,
+                            ));
+                        });
+                    }
+                    UpdateInstallState::Idle => {
+                        if let Some(rel) = dctx.available_update {
+                            ui.horizontal(|ui| {
+                                let row_w = ui.available_width();
+                                let txt_w = (row_w - 92.0).max(56.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(txt_w, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(txt_w);
+                                        ui.add(
+                                            egui::Label::new(semibold(
+                                                format!(
+                                                    "{} v{}",
+                                                    t.update_available_prefix, rel.version
+                                                ),
+                                                tokens::text::CAPTION,
+                                                palette.accent,
+                                            ))
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_sized(
+                                            Vec2::new(82.0, 24.0),
+                                            egui::Button::new(semibold(
+                                                t.download_update_btn,
+                                                tokens::text::CAPTION,
+                                                Color32::WHITE,
+                                            ))
+                                            .fill(palette.accent)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                            .truncate(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.start_update_install = Some(rel.clone());
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                let row_w = ui.available_width();
+                                let txt_w = (row_w - 108.0).max(56.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(txt_w, 24.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(txt_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(concat!(
+                                                    "ScreenX v",
+                                                    env!("CARGO_PKG_VERSION")
+                                                ))
+                                                .size(tokens::text::MICRO)
+                                                .color(palette.text_muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let lbl = if dctx.update_checking {
+                                        t.checking_updates
+                                    } else {
+                                        t.check_updates_btn
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !dctx.update_checking,
+                                            egui::Button::new(semibold(
+                                                lbl,
+                                                tokens::text::CAPTION,
+                                                palette.text_primary,
+                                            ))
+                                            .fill(palette.control_bg)
+                                            .stroke(Stroke::new(1.0, palette.border))
+                                            .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                            .min_size(Vec2::new(98.0, 24.0))
+                                            .truncate(),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.check_updates_now = true;
+                                    }
+                                });
+                            });
+                        }
+                    }
                 }
                 },
             );

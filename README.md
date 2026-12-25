@@ -6,7 +6,13 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ---
 
-## Features (v0.0.14)
+## Features (v0.0.15)
+
+- **One-Click Launcher-Style In-App Self-Updater**:
+  - Click **Update** inside ScreenX (Home banner or **Settings → System**) to download updates directly over HTTPS (`winhttp.dll`) with a live `%` / MB progress bar, streaming SHA-256 verification, silent in-place upgrade (no browser, no installer wizard), and automatic relaunch.
+- **Faster USB Handshake & Bitrate Diagnostics**:
+  - Pre-allocates the 16×64 KB async URB ring and warms `avcodec-61.dll` before Phase 1 handshake reads (reusing `buffers[0]` to save 64 KB RAM and remove transition stalls right after `SYNC_CVRP`).
+  - Logs `ASYN_NEED` write failures and periodic 15s stream bitrate/FPS stats to `session.log`.
 
 - **Consistent Plug-In Bitrate & Lower RAM Overhead**:
   - Moved warm-adopted `CFG=5` USB Fast Charge syncing before Phase 1 handshake reads so a blocking vendor control transfer can no longer stall `ASYN_FEED` startup past iOS's 16.67 ms QoS threshold.
@@ -54,7 +60,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 ## Installation
 
 ### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.14-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+1. Download **`ScreenX-Setup-0.0.15-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
 3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
 
@@ -88,7 +94,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.14-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.15-x64.exe` with its `.sha256` checksum.
 
 ---
 

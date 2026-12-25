@@ -30,7 +30,11 @@ use crate::ui::theme::{
     MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
     paint_icon, section_card, semibold, semibold_family, tokens,
 };
-use crate::updater::{ReleaseInfo, UpdateCheckOutcome, check_latest_release, open_url_in_browser};
+use crate::updater::{
+    ReleaseInfo, UpdateCheckOutcome, UpdateInstallMsg, UpdateInstallState, check_latest_release,
+    cleanup_stale_update_files, download_and_verify_update, launch_silent_installer,
+    open_url_in_browser,
+};
 use crate::vcam::VirtualCamBridge;
 use crate::window_fx;
 
@@ -85,8 +89,12 @@ pub struct ScreenXApp {
     update_checking: bool,
     update_manual_check: bool,
     available_update: Option<ReleaseInfo>,
+    update_state: UpdateInstallState,
     update_rx: Receiver<Result<UpdateCheckOutcome, String>>,
     update_tx: Sender<Result<UpdateCheckOutcome, String>>,
+    update_install_rx: Receiver<UpdateInstallMsg>,
+    update_install_tx: Sender<UpdateInstallMsg>,
+    pending_update_exit: bool,
     popup_requested: bool,
 
     // Video GPU texture & dedicated Direct3D 11 / Direct3D 9 / OpenGL child-HWND stage
@@ -151,6 +159,8 @@ impl ScreenXApp {
         let (replay_done_tx, replay_done_rx) = unbounded();
         let (folder_pick_tx, folder_pick_rx) = unbounded();
         let (update_tx, update_rx) = unbounded();
+        let (update_install_tx, update_install_rx) = unbounded();
+        cleanup_stale_update_files();
         let last_always_on_top = settings.always_on_top;
         let last_saved_settings = settings.clone();
         let auto_check_updates = settings.auto_check_updates && pinned_udid.is_none();
@@ -193,8 +203,12 @@ impl ScreenXApp {
             update_checking: false,
             update_manual_check: false,
             available_update: None,
+            update_state: UpdateInstallState::Idle,
             update_rx,
             update_tx,
+            update_install_rx,
+            update_install_tx,
+            pending_update_exit: false,
             popup_requested: false,
             texture: None,
             last_uploaded_seq: 0,
@@ -431,7 +445,7 @@ impl ScreenXApp {
     }
 
     fn trigger_update_check(&mut self, manual: bool) {
-        if self.update_checking {
+        if self.update_checking || self.update_state.is_busy() {
             return;
         }
         self.update_checking = true;
@@ -447,6 +461,31 @@ impl ScreenXApp {
                 frames.request_repaint();
             })
             .ok();
+    }
+
+    fn start_in_app_update(&mut self, rel: ReleaseInfo) {
+        if self.update_state.is_busy() {
+            return;
+        }
+        if !rel.is_direct_installer() {
+            open_url_in_browser(&rel.download_url);
+            return;
+        }
+        self.update_state = UpdateInstallState::Downloading {
+            version: rel.version.clone(),
+            downloaded: 0,
+            total: rel.asset_size.unwrap_or(0),
+        };
+        let tx = self.update_install_tx.clone();
+        let frames = Arc::clone(&self.frames);
+        let wake_frames = Arc::clone(&self.frames);
+        std::thread::Builder::new()
+            .name("screenx-self-updater".into())
+            .spawn(move || {
+                download_and_verify_update(&rel, &tx, move || wake_frames.request_repaint());
+            })
+            .ok();
+        frames.request_repaint();
     }
 
     fn launch_device_window(&mut self, udid: &str) {
@@ -1113,6 +1152,58 @@ impl ScreenXApp {
                 Err(err) => {
                     self.toast = Some((
                         format!("{} {err}", t.toast_replay_failed_prefix),
+                        Instant::now(),
+                    ));
+                }
+            }
+        }
+
+        while let Ok(msg) = self.update_install_rx.try_recv() {
+            let t = self.settings.language.strings();
+            match msg {
+                UpdateInstallMsg::Progress { downloaded, total } => {
+                    if let UpdateInstallState::Downloading { version, .. } = &self.update_state {
+                        let ver = version.clone();
+                        self.update_state = UpdateInstallState::Downloading {
+                            version: ver,
+                            downloaded,
+                            total,
+                        };
+                    }
+                }
+                UpdateInstallMsg::Verifying => {
+                    if let Some(rel) = &self.available_update {
+                        self.update_state = UpdateInstallState::Verifying {
+                            version: rel.version.clone(),
+                        };
+                    }
+                }
+                UpdateInstallMsg::ReadyToInstall {
+                    installer_path,
+                    version,
+                } => match launch_silent_installer(&installer_path) {
+                    Ok(()) => {
+                        self.update_state = UpdateInstallState::Installing {
+                            version: version.clone(),
+                        };
+                        self.toast = Some((
+                            format!("{} v{version}", t.update_restarting),
+                            Instant::now(),
+                        ));
+                        self.pending_update_exit = true;
+                    }
+                    Err(err) => {
+                        self.update_state = UpdateInstallState::Idle;
+                        self.toast = Some((
+                            format!("{} {err}", t.update_install_failed_prefix),
+                            Instant::now(),
+                        ));
+                    }
+                },
+                UpdateInstallMsg::Failed(err) => {
+                    self.update_state = UpdateInstallState::Idle;
+                    self.toast = Some((
+                        format!("{} {err}", t.update_install_failed_prefix),
                         Instant::now(),
                     ));
                 }
@@ -1820,40 +1911,98 @@ impl ScreenXApp {
                     }
                 });
 
-                // Subtle update banner when a newer GitHub release is available
+                // Subtle launcher-style update banner when a newer GitHub release is available
                 if let Some(rel) = self.available_update.clone() {
                     ui.add_space(10.0);
                     Frame::new()
                         .fill(palette.accent_soft)
                         .stroke(Stroke::new(1.0, palette.accent))
                         .corner_radius(CornerRadius::same(tokens::radius::LG))
-                        .inner_margin(Margin::symmetric(12, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(semibold(
-                                    format!("{} v{}", t.update_available_prefix, rel.version),
-                                    tokens::text::CAPTION,
-                                    palette.text_primary,
-                                ));
-                                ui.add_space(8.0);
-                                if ui
-                                    .add(
-                                        egui::Button::new(semibold(
-                                            t.download_update_btn,
-                                            tokens::text::MICRO,
-                                            Color32::WHITE,
-                                        ))
-                                        .fill(palette.accent)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .min_size(Vec2::new(68.0, 22.0)),
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| match &self.update_state {
+                            UpdateInstallState::Downloading {
+                                version,
+                                downloaded,
+                                total,
+                            } => {
+                                let frac = if *total > 0 {
+                                    (*downloaded as f32 / *total as f32).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let label = if *total > 0 {
+                                    format!(
+                                        "{} v{} • {:.0}% ({:.1}/{:.1} MB)",
+                                        t.update_downloading_prefix,
+                                        version,
+                                        frac * 100.0,
+                                        *downloaded as f64 / 1_048_576.0,
+                                        *total as f64 / 1_048_576.0
                                     )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    open_url_in_browser(&rel.download_url);
-                                }
-                            });
+                                } else {
+                                    format!(
+                                        "{} v{} • {:.1} MB",
+                                        t.update_downloading_prefix,
+                                        version,
+                                        *downloaded as f64 / 1_048_576.0
+                                    )
+                                };
+                                ui.set_min_width(260.0);
+                                ui.label(semibold(label, tokens::text::MICRO, palette.text_primary));
+                                ui.add_space(3.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_height(6.0)
+                                        .fill(palette.accent),
+                                );
+                            }
+                            UpdateInstallState::Verifying { version } => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(semibold(
+                                        format!("{} v{}", t.update_verifying, version),
+                                        tokens::text::CAPTION,
+                                        palette.text_primary,
+                                    ));
+                                });
+                            }
+                            UpdateInstallState::Installing { version } => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(semibold(
+                                        format!("{} v{}", t.update_restarting, version),
+                                        tokens::text::CAPTION,
+                                        palette.text_primary,
+                                    ));
+                                });
+                            }
+                            UpdateInstallState::Idle => {
+                                ui.horizontal(|ui| {
+                                    ui.label(semibold(
+                                        format!("{} v{}", t.update_available_prefix, rel.version),
+                                        tokens::text::CAPTION,
+                                        palette.text_primary,
+                                    ));
+                                    ui.add_space(8.0);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(semibold(
+                                                t.download_update_btn,
+                                                tokens::text::MICRO,
+                                                Color32::WHITE,
+                                            ))
+                                            .fill(palette.accent)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                            .min_size(Vec2::new(72.0, 22.0)),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        self.start_in_app_update(rel);
+                                    }
+                                });
+                            }
                         });
                 }
             },
@@ -2417,7 +2566,9 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
     }
 
     fn minimize_to_tray_enabled(&self) -> bool {
-        self.settings.minimize_to_tray && self.pinned_udid.is_none()
+        self.settings.minimize_to_tray
+            && self.pinned_udid.is_none()
+            && !matches!(self.update_state, UpdateInstallState::Installing { .. })
     }
 
     fn fast_charge_enabled(&self) -> bool {
@@ -2470,6 +2621,11 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
         }
 
         self.poll_backend_events();
+        if self.pending_update_exit {
+            self.pending_update_exit = false;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         self.handle_shortcuts_and_pointer(&ctx);
 
         // One-shot working-set trim ~3s after stream start so Windows reclaims cold USB/TLS/
@@ -2606,7 +2762,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut replay_duration_changed: Option<u16> = None;
                 let mut save_replay_now = false;
                 let mut check_updates_now = false;
-                let mut download_update_url: Option<String> = None;
+                let mut start_update_install: Option<ReleaseInfo> = None;
                 let mut switch_usb_device: Option<(String, String)> = None;
                 let mut open_device_window: Option<String> = None;
                 let mut open_recordings = false;
@@ -2722,6 +2878,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     replay_saving: self.replay_saving,
                                     update_checking: self.update_checking,
                                     available_update: self.available_update.as_ref(),
+                                    update_state: &self.update_state,
                                     show_close: true,
                                 };
                                 let acts = draw_display_drawer(
@@ -2742,7 +2899,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 replay_duration_changed = acts.replay_duration_changed;
                                 save_replay_now = acts.save_replay_now;
                                 check_updates_now = acts.check_updates_now;
-                                download_update_url = acts.download_update_url;
+                                start_update_install = acts.start_update_install;
                                 switch_usb_device = acts.switch_usb_device;
                                 open_device_window = acts.open_device_window;
                                 open_recordings = acts.open_recordings;
@@ -2812,8 +2969,8 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 if check_updates_now {
                     self.trigger_update_check(true);
                 }
-                if let Some(url) = download_update_url {
-                    open_url_in_browser(&url);
+                if let Some(rel) = start_update_install {
+                    self.start_in_app_update(rel);
                 }
                 if let Some((udid, name)) = switch_usb_device {
                     self.blocked_auto_udid = None;
@@ -3324,11 +3481,14 @@ mod tests {
         ];
         let audio_devs: Vec<String> = vec!["Speakers (Realtek High Definition Audio - Very Long Name)".into()];
         let rel = ReleaseInfo {
-            tag_name: "v0.0.12".into(),
-            version: "0.0.12".into(),
-            download_url: "https://example.com".into(),
-            release_url: "https://example.com/releases".into(),
+            tag_name: "v0.0.15".into(),
+            version: "0.0.15".into(),
+            download_url: "https://github.com/zh6xk/screenx/releases/download/v0.0.15/ScreenX-Setup-0.0.15-x64.exe".into(),
+            release_url: "https://github.com/zh6xk/screenx/releases/tag/v0.0.15".into(),
+            sha256_url: None,
+            asset_size: Some(26_000_000),
         };
+        let upd_state = UpdateInstallState::Idle;
 
         for lang in AppLanguage::ALL {
             let mut settings = DisplaySettings {
@@ -3388,6 +3548,7 @@ mod tests {
                                         replay_saving: false,
                                         update_checking: false,
                                         available_update: Some(&rel),
+                                        update_state: &upd_state,
                                         show_close: true,
                                     };
                                     let _ = draw_display_drawer(

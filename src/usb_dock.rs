@@ -5293,8 +5293,10 @@ fn handle_dock_frame(
                     // ASYN_FEED (matching QuickTimeSession & DouWan IRecorder::onAsync). Deferring ASYN_NEED
                     // by even >=16.67ms triggers iOS FigScreenCapture `ConsumedAtLeast16msLate` ->
                     // `QualityOfServiceDegraded`, causing sudden sticky bitrate drops during heavy motion!
-                    if let Some(need) = st.need_msg {
-                        let _ = write_pkt(&need);
+                    if let Some(need) = st.need_msg
+                        && let Err(e) = write_pkt(&need)
+                    {
+                        warn!("Gagal mengirim ASYN_NEED pada ASYN_FEED: {e}");
                     }
                     st.emit_connected_if_needed(device_name, event_tx);
                     frames.record_received_bytes(data.len());
@@ -5792,6 +5794,15 @@ fn run_dock_protocol_loop(
         st.sync_stevenote_orientation(frames, false);
     };
 
+    // Pre-allocate the 16 x 64 KB URB ring buffer BEFORE Phase 1 so:
+    // 1. Phase 1 reuses `buffers[0]` instead of allocating a separate 64 KB `hs_buf`.
+    // 2. Phase 1 -> Phase 2 transitions into async bulk reads with ZERO heap allocation lag
+    //    right after `SYNC_CVRP` sends `ASYN_NEED`.
+    let mut buffers: Vec<Vec<u8>> = (0..URB_COUNT).map(|_| vec![0u8; URB_BUF_SIZE]).collect();
+
+    // Warm `avcodec` before handshake timers start so cold plug-ins don't stall on DLL load.
+    let _ = crate::avcodec_dec::is_inproc_avcodec_available();
+
     // Sync USB Fast Charge BEFORE Phase 1 handshake reads on warm-adopted CFG=5 reconnects!
     // Sending this blocking control transfer (up to 600ms) right after SYNC_CVRP/ASYN_NEED stalled
     // initial ASYN_FEED reaping and triggered iOS `ConsumedAtLeast16msLate` low-Mbps QoS latching.
@@ -5803,7 +5814,6 @@ fn run_dock_protocol_loop(
 
     // Phase 1: Synchronous initial handshake read
     // Short 40ms timeout ensures +5ms HPA1 and +100ms PING / HPD1 timers fire with millisecond precision!
-    let mut hs_buf = vec![0u8; URB_BUF_SIZE];
     let mut wake_retry_sent = false;
     while !stop.load(Ordering::Relaxed) && !st.connected_emitted {
         poll_dock_inputs(&mut st);
@@ -5817,13 +5827,13 @@ fn run_dock_protocol_loop(
             (api.usb_bulk_read)(
                 h_raw,
                 qt.ep_in as c_int,
-                hs_buf.as_mut_ptr(),
-                hs_buf.len() as c_int,
+                buffers[0].as_mut_ptr(),
+                buffers[0].len() as c_int,
                 40,
             )
         };
         if n > 0 {
-            rx_buf.extend_from_slice(&hs_buf[..n as usize]);
+            rx_buf.extend_from_slice(&buffers[0][..n as usize]);
             let mut write_fn =
                 |pkt: &[u8]| bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt);
             drain_framed_packets(
@@ -5864,9 +5874,6 @@ fn run_dock_protocol_loop(
         }
     }
 
-    // Reclaim the 64 KB handshake scratch buffer immediately before Phase 2 starts.
-    drop(hs_buf);
-
     if stop.load(Ordering::Relaxed) {
         perform_graceful_dock_teardown(
             api,
@@ -5893,7 +5900,6 @@ fn run_dock_protocol_loop(
         api.usb_free_async,
     ) {
         let mut contexts = [ptr::null_mut(); URB_COUNT];
-        let mut buffers: Vec<Vec<u8>> = (0..URB_COUNT).map(|_| vec![0u8; URB_BUF_SIZE]).collect();
         let mut slot_submitted = [false; URB_COUNT];
         let mut async_ok = true;
 
@@ -5925,10 +5931,21 @@ fn run_dock_protocol_loop(
             let mut need_nudges: u32 = 0;
             let mut last_silence_nudge = Instant::now();
             let mut silence_nudges: u32 = 0;
+            let mut last_stats_log = Instant::now();
             let mut loop_res = Ok(());
 
             while !stop.load(Ordering::Relaxed) {
                 poll_dock_inputs(&mut st);
+                if last_stats_log.elapsed() >= Duration::from_secs(15) {
+                    last_stats_log = Instant::now();
+                    let s = frames.stats();
+                    if s.width > 0 && s.height > 0 {
+                        info!(
+                            "Dock stream stats: {}x{} {:.1} fps, {:.1} Mbps, dec={}",
+                            s.width, s.height, s.fps, s.bitrate_mbps, s.hw_decoder_active
+                        );
+                    }
+                }
                 {
                     let mut write_fn = |pkt: &[u8]| {
                         bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, pkt)

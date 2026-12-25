@@ -1,6 +1,6 @@
 [package]
 name = "screenx"
-version = "0.0.11"
+version = "0.0.12"
 edition = "2024"
 description = "Fast, ultra-lightweight native Rust iOS & iPadOS Pure USB Dock Connector screen mirroring for Windows 10 & 11"
 license = "MIT"

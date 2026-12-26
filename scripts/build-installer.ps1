@@ -20,7 +20,9 @@
 param(
     [switch]$BuildRelease,
     [string]$Version = "",
-    [string]$BinDir = ""
+    [string]$BinDir = "",
+    [string]$FfmpegSha256 = "0F376F96FB38554CCEFB1B2AE9C7C6A7B351F0E60A372B38262C320E8392C5D0",
+    [switch]$SkipFfmpegDownload
 )
 
 $ErrorActionPreference = "Stop"
@@ -157,10 +159,10 @@ if (Test-Path $VcamInBin) {
 $FfmpegLgplDir = Join-Path $RepoRoot "third_party\ffmpeg-lgpl"
 $NeededDlls = @("avcodec-61.dll", "avutil-59.dll", "swresample-5.dll")
 $MissingDll = $NeededDlls | Where-Object { -not (Test-Path (Join-Path $FfmpegLgplDir $_)) }
-if ($MissingDll) {
+if ($MissingDll -and -not $SkipFfmpegDownload) {
     Write-Host "==> Downloading official BtbN FFmpeg 7.1.5 LGPL v3 shared DLLs..." -ForegroundColor Cyan
     $ffUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-07-31-14-10/ffmpeg-n7.1.5-12-g1fdbca85aa-win64-lgpl-shared-7.1.zip"
-    $ffExpectedSha = "0F376F96FB38554CCEFB1B2AE9C7C6A7B351F0E60A372B38262C320E8392C5D0"
+    $ffExpectedSha = $FfmpegSha256.ToUpperInvariant()
     $tmpZip = Join-Path $env:TEMP "screenx-ffmpeg-7.1.5-lgpl.zip"
     $tmpExt = Join-Path $env:TEMP "screenx-ffmpeg-7.1.5-lgpl-ext"
     Invoke-WebRequest -Uri $ffUrl -OutFile $tmpZip -UseBasicParsing
@@ -179,6 +181,9 @@ if ($MissingDll) {
     Remove-Item -Recurse -Force $tmpExt -ErrorAction SilentlyContinue
     Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
     Write-Host "    + Official LGPL v3 avcodec-61 / avutil-59 / swresample-5 staged." -ForegroundColor DarkGray
+    }
+} elseif ($MissingDll -and $SkipFfmpegDownload) {
+    Write-Warning "Skipping FFmpeg LGPL download (-SkipFfmpegDownload). Missing DLLs: $($MissingDll -join ', ')"
 }
 
 # Ensure dist/ exists

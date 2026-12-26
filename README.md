@@ -2,7 +2,7 @@
 
 **Fast, ultra-lightweight native Rust iOS, iPadOS & Android (AOA 2.0) wired USB screen mirroring for Windows 10 & 11.**
 
-No Electron. No WebView2. No OpenGL/wgpu bloat. No ADB or USB Debugging on Android. Pure native Rust Win32 + Direct3D 11 Flip Model rendering, bundled LGPL-2.1 in-process video decoding, and 48 kHz lossless USB audio.
+No Electron. No WebView2. No OpenGL/wgpu bloat. No ADB or USB Debugging on Android. Pure native Rust Win32 + Direct3D 11 Flip Model rendering, bundled LGPL v3 in-process video decoding, and 48 kHz lossless USB audio.
 
 ---
 
@@ -66,7 +66,7 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. No ADB or USB Debugging on Andro
 - **One-Click In-App Self-Updater (PC)**:
   - Click **Update** in ScreenX (Home banner or **Settings → System**) to download updates over HTTPS (`winhttp.dll`) with live `%` / MB progress, streaming SHA-256 verification, silent in-place upgrade, and automatic relaunch.
 - **Standalone Clean-PC Bundle & Utilities**:
-  - Bundles official **FFmpeg 7.1.5 LGPL-2.1** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) and signed zero-reboot `libusb-win32 1.2.6.0` binaries — no iTunes, 3uTools, or ADB required.
+  - Bundles official **FFmpeg 7.1.5 LGPL v3** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) and signed zero-reboot `libusb-win32 1.2.6.0` binaries — no iTunes, 3uTools, or ADB required.
   - **Screen OCR (`Ctrl+Shift+O`)**: Native Windows WinRT `OcrEngine` text detection & one-click copy.
   - **Virtual Camera & Virtual Audio (`Ctrl+Shift+V`)**: Pure Rust DirectShow bridge (`ScreenX Virtual Camera` & `ScreenX Virtual Audio`) for OBS Studio and Discord.
 
@@ -120,7 +120,7 @@ Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSo
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.18-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL v3 shared DLLs and builds `dist\ScreenX-Setup-0.0.18-x64.exe` with its `.sha256` checksum.
 
 ### Android Companion APK (`android/`)
 Requires **JDK 17**, **Android SDK (API 35)**, and **Gradle 8.10.2**:
@@ -153,5 +153,6 @@ The APK is output to `android\app\build\outputs\apk\debug\app-debug.apk`. You ca
 ScreenX (including the Windows desktop app and Android companion app) is open-source software licensed under the **[MIT License](LICENSE)**.
 
 > **Third-Party Notices**:
-> - Bundled `libusb-win32` driver binaries under `assets/libusb0/` are distributed under the GNU Lesser General Public License v2.1 (LGPL-2.1).
-> - Bundled FFmpeg 7.1.5 shared decoder libraries (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) are official BtbN LGPL-2.1 builds distributed under the GNU Lesser General Public License v2.1 (`FFMPEG-LICENSE.txt`).
+> - Bundled `libusb-win32` driver binaries under `assets/libusb0/` are distributed under the GNU Lesser General Public License v2.1 (LGPL v3).
+> - Bundled FFmpeg 7.1.5 shared decoder libraries (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) are official BtbN LGPL v3 builds distributed under the GNU Lesser General Public License v2.1 (`FFMPEG-LICENSE.txt`).
+> **Disclaimer:** ScreenX is an independent open-source project and is **not** affiliated with, endorsed by, sponsored by, or officially connected with **Apple Inc.** or **Google LLC**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses and LGPL source availability.

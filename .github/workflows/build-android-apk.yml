@@ -1,0 +1,38 @@
+name: Build ScreenX Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/android-aoa
+    paths:
+      - "android/**"
+      - ".github/workflows/build-android-apk.yml"
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload ScreenX Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScreenX-Android-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk

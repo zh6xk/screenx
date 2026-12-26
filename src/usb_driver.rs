@@ -339,6 +339,40 @@ pub fn scan_apple_composite_parents() -> Vec<AppleUsbParentInfo> {
     }
 }
 
+/// Connected Android USB device discovered via read-only Win32 SetupAPI registry scan.
+#[derive(Debug, Clone)]
+pub struct AndroidUsbDeviceInfo {
+    pub vid: u16,
+    pub pid: u16,
+    #[allow(dead_code)]
+    pub instance_id: String,
+    pub serial: String,
+    pub description: String,
+    #[allow(dead_code)]
+    pub current_service: String,
+    pub is_aoa_mode: bool,
+    pub is_libusb0: bool,
+}
+
+impl AndroidUsbDeviceInfo {
+    pub fn needs_driver_install(&self) -> bool {
+        !self.is_libusb0
+    }
+}
+
+/// Enumerates plugged-in Android USB devices (both AOA `18D1:2D00/2D01/2D04/2D05` and
+/// known Android OEM VIDs) using read-only SetupAPI inspection.
+pub fn scan_android_usb_devices() -> Vec<AndroidUsbDeviceInfo> {
+    #[cfg(windows)]
+    {
+        win_impl::scan_android_usb_devices_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 pub fn is_process_elevated() -> bool {
     win_impl::is_process_elevated_impl()
@@ -1051,6 +1085,108 @@ mod win_impl {
                 current_service: service,
                 is_libusb0,
                 problem_code,
+            });
+        }
+
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(set);
+        }
+        out
+    }
+
+    pub(super) fn scan_android_usb_devices_impl() -> Vec<AndroidUsbDeviceInfo> {
+        let mut out = Vec::new();
+        let enum_usb = to_wide("USB");
+        let set = unsafe {
+            SetupDiGetClassDevsW(
+                ptr::null(),
+                enum_usb.as_ptr(),
+                ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_ALLCLASSES,
+            )
+        };
+        if set.is_null() || set == INVALID_HANDLE_VALUE {
+            return out;
+        }
+
+        let mut idx = 0u32;
+        loop {
+            let mut dev_info = SP_DEVINFO_DATA {
+                cb_size: std::mem::size_of::<SP_DEVINFO_DATA>() as DWORD,
+                class_guid: GUID::default(),
+                dev_inst: 0,
+                reserved: 0,
+            };
+            if unsafe { SetupDiEnumDeviceInfo(set, idx, &mut dev_info) } == 0 {
+                break;
+            }
+            idx += 1;
+
+            let mut id_buf = [0u16; 320];
+            if unsafe {
+                SetupDiGetDeviceInstanceIdW(
+                    set,
+                    &mut dev_info,
+                    id_buf.as_mut_ptr(),
+                    id_buf.len() as DWORD,
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                continue;
+            }
+            let inst_id = wide_to_string(&id_buf);
+            let upper = inst_id.to_ascii_uppercase();
+            if !upper.starts_with("USB\\VID_") || upper.contains("&MI_") {
+                continue;
+            }
+            let Some(pid_pos) = upper.find("&PID_") else {
+                continue;
+            };
+            if upper.len() < pid_pos + 9 || "USB\\VID_".len() + 4 > pid_pos {
+                continue;
+            }
+            let Ok(vid) = u16::from_str_radix(&upper["USB\\VID_".len()..pid_pos], 16) else {
+                continue;
+            };
+            let Ok(pid) = u16::from_str_radix(&upper[pid_pos + 5..pid_pos + 9], 16) else {
+                continue;
+            };
+            if vid == APPLE_VID {
+                continue;
+            }
+            let is_aoa_mode = crate::usb_aoa::is_aoa_accessory_pid(vid, pid);
+            if !is_aoa_mode && !crate::usb_aoa::is_known_android_vid(vid) {
+                continue;
+            }
+
+            let service = get_dev_reg_string(set, &mut dev_info, SPDRP_SERVICE);
+            let friendly = get_dev_reg_string(set, &mut dev_info, SPDRP_FRIENDLYNAME);
+            let desc = if !friendly.is_empty() {
+                friendly
+            } else {
+                get_dev_reg_string(set, &mut dev_info, SPDRP_DEVICEDESC)
+            };
+            let serial = inst_id
+                .rsplit('\\')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+
+            out.push(AndroidUsbDeviceInfo {
+                vid,
+                pid,
+                instance_id: inst_id,
+                serial,
+                description: if desc.is_empty() {
+                    "Android Device".to_string()
+                } else {
+                    desc
+                },
+                is_libusb0: service.eq_ignore_ascii_case("libusb0"),
+                current_service: service,
+                is_aoa_mode,
             });
         }
 

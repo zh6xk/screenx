@@ -257,7 +257,12 @@ impl ScreenXApp {
         self.connecting_udid = Some(udid.clone());
         self.active_udid = Some(udid.clone());
         self.status_line = format!("{} {name}...", t.status_connecting_prefix);
-        let _ = self.backend.cmd_tx.send(BackendCommand::ConnectUsb(udid));
+        let cmd = if udid.starts_with("AOA-") {
+            BackendCommand::ConnectAndroidUsb(udid)
+        } else {
+            BackendCommand::ConnectUsb(udid)
+        };
+        let _ = self.backend.cmd_tx.send(cmd);
     }
 
     fn disconnect_session(&mut self) {
@@ -914,7 +919,10 @@ impl ScreenXApp {
                 }
                 BackendEvent::ErrorMessage(err) => {
                     let was_streaming_usb = self.connected_name.is_some()
-                        && self.connected_transport == Some(ConnectionTransport::Usb);
+                        && matches!(
+                            self.connected_transport,
+                            Some(ConnectionTransport::Usb | ConnectionTransport::AndroidUsb)
+                        );
                     let udid_opt = self
                         .connecting_udid
                         .take()
@@ -985,7 +993,12 @@ impl ScreenXApp {
                     self.last_fitted_drawer_open = false;
                     self.pending_restore_home_size = false;
                     self.last_pointer_move = Instant::now();
-                    if self.settings.auto_popup_on_usb && transport == ConnectionTransport::Usb {
+                    if self.settings.auto_popup_on_usb
+                        && matches!(
+                            transport,
+                            ConnectionTransport::Usb | ConnectionTransport::AndroidUsb
+                        )
+                    {
                         self.popup_requested = true;
                     }
                     let t = self.settings.language.strings();
@@ -993,7 +1006,10 @@ impl ScreenXApp {
                 }
                 BackendEvent::Disconnected => {
                     let was_streaming_usb = self.connected_name.is_some()
-                        && self.connected_transport == Some(ConnectionTransport::Usb);
+                        && matches!(
+                            self.connected_transport,
+                            Some(ConnectionTransport::Usb | ConnectionTransport::AndroidUsb)
+                        );
                     if self.auto_reconnect_target.is_none()
                         && was_streaming_usb
                         && self.blocked_auto_udid.is_none()
@@ -1799,16 +1815,24 @@ impl ScreenXApp {
                                                             )
                                                             .clicked()
                                                         {
-                                                            let comp_name = format!(
-                                                                "{} (Composite Parent)",
-                                                                dev.name
-                                                            );
-                                                            let _ = self.backend.cmd_tx.send(
+                                                            let cmd = if dev.transport
+                                                                == ConnectionTransport::AndroidUsb
+                                                            {
+                                                                BackendCommand::InstallAndroidDriver {
+                                                                    pid,
+                                                                    device_name: dev.name.clone(),
+                                                                }
+                                                            } else {
+                                                                let comp_name = format!(
+                                                                    "{} (Composite Parent)",
+                                                                    dev.name
+                                                                );
                                                                 BackendCommand::InstallUsbDriver {
                                                                     pid,
                                                                     device_name: comp_name,
-                                                                },
-                                                            );
+                                                                }
+                                                            };
+                                                            let _ = self.backend.cmd_tx.send(cmd);
                                                         }
                                                 } else {
                                                     if icon_tile_button(

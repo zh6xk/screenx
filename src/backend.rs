@@ -14,10 +14,13 @@ use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
     FrameStore, InputCommand,
 };
+use crate::usb_aoa::{discover_aoa_devices, run_android_aoa_session};
 use crate::usb_dock::{
     apply_idle_usb_fast_charge, discover_dock_usb_devices_fallback, run_usb_dock_session,
 };
-use crate::usb_driver::{auto_install_composite_parent_driver, scan_apple_composite_parents};
+use crate::usb_driver::{
+    auto_install_composite_parent_driver, scan_android_usb_devices, scan_apple_composite_parents,
+};
 
 static PANIC_HOOK_ONCE: Once = Once::new();
 
@@ -191,6 +194,52 @@ fn spawn_usb_dock_worker(
     jh
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_android_aoa_worker(
+    target_id: String,
+    device_name: String,
+    frames: Arc<FrameStore>,
+    audio: Arc<AudioPlayer>,
+    input_rx: Receiver<InputCommand>,
+    event_tx: Sender<BackendEvent>,
+    stop: Arc<AtomicBool>,
+    busy_flag: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    busy_flag.store(true, Ordering::SeqCst);
+    let worker_busy = Arc::clone(&busy_flag);
+    let jh = std::thread::Builder::new()
+        .name("android-aoa-session".into())
+        .spawn(move || {
+            match run_android_aoa_session(
+                target_id,
+                device_name,
+                Arc::clone(&frames),
+                Arc::clone(&audio),
+                event_tx.clone(),
+                input_rx,
+                Arc::clone(&stop),
+            ) {
+                Ok(()) => {
+                    let _ = event_tx.send(BackendEvent::Disconnected);
+                }
+                Err(e) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = event_tx.send(BackendEvent::ErrorMessage(format!(
+                            "Android USB (AOA): {e}"
+                        )));
+                    }
+                    let _ = event_tx.send(BackendEvent::Disconnected);
+                }
+            }
+            worker_busy.store(false, Ordering::SeqCst);
+        })
+        .ok();
+    if jh.is_none() {
+        busy_flag.store(false, Ordering::SeqCst);
+    }
+    jh
+}
+
 /// Runs automatic zero-reboot Composite Parent driver installation for `pid` in a blocking task.
 async fn run_driver_install_flow(
     pid: u16,
@@ -327,11 +376,49 @@ async fn backend_loop(
                     continue;
                 }
 
-                // Discover ready libusb0 Dock Connector devices
+                // Discover ready libusb0 Dock Connector devices (iOS) + Android AOA devices (no USB debugging)
                 let mut devices = tokio::task::spawn_blocking(discover_dock_usb_devices_fallback)
                     .await
                     .unwrap_or_default();
-                let has_ready_usb = !devices.is_empty();
+                let aoa_ready = tokio::task::spawn_blocking(discover_aoa_devices)
+                    .await
+                    .unwrap_or_default();
+                for ad in aoa_ready {
+                    if !devices.iter().any(|d| d.id == ad.id) {
+                        devices.push(ad);
+                    }
+                }
+                let android_usb = tokio::task::spawn_blocking(scan_android_usb_devices)
+                    .await
+                    .unwrap_or_default();
+                for a in &android_usb {
+                    let dev_id = if !a.serial.is_empty() {
+                        format!("AOA-{}", a.serial)
+                    } else {
+                        format!("AOA-{:04X}-{:04X}", a.vid, a.pid)
+                    };
+                    if !devices.iter().any(|d| d.id == dev_id) {
+                        devices.push(DiscoveredDevice {
+                            id: dev_id,
+                            name: a.description.clone(),
+                            model: if a.is_aoa_mode {
+                                "Android AOA • Driver Belum Aktif".to_string()
+                            } else {
+                                "Android USB • No Debugging (AOA 2.0)".to_string()
+                            },
+                            ios_version: if a.is_libusb0 {
+                                "AOA 2.0".to_string()
+                            } else {
+                                "Driver Needed".to_string()
+                            },
+                            transport: ConnectionTransport::AndroidUsb,
+                            paired: a.is_aoa_mode && a.is_libusb0,
+                            needs_driver_install: a.needs_driver_install(),
+                            usb_pid: Some(a.pid),
+                        });
+                    }
+                }
+                let has_ready_usb = devices.iter().any(|d| !d.needs_driver_install);
                 if has_ready_usb {
                     fast_rescan_until = None;
                 }
@@ -513,6 +600,42 @@ async fn backend_loop(
                     stop,
                     Arc::clone(&usb_session_busy),
                 );
+            }
+            BackendCommand::ConnectAndroidUsb(target_id) => {
+                stop_active(
+                    &mut active_stop,
+                    &mut active_input_tx,
+                    &mut active_usb_join,
+                    &usb_session_busy,
+                    &frames,
+                )
+                .await;
+                let dev_name = known_names
+                    .lock()
+                    .get(&target_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Android".to_string());
+                let stop = Arc::new(AtomicBool::new(false));
+                let (in_tx, in_rx) = unbounded::<InputCommand>();
+                active_stop = Some(Arc::clone(&stop));
+                active_input_tx = Some(in_tx);
+
+                active_usb_join = spawn_android_aoa_worker(
+                    target_id,
+                    dev_name,
+                    Arc::clone(&frames),
+                    Arc::clone(&audio),
+                    in_rx,
+                    event_tx.clone(),
+                    stop,
+                    Arc::clone(&usb_session_busy),
+                );
+            }
+            BackendCommand::InstallAndroidDriver { pid, device_name } => {
+                let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+                    "Android AOA driver (VID_18D1&PID_{pid:04X}) needed for {device_name}. Install libusb-win32/WinUSB via Zadig or ScreenX Android setup."
+                )));
+                frames.request_repaint();
             }
             BackendCommand::InstallUsbDriver { pid, device_name } => {
                 let drv_busy = Arc::clone(&driver_install_busy);

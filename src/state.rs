@@ -968,6 +968,7 @@ pub struct DiscoveredDevice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionTransport {
     Usb,
+    AndroidUsb,
     AirPlay,
 }
 
@@ -1432,7 +1433,9 @@ pub enum BackendEvent {
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
     ConnectUsb(String),
+    ConnectAndroidUsb(String),
     InstallUsbDriver { pid: u16, device_name: String },
+    InstallAndroidDriver { pid: u16, device_name: String },
     SetAutoTrimBars(bool),
     SetFastCharge(bool),
     Disconnect,

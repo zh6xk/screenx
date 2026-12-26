@@ -17,6 +17,7 @@ mod render_engine;
 mod state;
 mod ui;
 mod updater;
+mod usb_aoa;
 mod usb_dock;
 mod usb_driver;
 mod vcam;

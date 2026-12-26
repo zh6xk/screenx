@@ -963,6 +963,8 @@ pub struct DiscoveredDevice {
     pub needs_driver_install: bool,
     #[serde(default)]
     pub usb_pid: Option<u16>,
+    #[serde(default)]
+    pub usb_vid: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1435,7 +1437,7 @@ pub enum BackendCommand {
     ConnectUsb(String),
     ConnectAndroidUsb(String),
     InstallUsbDriver { pid: u16, device_name: String },
-    InstallAndroidDriver { pid: u16, device_name: String },
+    InstallAndroidDriver { vid: u16, pid: u16, device_name: String },
     SetAutoTrimBars(bool),
     SetFastCharge(bool),
     Disconnect,

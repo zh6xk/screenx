@@ -69,14 +69,21 @@ pub fn composite_device_name_for_pid(pid: u16, existing_desc: &str) -> String {
 
 /// Generates an INF file matching `oem41.inf` / `oem43.inf` identically (`libusb-win32 1.2.6.0`,
 /// `Class = "libusb-win32 devices"`, `Service = libusb0`, `DelReg = LowerFilters, UpperFilters`).
+#[cfg(test)]
 pub fn render_composite_parent_inf(pid: u16, device_name: &str, device_guid: &str) -> String {
-    let hwid = format!("VID_{APPLE_VID:04X}&PID_{pid:04X}");
+    render_usb_libusb_inf(APPLE_VID, pid, device_name, device_guid)
+}
+
+/// Generates a signed-ready `libusb-win32 1.2.6.0` INF for any USB `(vid, pid)` device.
+pub fn render_usb_libusb_inf(vid: u16, pid: u16, device_name: &str, device_guid: &str) -> String {
+    let hwid = format!("VID_{vid:04X}&PID_{pid:04X}");
+    let vendor_label = if vid == APPLE_VID { "Apple " } else { "Android " };
     format!(
         "; {device_name}.inf\r\n\
 ; Copyright (c) 2010 libusb-win32 (GNU LGPL)\r\n\
 [Strings]\r\n\
 DeviceName = \"{device_name}\"\r\n\
-VendorName = \"Apple \"\r\n\
+VendorName = \"{vendor_label}\"\r\n\
 SourceName = \"{device_name} Install Disk\"\r\n\
 DeviceID   = \"{hwid}\"\r\n\
 DeviceGUID = \"{device_guid}\"\r\n\
@@ -197,8 +204,15 @@ ServiceBinary = %12%\\libusb0.sys\r\n\
 
 /// Checks `C:\Windows\INF\oem*.inf` for an already staged `libusb-win32` (`Service = libusb0`)
 /// INF matching `VID_05AC&PID_XXXX` so existing signed DriverStore packages are reused cleanly.
+#[allow(dead_code)]
 pub fn find_existing_libusb0_oem_inf(pid: u16) -> Option<PathBuf> {
-    let target_hwid = format!("VID_{APPLE_VID:04X}&PID_{pid:04X}").to_ascii_uppercase();
+    find_existing_libusb0_oem_inf_for_vid(APPLE_VID, pid)
+}
+
+/// Checks `C:\Windows\INF\oem*.inf` for an already staged `libusb-win32` (`Service = libusb0`)
+/// INF matching `VID_XXXX&PID_YYYY`.
+pub fn find_existing_libusb0_oem_inf_for_vid(vid: u16, pid: u16) -> Option<PathBuf> {
+    let target_hwid = format!("VID_{vid:04X}&PID_{pid:04X}").to_ascii_uppercase();
     let inf_dir = Path::new(r"C:\Windows\INF");
     let entries = fs::read_dir(inf_dir).ok()?;
 
@@ -228,11 +242,17 @@ pub fn find_existing_libusb0_oem_inf(pid: u16) -> Option<PathBuf> {
 }
 
 /// Path where ScreenX stages extracted/generated `libusb-win32` driver packages.
+#[allow(dead_code)]
 pub fn driver_package_dir(pid: u16) -> PathBuf {
+    driver_package_dir_for_vid(APPLE_VID, pid)
+}
+
+/// Path where ScreenX stages extracted/generated `libusb-win32` driver packages for `(vid, pid)`.
+pub fn driver_package_dir_for_vid(vid: u16, pid: u16) -> PathBuf {
     let base = directories::BaseDirs::new()
         .map(|b| b.data_local_dir().join("ScreenX").join("drivers"))
         .unwrap_or_else(|| std::env::temp_dir().join("ScreenX").join("drivers"));
-    base.join(format!("VID_{APPLE_VID:04X}_PID_{pid:04X}"))
+    base.join(format!("VID_{vid:04X}_PID_{pid:04X}"))
 }
 
 /// Ensures `libusb0.dll` exists in `%LOCALAPPDATA%\ScreenX\drivers\runtime\libusb0.dll`
@@ -250,19 +270,18 @@ pub fn ensure_local_libusb0_dll() -> Option<PathBuf> {
     Some(dll_path)
 }
 
-/// Handles the elevated `--install-dock-driver <PID_HEX> <DEVICE_NAME> [--log <PATH>]` CLI mode.
-/// Returns `Some(exit_code)` if this process was launched as the driver installer helper.
+/// Handles elevated CLI driver installer modes:
+/// - `--install-dock-driver <PID_HEX> <DEVICE_NAME> [--log <PATH>]`
+/// - `--install-android-driver <VID_HEX> <PID_HEX> <DEVICE_NAME> [--log <PATH>]`
 pub fn maybe_run_elevated_driver_cli() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|s| s.as_str()) != Some("--install-dock-driver") {
-        return None;
-    }
+    let mode = args.get(1).map(|s| s.as_str())?;
+    let is_android = match mode {
+        "--install-dock-driver" => false,
+        "--install-android-driver" => true,
+        _ => return None,
+    };
 
-    let pid_str = args.get(2).map(|s| s.as_str()).unwrap_or("");
-    let device_name = args
-        .get(3)
-        .cloned()
-        .unwrap_or_else(|| "iPhone (Composite Parent)".to_string());
     let log_path = args
         .iter()
         .position(|a| a == "--log")
@@ -270,9 +289,28 @@ pub fn maybe_run_elevated_driver_cli() -> Option<i32> {
         .map(PathBuf::from);
 
     let result = (|| -> Result<()> {
-        let pid = u16::from_str_radix(pid_str.trim_start_matches("0x"), 16)
-            .with_context(|| format!("PID USB tidak valid: '{pid_str}'"))?;
-        install_composite_parent_driver_direct(pid, &device_name)
+        if is_android {
+            let vid_str = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let pid_str = args.get(3).map(|s| s.as_str()).unwrap_or("");
+            let device_name = args
+                .get(4)
+                .cloned()
+                .unwrap_or_else(|| "Android USB (AOA)".to_string());
+            let vid = u16::from_str_radix(vid_str.trim_start_matches("0x"), 16)
+                .with_context(|| format!("VID USB tidak valid: '{vid_str}'"))?;
+            let pid = u16::from_str_radix(pid_str.trim_start_matches("0x"), 16)
+                .with_context(|| format!("PID USB tidak valid: '{pid_str}'"))?;
+            install_android_driver_direct(vid, pid, &device_name)
+        } else {
+            let pid_str = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            let device_name = args
+                .get(3)
+                .cloned()
+                .unwrap_or_else(|| "iPhone (Composite Parent)".to_string());
+            let pid = u16::from_str_radix(pid_str.trim_start_matches("0x"), 16)
+                .with_context(|| format!("PID USB tidak valid: '{pid_str}'"))?;
+            install_composite_parent_driver_direct(pid, &device_name)
+        }
     })();
 
     match result {
@@ -288,6 +326,63 @@ pub fn maybe_run_elevated_driver_cli() -> Option<i32> {
             }
             Some(1)
         }
+    }
+}
+
+/// Automatically installs the signed `libusb-win32` driver for an Android USB device
+/// (`vid:pid`, including AOA `18D1:2D00/2D01/2D04/2D05`) with zero Windows reboot.
+pub fn auto_install_android_driver(vid: u16, pid: u16, device_name: &str) -> Result<()> {
+    if vid == APPLE_VID
+        || (!crate::usb_aoa::is_aoa_accessory_pid(vid, pid)
+            && !crate::usb_aoa::is_known_android_vid(vid))
+    {
+        bail!("VID_PID {vid:04X}:{pid:04X} bukan perangkat Android yang didukung");
+    }
+
+    let safe_name = sanitize_driver_name(device_name, vid, pid);
+    #[cfg(windows)]
+    {
+        if is_process_elevated() {
+            return install_android_driver_direct(vid, pid, &safe_name);
+        }
+        win_impl::run_elevated_driver_helper_for_vid_impl(vid, pid, &safe_name, true)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = safe_name;
+        bail!("Instalasi driver USB otomatis hanya didukung di Windows");
+    }
+}
+
+/// Installs the Android `libusb-win32` driver directly (requires Administrator privileges).
+pub fn install_android_driver_direct(vid: u16, pid: u16, device_name: &str) -> Result<()> {
+    let safe_name = sanitize_driver_name(device_name, vid, pid);
+    #[cfg(windows)]
+    {
+        win_impl::install_driver_direct_for_vid_impl(vid, pid, &safe_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (vid, pid, safe_name);
+        bail!("Windows only");
+    }
+}
+
+fn sanitize_driver_name(name: &str, vid: u16, pid: u16) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() {
+        format!("Android_USB_{vid:04X}_{pid:04X}")
+    } else {
+        cleaned
     }
 }
 
@@ -1202,6 +1297,7 @@ mod win_impl {
         cat_path: &Path,
         pkg_dir: &Path,
         inf_name: &str,
+        vid: u16,
         pid: u16,
     ) -> Result<()> {
         let cat_w = to_wide(&cat_path.to_string_lossy());
@@ -1232,7 +1328,7 @@ mod win_impl {
         let os_key = to_wide("OS");
         let os_val = to_wide("7_X86,7_X64,8_X86,8_X64,8_ARM,10_X86,10_X64,10_ARM");
         let hwid_key = to_wide("HWID1");
-        let hwid_val = to_wide(&format!("usb\\vid_{APPLE_VID:04x}&pid_{pid:04x}"));
+        let hwid_val = to_wide(&format!("usb\\vid_{vid:04x}&pid_{pid:04x}"));
         unsafe {
             let _ = CryptCATPutCatAttrInfo(
                 h_cat,
@@ -1959,8 +2055,19 @@ mod win_impl {
     }
 
     /// Writes the 4 signed `libusb-win32` binaries + `.inf` + signed `.cat` into `pkg_dir`.
+    #[cfg(test)]
     pub(super) fn prepare_driver_package(
         pkg_dir: &Path,
+        pid: u16,
+        device_name: &str,
+        install_cert_to_machine: bool,
+    ) -> Result<PathBuf> {
+        prepare_driver_package_for_vid(pkg_dir, APPLE_VID, pid, device_name, install_cert_to_machine)
+    }
+
+    pub(super) fn prepare_driver_package_for_vid(
+        pkg_dir: &Path,
+        vid: u16,
         pid: u16,
         device_name: &str,
         install_cert_to_machine: bool,
@@ -1981,20 +2088,20 @@ mod win_impl {
         let inf_path = pkg_dir.join(&inf_name);
         let cat_path = pkg_dir.join(&cat_name);
 
-        let inf_text = render_composite_parent_inf(pid, device_name, &guid);
+        let inf_text = render_usb_libusb_inf(vid, pid, device_name, &guid);
         fs::write(&inf_path, inf_text.as_bytes())?;
 
-        create_catalog_file(&cat_path, pkg_dir, &inf_name, pid)?;
-        let cn = format!("USB\\VID_{APPLE_VID:04X}&PID_{pid:04X} (ScreenX autogenerated)");
+        create_catalog_file(&cat_path, pkg_dir, &inf_name, vid, pid)?;
+        let cn = format!("USB\\VID_{vid:04X}&PID_{pid:04X} (ScreenX autogenerated)");
         self_sign_catalog(&cat_path, &cn, install_cert_to_machine)?;
 
         Ok(inf_path)
     }
 
-    /// Soft-cycles a connected Apple Composite Parent USB device node (`DICS_DISABLE` -> `DICS_ENABLE`)
+    /// Soft-cycles a connected USB device node (`DICS_DISABLE` -> `DICS_ENABLE`)
     /// so Windows immediately loads `libusb0.sys` without requiring a reboot.
-    fn soft_cycle_apple_usb_parent(pid: u16) -> bool {
-        let target_prefix = format!("USB\\VID_{APPLE_VID:04X}&PID_{pid:04X}\\");
+    fn soft_cycle_usb_device(vid: u16, pid: u16) -> bool {
+        let target_prefix = format!("USB\\VID_{vid:04X}&PID_{pid:04X}\\");
         let enum_usb = to_wide("USB");
         let set = unsafe {
             SetupDiGetClassDevsW(
@@ -2079,14 +2186,14 @@ mod win_impl {
     /// Performs a true software USB hub port cycle (`IOCTL_USB_HUB_CYCLE_PORT`) + synchronous
     /// parent hub re-enumeration so a freshly bound `libusb0.sys` device immediately disconnects
     /// from the legacy `usbccgp`/MTP stack and re-enumerates live with zero cable unplug/replug.
-    fn try_cycle_usb_hub_port(pid: u16) -> bool {
+    fn try_cycle_usb_hub_port(vid: u16, pid: u16) -> bool {
         #[repr(C)]
         struct USB_CYCLE_PORT_PARAMS {
             connection_index: DWORD,
             status_returned: DWORD,
         }
 
-        let target_prefix = format!("USB\\VID_{APPLE_VID:04X}&PID_{pid:04X}\\");
+        let target_prefix = format!("USB\\VID_{vid:04X}&PID_{pid:04X}\\");
         let enum_usb = to_wide("USB");
         let set = unsafe {
             SetupDiGetClassDevsW(
@@ -2252,7 +2359,15 @@ mod win_impl {
     }
 
     pub(super) fn install_driver_direct_impl(pid: u16, device_name: &str) -> Result<()> {
-        info!("Memulai instalasi otomatis driver Composite Parent: {device_name} (VID_05AC&PID_{pid:04X})");
+        install_driver_direct_for_vid_impl(APPLE_VID, pid, device_name)
+    }
+
+    pub(super) fn install_driver_direct_for_vid_impl(
+        vid: u16,
+        pid: u16,
+        device_name: &str,
+    ) -> Result<()> {
+        info!("Memulai instalasi otomatis driver USB libusb-win32: {device_name} (VID_{vid:04X}&PID_{pid:04X})");
 
         // Ensure libusb0.dll is also present in System32 for immediate zero-restart loading
         let sys_dll = Path::new(r"C:\Windows\System32\libusb0.dll");
@@ -2271,7 +2386,7 @@ mod win_impl {
                 .context("UpdateDriverForPlugAndPlayDevicesW tidak ditemukan")?
         };
 
-        let hwid_str = format!("USB\\VID_{APPLE_VID:04X}&PID_{pid:04X}");
+        let hwid_str = format!("USB\\VID_{vid:04X}&PID_{pid:04X}");
         let hwid_w = to_wide(&hwid_str);
         let mut reboot_req: BOOL = 0;
 
@@ -2296,7 +2411,7 @@ mod win_impl {
         // 1. Reuse existing valid libusb-win32 oemXX.inf if already in C:\Windows\INF;
         //    if absent or rejected, build & self-sign a fresh package identical to oem41.inf / oem43.inf.
         let mut installed = false;
-        if let Some(existing) = find_existing_libusb0_oem_inf(pid) {
+        if let Some(existing) = find_existing_libusb0_oem_inf_for_vid(vid, pid) {
             info!(
                 "Mencoba paket driver libusb-win32 yang sudah ada: {}",
                 existing.display()
@@ -2311,8 +2426,8 @@ mod win_impl {
         }
 
         if !installed {
-            let pkg_dir = driver_package_dir(pid);
-            let generated = prepare_driver_package(&pkg_dir, pid, device_name, true)?;
+            let pkg_dir = driver_package_dir_for_vid(vid, pid);
+            let generated = prepare_driver_package_for_vid(&pkg_dir, vid, pid, device_name, true)?;
             let inf_w = to_wide(&generated.to_string_lossy());
             let dir_w = to_wide(&pkg_dir.to_string_lossy());
             let mut dest_buf = [0u16; 320];
@@ -2349,18 +2464,21 @@ mod win_impl {
         );
 
         // 3. Re-enumerate the USB device live so ZERO cable unplug/replug & ZERO Windows restart is needed!
-        //    First try DevNode soft-cycle; if still not ready (e.g. legacy usbccgp/MTP held a handle or
-        //    Windows flagged CM_PROB_NEED_RESTART), fire a true software USB hub port cycle
-        //    (`IOCTL_USB_HUB_CYCLE_PORT` + `CM_Reenumerate_DevNode`).
         let check_ready = || -> bool {
-            scan_apple_composite_parents_impl()
-                .iter()
-                .any(|d| d.pid == pid && d.is_libusb0 && d.problem_code == 0)
+            if vid == APPLE_VID {
+                scan_apple_composite_parents_impl()
+                    .iter()
+                    .any(|d| d.pid == pid && d.is_libusb0 && d.problem_code == 0)
+            } else {
+                scan_android_usb_devices_impl()
+                    .iter()
+                    .any(|d| d.vid == vid && d.pid == pid && d.is_libusb0)
+            }
         };
 
         if reboot_req != 0 || !check_ready() {
             info!("Melakukan re-enumerasi USB live agar driver libusb0 aktif tanpa restart Windows...");
-            let _ = soft_cycle_apple_usb_parent(pid);
+            let _ = soft_cycle_usb_device(vid, pid);
             let settle = Instant::now();
             while settle.elapsed() < Duration::from_millis(1200) {
                 if check_ready() {
@@ -2369,44 +2487,60 @@ mod win_impl {
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
-            info!("Menjalankan software USB hub port cycle (IOCTL_USB_HUB_CYCLE_PORT) untuk PID=0x{pid:04X}...");
-            let _ = try_cycle_usb_hub_port(pid);
+            info!("Menjalankan software USB hub port cycle (IOCTL_USB_HUB_CYCLE_PORT) untuk {vid:04X}:{pid:04X}...");
+            let _ = try_cycle_usb_hub_port(vid, pid);
         }
 
         let wait_start = Instant::now();
         let mut retried_cycle = false;
         while wait_start.elapsed() < Duration::from_secs(10) {
             if check_ready() {
-                // Allow a brief settle so the `\\.\libusb0-XXXX` device interface finishes registering
                 std::thread::sleep(Duration::from_millis(300));
                 info!("Driver {device_name} (libusb0) aktif 100% tanpa restart/cabut-colok!");
                 return Ok(());
             }
             if !retried_cycle && wait_start.elapsed() >= Duration::from_secs(4) {
                 retried_cycle = true;
-                let _ = soft_cycle_apple_usb_parent(pid);
-                let _ = try_cycle_usb_hub_port(pid);
+                let _ = soft_cycle_usb_device(vid, pid);
+                let _ = try_cycle_usb_hub_port(vid, pid);
             }
             std::thread::sleep(Duration::from_millis(250));
         }
 
         if !check_ready() {
-            warn!("Driver {device_name} (PID=0x{pid:04X}) terpasang di registry tetapi DevNode belum siap sepenuhnya");
+            warn!("Driver {device_name} ({vid:04X}:{pid:04X}) terpasang di registry tetapi DevNode belum siap sepenuhnya");
         }
         Ok(())
     }
 
     pub(super) fn run_elevated_driver_helper_impl(pid: u16, device_name: &str) -> Result<()> {
+        run_elevated_driver_helper_for_vid_impl(APPLE_VID, pid, device_name, false)
+    }
+
+    pub(super) fn run_elevated_driver_helper_for_vid_impl(
+        vid: u16,
+        pid: u16,
+        device_name: &str,
+        is_android: bool,
+    ) -> Result<()> {
         let exe = std::env::current_exe().context("Gagal mendapatkan lokasi screenx.exe")?;
         let log_path = std::env::temp_dir().join(format!(
-            "screenx_drv_{:04x}_{}.log",
+            "screenx_drv_{:04x}_{:04x}_{}.log",
+            vid,
             pid,
             uuid::Uuid::new_v4().simple()
         ));
-        let params = format!(
-            "--install-dock-driver {pid:04X} \"{device_name}\" --log \"{}\"",
-            log_path.display()
-        );
+        let params = if is_android {
+            format!(
+                "--install-android-driver {vid:04X} {pid:04X} \"{device_name}\" --log \"{}\"",
+                log_path.display()
+            )
+        } else {
+            format!(
+                "--install-dock-driver {pid:04X} \"{device_name}\" --log \"{}\"",
+                log_path.display()
+            )
+        };
 
         let verb_w = to_wide("runas");
         let exe_w = to_wide(&exe.to_string_lossy());

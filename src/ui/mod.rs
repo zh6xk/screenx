@@ -1819,6 +1819,9 @@ impl ScreenXApp {
                                                                 == ConnectionTransport::AndroidUsb
                                                             {
                                                                 BackendCommand::InstallAndroidDriver {
+                                                                    vid: dev.usb_vid.unwrap_or(
+                                                                        crate::usb_aoa::GOOGLE_VID,
+                                                                    ),
                                                                     pid,
                                                                     device_name: dev.name.clone(),
                                                                 }
@@ -3504,6 +3507,7 @@ mod tests {
                 paired: true,
                 needs_driver_install: false,
                 usb_pid: Some(0x12A8),
+                usb_vid: Some(0x05AC),
             },
             DiscoveredDevice {
                 id: "00008112-9988776655443322".into(),
@@ -3514,6 +3518,7 @@ mod tests {
                 paired: true,
                 needs_driver_install: false,
                 usb_pid: Some(0x12AB),
+                usb_vid: Some(0x05AC),
             },
         ];
         let audio_devs: Vec<String> = vec!["Speakers (Realtek High Definition Audio - Very Long Name)".into()];

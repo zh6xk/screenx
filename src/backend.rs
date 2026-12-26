@@ -19,7 +19,8 @@ use crate::usb_dock::{
     apply_idle_usb_fast_charge, discover_dock_usb_devices_fallback, run_usb_dock_session,
 };
 use crate::usb_driver::{
-    auto_install_composite_parent_driver, scan_android_usb_devices, scan_apple_composite_parents,
+    auto_install_android_driver, auto_install_composite_parent_driver, scan_android_usb_devices,
+    scan_apple_composite_parents,
 };
 
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -293,6 +294,60 @@ async fn run_driver_install_flow(
     frames.request_repaint();
 }
 
+/// Runs automatic zero-reboot `libusb-win32` driver installation for an Android USB device.
+async fn run_android_driver_install_flow(
+    vid: u16,
+    pid: u16,
+    device_name: String,
+    driver_busy: Arc<AtomicBool>,
+    event_tx: Sender<BackendEvent>,
+    frames: Arc<FrameStore>,
+) {
+    if driver_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let _ = event_tx.send(BackendEvent::DriverInstalling {
+        device_name: device_name.clone(),
+    });
+    let _ = event_tx.send(BackendEvent::StatusMessage(format!(
+        "Installing Android USB driver automatically ({device_name}, {vid:04X}:{pid:04X})..."
+    )));
+    frames.request_repaint();
+
+    let dev_name_clone = device_name.clone();
+    let install_res = tokio::task::spawn_blocking(move || {
+        auto_install_android_driver(vid, pid, &dev_name_clone)
+    })
+    .await;
+
+    driver_busy.store(false, Ordering::SeqCst);
+
+    match install_res {
+        Ok(Ok(())) => {
+            info!("Auto-install driver Android USB berhasil untuk {device_name} ({vid:04X}:{pid:04X})");
+            let _ = event_tx.send(BackendEvent::DriverInstallFinished {
+                ok: true,
+                message: format!("{device_name} Android USB driver installed! Connecting..."),
+            });
+        }
+        Ok(Err(e)) => {
+            warn!("Auto-install driver Android USB gagal untuk {device_name}: {e:#}");
+            let _ = event_tx.send(BackendEvent::DriverInstallFinished {
+                ok: false,
+                message: format!("{e}"),
+            });
+        }
+        Err(e) => {
+            let _ = event_tx.send(BackendEvent::DriverInstallFinished {
+                ok: false,
+                message: format!("Driver installation interrupted: {e}"),
+            });
+        }
+    }
+    frames.request_repaint();
+}
+
 async fn backend_loop(
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
@@ -323,6 +378,7 @@ async fn backend_loop(
     let poll_pinned = pinned_udid.clone();
     let scanner_task = tokio::spawn(async move {
         let mut attempted_driver_pids: HashSet<u16> = HashSet::new();
+        let mut attempted_android_ids: HashSet<(u16, u16)> = HashSet::new();
         let mut seen_ready_ids: HashSet<String> = HashSet::new();
         let mut idle_fast_charged_ids: HashSet<String> = HashSet::new();
         let mut last_sig: Vec<(String, bool)> = Vec::new();
@@ -391,6 +447,39 @@ async fn backend_loop(
                 let android_usb = tokio::task::spawn_blocking(scan_android_usb_devices)
                     .await
                     .unwrap_or_default();
+                let present_android: HashSet<(u16, u16)> =
+                    android_usb.iter().map(|a| (a.vid, a.pid)).collect();
+                attempted_android_ids.retain(|vp| present_android.contains(vp));
+
+                if poll_pinned.is_none()
+                    && let Some(pending_a) = android_usb
+                        .iter()
+                        .find(|a| a.needs_driver_install() && !attempted_android_ids.contains(&(a.vid, a.pid)))
+                {
+                    attempted_android_ids.insert((pending_a.vid, pending_a.pid));
+                    info!(
+                        "Perangkat Android terdeteksi pada driver '{}' ({}, {:04X}:{:04X}, aoa={}) -> auto-install driver libusb-win32...",
+                        pending_a.current_service,
+                        pending_a.description,
+                        pending_a.vid,
+                        pending_a.pid,
+                        pending_a.is_aoa_mode
+                    );
+                    run_android_driver_install_flow(
+                        pending_a.vid,
+                        pending_a.pid,
+                        pending_a.description.clone(),
+                        Arc::clone(&poll_drv_busy),
+                        poll_events.clone(),
+                        Arc::clone(&poll_frames),
+                    )
+                    .await;
+                    last_sig.clear();
+                    fast_rescan_until = Some(tokio::time::Instant::now() + Duration::from_secs(12));
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    continue;
+                }
+
                 for a in &android_usb {
                     let dev_id = if !a.serial.is_empty() {
                         format!("AOA-{}", a.serial)
@@ -415,6 +504,7 @@ async fn backend_loop(
                             paired: a.is_aoa_mode && a.is_libusb0,
                             needs_driver_install: a.needs_driver_install(),
                             usb_pid: Some(a.pid),
+                            usb_vid: Some(a.vid),
                         });
                     }
                 }
@@ -446,6 +536,7 @@ async fn backend_loop(
                                 paired: false,
                                 needs_driver_install: true,
                                 usb_pid: Some(p.pid),
+                                usb_vid: Some(crate::usb_driver::APPLE_VID),
                             });
                         }
                     }
@@ -536,6 +627,7 @@ async fn backend_loop(
                                 paired: !p.needs_driver_install(),
                                 needs_driver_install: p.needs_driver_install(),
                                 usb_pid: Some(p.pid),
+                                usb_vid: Some(crate::usb_driver::APPLE_VID),
                             }
                         })
                         .collect();
@@ -631,11 +723,20 @@ async fn backend_loop(
                     Arc::clone(&usb_session_busy),
                 );
             }
-            BackendCommand::InstallAndroidDriver { pid, device_name } => {
-                let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-                    "Android AOA driver (VID_18D1&PID_{pid:04X}) needed for {device_name}. Install libusb-win32/WinUSB via Zadig or ScreenX Android setup."
-                )));
-                frames.request_repaint();
+            BackendCommand::InstallAndroidDriver {
+                vid,
+                pid,
+                device_name,
+            } => {
+                let drv_busy = Arc::clone(&driver_install_busy);
+                let boost = Arc::clone(&driver_rescan_boost);
+                let ev_tx = event_tx.clone();
+                let fr = Arc::clone(&frames);
+                tokio::spawn(async move {
+                    run_android_driver_install_flow(vid, pid, device_name, drv_busy, ev_tx, fr)
+                        .await;
+                    boost.store(true, Ordering::Release);
+                });
             }
             BackendCommand::InstallUsbDriver { pid, device_name } => {
                 let drv_busy = Arc::clone(&driver_install_busy);

@@ -4297,6 +4297,7 @@ pub fn discover_dock_usb_devices_fallback() -> Vec<DiscoveredDevice> {
                 paired: true,
                 needs_driver_install: false,
                 usb_pid: Some(d.pid),
+                usb_vid: Some(0x05AC),
             }
         })
         .collect()

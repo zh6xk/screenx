@@ -566,6 +566,7 @@ pub fn discover_aoa_devices() -> Vec<DiscoveredDevice> {
                             paired: is_aoa,
                             needs_driver_install: false,
                             usb_pid: Some(pid),
+                            usb_vid: Some(vid),
                         });
                     }
                 }

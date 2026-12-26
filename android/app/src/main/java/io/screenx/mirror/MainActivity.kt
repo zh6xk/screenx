@@ -18,8 +18,10 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.TextUtils
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.View
@@ -30,6 +32,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lightweight, zero-AndroidX Plug & Play launcher for ScreenX AOA 2.0 USB mirroring.
@@ -44,13 +47,17 @@ class MainActivity : Activity() {
     }
 
     private lateinit var rootFrame: FrameLayout
+    private lateinit var updateBanner: TextView
     private lateinit var statusView: TextView
     private lateinit var dimensView: TextView
     private lateinit var actionBtn: Button
+    private lateinit var checkUpdateBtn: Button
 
     private var receiverRegistered = false
     private var flowInFlight = false
     private var askedRuntimePerms = false
+    private var availableUpdate: UpdateChecker.UpdateInfo? = null
+    private val updateCheckInFlight = AtomicBoolean(false)
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -100,6 +107,7 @@ class MainActivity : Activity() {
         CrashLog.setStatusListener { runOnUiThread { refreshUi() } }
         updateDimensionsLabel()
         refreshUi()
+        checkForUpdatesAsync()
 
         if (!handleIncomingIntent(intent)) {
             maybeAutoStartIfAttached()
@@ -144,6 +152,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun makeBannerBg(): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14).toFloat()
+            setColor(Color.parseColor("#112238"))
+            setStroke(dp(1).coerceAtLeast(1), Color.parseColor("#38BDF8"))
+        }
+    }
+
     private fun buildMinimalUi() {
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B0F17"))
@@ -168,13 +185,45 @@ class MainActivity : Activity() {
             insets
         }
 
-        val center = LinearLayout(this).apply {
+        val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Manual notification-only update banner (shown only when a newer Android APK release exists).
+        updateBanner = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 12f
+            setTextColor(Color.parseColor("#E0F2FE"))
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = makeBannerBg()
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            isClickable = true
+            isFocusable = true
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            }
+            setOnClickListener {
+                openReleasesPage(availableUpdate?.releaseUrl ?: UpdateChecker.RELEASES_PAGE_URL)
+            }
+        }
+
+        val center = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
             )
             setOnClickListener {
                 if (!MirrorService.isRunning.get() && !flowInFlight) {
@@ -240,11 +289,12 @@ class MainActivity : Activity() {
         center.addView(statusView)
         center.addView(actionBtn)
 
-        val bottomBar = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
         dimensView = TextView(this).apply {
@@ -252,30 +302,101 @@ class MainActivity : Activity() {
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#64748B"))
             gravity = Gravity.CENTER
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
+            setPadding(0, 0, 0, dp(8))
+        }
+        val linksRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        checkUpdateBtn = Button(this).apply {
+            text = "Cek Update"
+            textSize = 12f
+            isAllCaps = false
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            stateListAnimator = null
+            setTextColor(Color.parseColor("#38BDF8"))
+            background = makePillBg("#111C2D")
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setOnClickListener {
+                openReleasesPage(availableUpdate?.releaseUrl ?: UpdateChecker.RELEASES_PAGE_URL)
+            }
+        }
+        val sep = TextView(this).apply {
+            text = "·"
+            textSize = 12f
+            setTextColor(Color.parseColor("#334155"))
+            setPadding(dp(10), 0, dp(10), 0)
         }
         val logLink = TextView(this).apply {
             text = "Log"
             textSize = 12f
             setTextColor(Color.parseColor("#475569"))
-            setPadding(dp(12), dp(6), dp(4), dp(6))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.END or Gravity.CENTER_VERTICAL
-            )
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            isClickable = true
+            isFocusable = true
             setOnClickListener { showLogDialog() }
         }
-        bottomBar.addView(dimensView)
-        bottomBar.addView(logLink)
+        linksRow.addView(checkUpdateBtn)
+        linksRow.addView(sep)
+        linksRow.addView(logLink)
 
-        rootFrame.addView(center)
-        rootFrame.addView(bottomBar)
+        bottomBar.addView(dimensView)
+        bottomBar.addView(linksRow)
+
+        shell.addView(updateBanner)
+        shell.addView(center)
+        shell.addView(bottomBar)
+        rootFrame.addView(shell)
         setContentView(rootFrame)
+    }
+
+    private fun checkForUpdatesAsync() {
+        if (!updateCheckInFlight.compareAndSet(false, true)) return
+        val currentVersion = UpdateChecker.getCurrentVersionName(this)
+        Thread({
+            try {
+                when (val result = UpdateChecker.checkLatest(currentVersion)) {
+                    is UpdateChecker.CheckResult.Available -> {
+                        CrashLog.record(
+                            this,
+                            "INFO",
+                            "Update available: v${result.info.version} (current v$currentVersion)"
+                        )
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            availableUpdate = result.info
+                            updateBanner.text = "Update v${result.info.version} tersedia · Ketuk untuk buka rilis"
+                            updateBanner.visibility = View.VISIBLE
+                        }
+                    }
+                    is UpdateChecker.CheckResult.UpToDate -> {
+                        CrashLog.record(this, "INFO", "App up to date (v${result.currentVersion})")
+                    }
+                    is UpdateChecker.CheckResult.Error -> {
+                        CrashLog.record(this, "INFO", "Update check skipped: ${result.message}")
+                    }
+                }
+            } finally {
+                updateCheckInFlight.set(false)
+            }
+        }, "screenx-update-check").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun openReleasesPage(url: String) {
+        val safeUrl = if (url.startsWith("https://")) url else UpdateChecker.RELEASES_PAGE_URL
+        val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(safeUrl)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+        }
+        runCatching { startActivity(browserIntent) }.onFailure {
+            CrashLog.record(this, "WARN", "Failed opening browser URL: $safeUrl", it)
+            Toast.makeText(this, "Tidak ada browser tersedia", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun showLogDialog() {

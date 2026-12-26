@@ -45,7 +45,7 @@ pub const AOA_MANUFACTURER: &str = "ScreenX";
 pub const AOA_MODEL: &str = "ScreenX Mirror";
 pub const AOA_DESCRIPTION: &str = "ScreenX Zero-Debugging USB Mirror";
 pub const AOA_VERSION: &str = "1.0";
-pub const AOA_URI: &str = "https://github.com/zh6xk/screenx/releases";
+pub const AOA_URI: &str = "https://github.com/zh6xk/screenx/releases/latest";
 pub const AOA_SERIAL: &str = "ScreenX-AOA-001";
 
 /// Compact `SXAM` wire framing header (16 bytes, little-endian).
@@ -907,10 +907,17 @@ fn process_wire_frame(
                 });
             }
             let is_h264 = frame.codec != CODEC_HEVC;
-            if *decoder_is_h264 != Some(is_h264) {
+            let config_changed = frame.kind == KIND_VIDEO_CONFIG
+                && !cached_params.is_empty()
+                && cached_params != &frame.payload;
+            if *decoder_is_h264 != Some(is_h264) || config_changed {
+                if config_changed {
+                    info!("Android video config changed (rotation/resize); refreshing decoder cleanly");
+                }
                 if let Some(mut old) = decoder.take() {
                     old.stop_and_join();
                 }
+                *decoder_is_h264 = None;
                 match InProcessVideoDecoder::spawn(
                     Arc::clone(frames),
                     "Android USB".to_string(),
@@ -949,7 +956,8 @@ fn process_wire_frame(
         }
         KIND_ROTATION => {
             if let Some(&rot_code) = frame.payload.first() {
-                let _ = map_rotation_byte(rot_code);
+                let rot = map_rotation_byte(rot_code);
+                frames.report_cvo_rotation(rot);
             }
         }
         KIND_KEEPALIVE => {}
@@ -972,6 +980,7 @@ mod tests {
         assert!(is_known_android_vid(0x2717)); // Xiaomi
         assert!(is_known_android_vid(0x22D9)); // OPPO/Realme
         assert!(!is_known_android_vid(0x05AC)); // Apple
+        assert_eq!(AOA_URI, "https://github.com/zh6xk/screenx/releases/latest");
     }
 
     #[test]

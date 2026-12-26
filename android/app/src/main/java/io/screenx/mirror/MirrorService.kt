@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -29,6 +30,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -55,6 +57,7 @@ class MirrorService : Service() {
         const val EXTRA_DPI = "display_dpi"
         private const val CHANNEL_ID = "screenx_mirror"
         private const val NOTIF_ID = 1001
+        private const val ROTATE_DEBOUNCE_MS = 180L
 
         val isRunning = AtomicBoolean(false)
     }
@@ -68,23 +71,62 @@ class MirrorService : Service() {
         val height: Int,
         val fps: Int,
         val bitrateBps: Int,
+        val active: AtomicBoolean = AtomicBoolean(true),
+    )
+
+    private data class DisplaySnapshot(
+        val width: Int,
+        val height: Int,
+        val dpi: Int,
+        val rotation: Int,
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    private val swapLock = Any()
+    private val reconfigLock = Any()
     private var detachRegistered = false
+    private var displayListenerRegistered = false
 
     @Volatile private var pfd: ParcelFileDescriptor? = null
     @Volatile private var outStream: FileOutputStream? = null
     @Volatile private var inStream: FileInputStream? = null
     @Volatile private var projection: MediaProjection? = null
     @Volatile private var virtualDisplay: VirtualDisplay? = null
+    @Volatile private var currentSession: EncoderSession? = null
     @Volatile private var codec: MediaCodec? = null
     @Volatile private var encoderSurface: Surface? = null
     @Volatile private var audioRecord: AudioRecord? = null
     @Volatile private var videoThread: Thread? = null
     @Volatile private var audioThread: Thread? = null
     @Volatile private var cmdThread: Thread? = null
+    @Volatile private var reconfigThread: HandlerThread? = null
+    @Volatile private var reconfigHandler: Handler? = null
+
+    @Volatile private var sessionUseHevc = false
+    @Volatile private var sessionBitrateBps = 20_000_000
+    @Volatile private var baseRotation = Surface.ROTATION_0
+    @Volatile private var baseWidth = 0
+    @Volatile private var baseHeight = 0
+    @Volatile private var currentRawW = 0
+    @Volatile private var currentRawH = 0
+
+    private val pendingRotateRunnable = Runnable {
+        if (!running.get()) return@Runnable
+        val snap = readLiveDisplaySnapshot() ?: return@Runnable
+        if (snap.width == currentRawW && snap.height == currentRawH) return@Runnable
+        reconfigHandler?.post { reconfigureVideoForSize(snap.width, snap.height, snap.dpi) }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId == Display.DEFAULT_DISPLAY && running.get()) {
+                scheduleOrientationCheck()
+            }
+        }
+    }
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -115,6 +157,53 @@ class MirrorService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (running.get()) {
+            scheduleOrientationCheck()
+        }
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListenerRegistered) return
+        runCatching {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.registerDisplayListener(displayListener, mainHandler)
+            displayListenerRegistered = true
+        }.onFailure {
+            CrashLog.record(this, "WARN", "Failed registering DisplayListener", it)
+        }
+    }
+
+    private fun unregisterDisplayListener() {
+        if (!displayListenerRegistered) return
+        runCatching {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.unregisterDisplayListener(displayListener)
+        }
+        displayListenerRegistered = false
+    }
+
+    private fun scheduleOrientationCheck() {
+        mainHandler.removeCallbacks(pendingRotateRunnable)
+        mainHandler.postDelayed(pendingRotateRunnable, ROTATE_DEBOUNCE_MS)
+    }
+
+    private fun startReconfigThread() {
+        stopReconfigThread()
+        val ht = HandlerThread("screenx-aoa-reconfig").apply { start() }
+        reconfigThread = ht
+        reconfigHandler = Handler(ht.looper)
+    }
+
+    private fun stopReconfigThread() {
+        mainHandler.removeCallbacks(pendingRotateRunnable)
+        reconfigHandler?.removeCallbacksAndMessages(null)
+        runCatching { reconfigThread?.quitSafely() }
+        reconfigHandler = null
+        reconfigThread = null
+    }
 
     private fun registerDetachReceiver() {
         if (detachRegistered) return
@@ -240,21 +329,35 @@ class MirrorService : Service() {
             return START_NOT_STICKY
         }
 
-        // 3. Resolve raw display dimensions.
+        // 3. Resolve raw display dimensions & baseline orientation.
         val (dispW, dispH, dispDpi) = resolveDisplaySize(reqWidth, reqHeight, reqDpi)
+        val initRotation = runCatching {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
+        }.getOrDefault(Surface.ROTATION_0)
+
+        sessionUseHevc = useHevc
+        sessionBitrateBps = bitrateMbps * 1_000_000
+        baseRotation = initRotation
+        baseWidth = dispW
+        baseHeight = dispH
+        currentRawW = dispW
+        currentRawH = dispH
+
         CrashLog.record(
             this,
             "INFO",
-            "Starting stream: raw=${dispW}x${dispH}@${dispDpi}dpi, hevc=$useHevc, bitrate=${bitrateMbps}Mbps, audio=$captureAudio"
+            "Starting stream: raw=${dispW}x${dispH}@${dispDpi}dpi rot=$initRotation, hevc=$useHevc, bitrate=${bitrateMbps}Mbps, audio=$captureAudio"
         )
 
         // 4. Negotiate hardware video encoder with alignment + resolution/codec fallbacks.
         val session = try {
-            createEncoderWithFallback(dispW, dispH, useHevc, bitrateMbps * 1_000_000)
+            createEncoderWithFallback(dispW, dispH, useHevc, sessionBitrateBps)
         } catch (t: Throwable) {
             failAndStop("Gagal inisialisasi encoder video", t)
             return START_NOT_STICKY
         }
+        currentSession = session
         codec = session.codec
         encoderSurface = session.surface
         CrashLog.record(
@@ -264,6 +367,7 @@ class MirrorService : Service() {
         )
 
         // 5. Create VirtualDisplay ONCE per MediaProjection instance (Android 14+ rule).
+        // Dynamic rotations reuse this VirtualDisplay via setSurface() + resize().
         try {
             virtualDisplay = proj.createVirtualDisplay(
                 "ScreenX-AOA",
@@ -282,11 +386,15 @@ class MirrorService : Service() {
 
         running.set(true)
         isRunning.set(true)
+        startReconfigThread()
+        registerDisplayListener()
+
         val codecLabel = if (session.codecByte == AoaProtocol.CODEC_HEVC) "HEVC" else "H.264"
         val statusText = "Streaming $codecLabel ${session.width}×${session.height}@${session.fps}fps"
         startForegroundCompat(statusText)
         CrashLog.setStatus(this, statusText)
         startWorkerThreads(out, inp, proj, session, captureAudio)
+        scheduleOrientationCheck()
         return START_NOT_STICKY
     }
 
@@ -346,6 +454,8 @@ class MirrorService : Service() {
         }
         running.set(false)
         isRunning.set(false)
+        unregisterDisplayListener()
+        stopReconfigThread()
         releaseResources()
         CrashLog.setStatus(this, shortErr)
         stopForegroundCompat()
@@ -379,6 +489,29 @@ class MirrorService : Service() {
         }.getOrElse {
             Triple(1080, 1920, 420)
         }
+    }
+
+    private fun readLiveDisplaySnapshot(): DisplaySnapshot? {
+        return runCatching {
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return null
+            val m = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display.getRealMetrics(m)
+            var w = m.widthPixels.coerceAtLeast(320)
+            var h = m.heightPixels.coerceAtLeast(320)
+            val dpi = m.densityDpi.coerceAtLeast(120)
+            val rot = display.rotation
+            // Guard against vendor ROMs returning un-swapped dimensions during quarter-turn rotation.
+            val rotDelta = ((rot - baseRotation) + 4) % 4
+            val isQuarterTurn = rotDelta == 1 || rotDelta == 3
+            if (isQuarterTurn && w == baseWidth && h == baseHeight && w != h) {
+                val tmp = w
+                w = h
+                h = tmp
+            }
+            DisplaySnapshot(w, h, dpi, rot)
+        }.getOrNull()
     }
 
     private fun alignDown(value: Int, alignment: Int): Int {
@@ -524,46 +657,191 @@ class MirrorService : Service() {
         }
     }
 
-    private fun startWorkerThreads(
+    /**
+     * Dynamically swaps the encoder surface and resizes the existing VirtualDisplay so landscape
+     * games fill the PC viewport with zero black bars, without stopping MediaProjection or AudioRecord.
+     */
+    private fun reconfigureVideoForSize(targetW: Int, targetH: Int, targetDpi: Int) {
+        synchronized(reconfigLock) {
+            if (!running.get()) return
+            if (targetW == currentRawW && targetH == currentRawH) return
+            val out = outStream ?: return
+            val vd = virtualDisplay ?: return
+            val prevSession = currentSession ?: return
+
+            CrashLog.record(
+                this,
+                "INFO",
+                "Display rotated/resized (${currentRawW}x${currentRawH} -> ${targetW}x${targetH}@${targetDpi}dpi); swapping encoder & VirtualDisplay surface"
+            )
+
+            var releasedOldEarly = false
+            var oldThreadToJoin: Thread? = null
+
+            // Prefer creating the new encoder before releasing the old one for minimal frame gap.
+            var newSession: EncoderSession? = runCatching {
+                createEncoderWithFallback(targetW, targetH, sessionUseHevc, sessionBitrateBps)
+            }.onFailure { err ->
+                CrashLog.record(
+                    this,
+                    "WARN",
+                    "Parallel encoder creation failed; releasing previous encoder before retry: ${err.message}"
+                )
+            }.getOrNull()
+
+            if (newSession == null) {
+                // Fallback for devices limited to a single active HW encoder instance.
+                val detached = synchronized(swapLock) {
+                    if (!running.get()) return
+                    runCatching { vd.setSurface(null) }
+                    prevSession.active.set(false)
+                    val t = videoThread
+                    videoThread = null
+                    if (currentSession === prevSession) {
+                        currentSession = null
+                        codec = null
+                        encoderSurface = null
+                    }
+                    t
+                }
+                runCatching { detached?.join(400) }
+                releaseEncoder(prevSession)
+                releasedOldEarly = true
+
+                if (!running.get()) return
+                newSession = runCatching {
+                    createEncoderWithFallback(targetW, targetH, sessionUseHevc, sessionBitrateBps)
+                }.onFailure { err ->
+                    CrashLog.record(this, "ERROR", "Failed recreating encoder on rotation", err)
+                    mainHandler.post { failAndStop("Gagal rotasi encoder video", err) }
+                }.getOrNull() ?: return
+            }
+
+            val created = newSession
+            val swapped = synchronized(swapLock) {
+                if (!running.get()) {
+                    false
+                } else {
+                    val ok = try {
+                        vd.setSurface(created.surface)
+                        vd.resize(created.width, created.height, targetDpi)
+                        true
+                    } catch (t: Throwable) {
+                        CrashLog.record(this, "ERROR", "VirtualDisplay setSurface/resize failed", t)
+                        if (releasedOldEarly) {
+                            mainHandler.post { failAndStop("Gagal resize VirtualDisplay", t) }
+                        }
+                        false
+                    }
+                    if (ok) {
+                        if (!releasedOldEarly) {
+                            prevSession.active.set(false)
+                            oldThreadToJoin = videoThread
+                            videoThread = null
+                        }
+                        currentSession = created
+                        codec = created.codec
+                        encoderSurface = created.surface
+                        currentRawW = targetW
+                        currentRawH = targetH
+                    }
+                    ok
+                }
+            }
+
+            if (!swapped) {
+                releaseEncoder(created)
+                return
+            }
+
+            if (!releasedOldEarly) {
+                runCatching { oldThreadToJoin?.join(500) }
+                releaseEncoder(prevSession)
+            }
+
+            if (!running.get() || !created.active.get()) return
+
+            // VirtualDisplay renders upright pixels matching the swapped surface, so keep PC rotation at 0 deg.
+            runCatching {
+                AoaProtocol.writeFrame(out, AoaProtocol.KIND_ROTATION, 0, 0, 0, byteArrayOf(0))
+            }
+            runCatching {
+                val b = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+                created.codec.setParameters(b)
+            }
+
+            val newThread = createVideoPumpThread(out, created, sendHello = false)
+            val assigned = synchronized(swapLock) {
+                if (running.get() && created.active.get() && currentSession === created) {
+                    videoThread = newThread
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!assigned) {
+                created.active.set(false)
+                return
+            }
+            newThread.start()
+
+            val codecLabel = if (created.codecByte == AoaProtocol.CODEC_HEVC) "HEVC" else "H.264"
+            val statusText = "Streaming $codecLabel ${created.width}×${created.height}@${created.fps}fps"
+            CrashLog.record(
+                this,
+                "INFO",
+                "Rotation swap complete: ${created.codec.name} ${created.width}x${created.height}@${created.fps}fps (MediaProjection & AudioRecord kept active)"
+            )
+            mainHandler.post {
+                if (running.get() && currentSession === created) {
+                    startForegroundCompat(statusText)
+                    CrashLog.setStatus(this, statusText)
+                }
+            }
+        }
+    }
+
+    private fun createVideoPumpThread(
         out: FileOutputStream,
-        inp: FileInputStream,
-        proj: MediaProjection,
         session: EncoderSession,
-        captureAudio: Boolean
-    ) {
+        sendHello: Boolean
+    ): Thread {
         val enc = session.codec
         val codecByte = session.codecByte
 
-        videoThread = Thread({
-            val hello = JSONObject().apply {
-                put("name", Build.MODEL)
-                put("model", Build.DEVICE)
-                put("android_version", Build.VERSION.RELEASE)
-                put("width", session.width)
-                put("height", session.height)
-                put("refresh_hz", session.fps)
-                put("codec", if (codecByte == AoaProtocol.CODEC_HEVC) "hevc" else "h264")
-            }.toString().toByteArray(Charsets.UTF_8)
+        return Thread({
+            if (sendHello) {
+                val hello = JSONObject().apply {
+                    put("name", Build.MODEL)
+                    put("model", Build.DEVICE)
+                    put("android_version", Build.VERSION.RELEASE)
+                    put("width", session.width)
+                    put("height", session.height)
+                    put("refresh_hz", session.fps)
+                    put("codec", if (codecByte == AoaProtocol.CODEC_HEVC) "hevc" else "h264")
+                }.toString().toByteArray(Charsets.UTF_8)
 
-            try {
-                AoaProtocol.writeFrame(out, AoaProtocol.KIND_HELLO, 0, codecByte, 0, hello)
-                CrashLog.record(this, "INFO", "Sent HELLO (${hello.size}B) over AOA USB")
-            } catch (t: Throwable) {
-                CrashLog.record(this, "ERROR", "Failed to write HELLO over USB", t)
-                if (running.get()) {
-                    mainHandler.post { failAndStop("USB write error on HELLO", t) }
+                try {
+                    AoaProtocol.writeFrame(out, AoaProtocol.KIND_HELLO, 0, codecByte, 0, hello)
+                    AoaProtocol.writeFrame(out, AoaProtocol.KIND_ROTATION, 0, 0, 0, byteArrayOf(0))
+                    CrashLog.record(this, "INFO", "Sent HELLO (${hello.size}B) over AOA USB")
+                } catch (t: Throwable) {
+                    CrashLog.record(this, "ERROR", "Failed to write HELLO over USB", t)
+                    if (running.get() && session.active.get()) {
+                        mainHandler.post { failAndStop("USB write error on HELLO", t) }
+                    }
+                    return@Thread
                 }
-                return@Thread
             }
 
             val info = MediaCodec.BufferInfo()
             var frameBuf = ByteArray(128 * 1024)
             var frameCount = 0L
-            while (running.get()) {
+            while (running.get() && session.active.get()) {
                 val idx = try {
-                    enc.dequeueOutputBuffer(info, 25_000)
+                    enc.dequeueOutputBuffer(info, 15_000)
                 } catch (t: Throwable) {
-                    if (running.get()) {
+                    if (running.get() && session.active.get()) {
                         CrashLog.record(this, "ERROR", "dequeueOutputBuffer failed", t)
                     }
                     break
@@ -571,7 +849,7 @@ class MirrorService : Service() {
                 if (idx >= 0) {
                     try {
                         val buf = enc.getOutputBuffer(idx)
-                        if (buf != null && info.size > 0) {
+                        if (buf != null && info.size > 0 && session.active.get()) {
                             if (info.size > frameBuf.size) {
                                 frameBuf = ByteArray(maxOf(info.size, frameBuf.size * 2))
                             }
@@ -593,11 +871,15 @@ class MirrorService : Service() {
                             )
                             frameCount++
                             if (frameCount == 1L) {
-                                CrashLog.record(this, "INFO", "First encoded packet sent (${info.size}B, config=$isConfig, key=$isKey)")
+                                CrashLog.record(
+                                    this,
+                                    "INFO",
+                                    "First encoded packet sent for ${session.width}x${session.height} (${info.size}B, config=$isConfig, key=$isKey)"
+                                )
                             }
                         }
                     } catch (t: Throwable) {
-                        if (running.get()) {
+                        if (running.get() && session.active.get()) {
                             CrashLog.record(this, "ERROR", "Video USB send failed", t)
                             mainHandler.post { failAndStop("Koneksi video USB terputus", t) }
                         }
@@ -607,7 +889,17 @@ class MirrorService : Service() {
                     }
                 }
             }
-        }, "screenx-aoa-video").apply { start() }
+        }, "screenx-aoa-video-${session.width}x${session.height}")
+    }
+
+    private fun startWorkerThreads(
+        out: FileOutputStream,
+        inp: FileInputStream,
+        proj: MediaProjection,
+        session: EncoderSession,
+        captureAudio: Boolean
+    ) {
+        videoThread = createVideoPumpThread(out, session, sendHello = true).apply { start() }
 
         // Internal game/media audio capture (48 kHz stereo s16le PCM) with reusable chunk buffer.
         if (captureAudio) {
@@ -703,34 +995,76 @@ class MirrorService : Service() {
         }, "screenx-aoa-cmd").apply { start() }
     }
 
+    private fun releaseEncoder(session: EncoderSession) {
+        session.active.set(false)
+        runCatching { session.codec.stop() }
+        runCatching { session.codec.release() }
+        runCatching { session.surface.release() }
+    }
+
     private fun stopMirror() {
         running.set(false)
         isRunning.set(false)
+        unregisterDisplayListener()
+        stopReconfigThread()
         releaseResources()
     }
 
     private fun releaseResources() {
-        runCatching { virtualDisplay?.release() }
-        virtualDisplay = null
-        runCatching { codec?.stop() }
-        runCatching { codec?.release() }
-        codec = null
-        runCatching { encoderSurface?.release() }
-        encoderSurface = null
-        runCatching { audioRecord?.stop() }
-        runCatching { audioRecord?.release() }
-        audioRecord = null
-        runCatching { projection?.stop() }
-        projection = null
-        runCatching { outStream?.close() }
-        runCatching { inStream?.close() }
-        runCatching { pfd?.close() }
-        outStream = null
-        inStream = null
-        pfd = null
-        videoThread = null
-        audioThread = null
-        cmdThread = null
+        val vd: VirtualDisplay?
+        val sess: EncoderSession?
+        val oldCodec: MediaCodec?
+        val oldSurface: Surface?
+        val oldVT: Thread?
+        val oldAudio: AudioRecord?
+        val oldProj: MediaProjection?
+        val oldOut: FileOutputStream?
+        val oldIn: FileInputStream?
+        val oldPfd: ParcelFileDescriptor?
+        synchronized(swapLock) {
+            vd = virtualDisplay
+            virtualDisplay = null
+            sess = currentSession
+            currentSession = null
+            sess?.active?.set(false)
+            oldCodec = codec
+            codec = null
+            oldSurface = encoderSurface
+            encoderSurface = null
+            oldVT = videoThread
+            videoThread = null
+            oldAudio = audioRecord
+            audioRecord = null
+            oldProj = projection
+            projection = null
+            oldOut = outStream
+            outStream = null
+            oldIn = inStream
+            inStream = null
+            oldPfd = pfd
+            pfd = null
+            audioThread = null
+            cmdThread = null
+        }
+        runCatching { vd?.release() }
+        runCatching {
+            if (oldVT != null && oldVT !== Thread.currentThread()) {
+                oldVT.join(200)
+            }
+        }
+        if (sess != null) {
+            releaseEncoder(sess)
+        } else {
+            runCatching { oldCodec?.stop() }
+            runCatching { oldCodec?.release() }
+            runCatching { oldSurface?.release() }
+        }
+        runCatching { oldAudio?.stop() }
+        runCatching { oldAudio?.release() }
+        runCatching { oldProj?.stop() }
+        runCatching { oldOut?.close() }
+        runCatching { oldIn?.close() }
+        runCatching { oldPfd?.close() }
     }
 
     private fun ensureNotificationChannel() {

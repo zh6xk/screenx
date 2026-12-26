@@ -52,5 +52,6 @@ jobs:
           APK_NAME="ScreenX-Android-${VER}.apk"
           cp android/app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
           gh release create "$TAG" "$APK_NAME" \
+            --latest=false \
             --title "ScreenX Android v${VER}" \
             --notes "ScreenX Android USB Mirror (AOA 2.0, zero debugging) v${VER}. Install once, then plug in over USB for Plug & Play mirroring."

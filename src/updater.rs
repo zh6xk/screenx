@@ -13,7 +13,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 const GITHUB_API_HOST: &str = "api.github.com";
-const GITHUB_RELEASES_PATH: &str = "/repos/zh6xk/screenx/releases/latest";
+const GITHUB_RELEASES_PATH: &str = "/repos/zh6xk/screenx/releases?per_page=15";
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 120 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 4 * 1024;
@@ -147,18 +147,37 @@ pub fn parse_sha256_checksum(raw: &str) -> Option<String> {
     }
 }
 
-fn parse_release_response(
-    current_version: &str,
-    json_body: &str,
-) -> Result<UpdateCheckOutcome, String> {
-    let rel: GhLatestRelease = serde_json::from_str(json_body)
-        .map_err(|e| format!("Invalid GitHub release payload: {e}"))?;
+/// Returns `true` only for Windows PC installer assets matching `ScreenX-Setup-*-x64.exe`.
+fn is_pc_setup_asset(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    low.starts_with("screenx-setup-") && low.ends_with("-x64.exe")
+}
 
+fn extract_pc_release(rel: GhLatestRelease) -> Option<((u32, u32, u32), ReleaseInfo)> {
     if rel.draft || rel.prerelease {
-        return Ok(UpdateCheckOutcome::UpToDate {
-            latest_version: current_version.trim_start_matches(['v', 'V']).to_string(),
-        });
+        return None;
     }
+
+    let tag_low = rel.tag_name.trim().to_ascii_lowercase();
+    if tag_low.starts_with("android") {
+        return None;
+    }
+
+    let semver = parse_semver(&rel.tag_name)?;
+    let asset = rel.assets.iter().find(|a| is_pc_setup_asset(&a.name))?;
+
+    let sha_name = format!("{}.sha256", asset.name.to_ascii_lowercase());
+    let sha_url = rel
+        .assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase() == sha_name)
+        .or_else(|| {
+            rel.assets.iter().find(|a| {
+                let n = a.name.to_ascii_lowercase();
+                n.starts_with("screenx-setup-") && n.ends_with("-x64.exe.sha256")
+            })
+        })
+        .map(|a| a.browser_download_url.clone());
 
     let clean_ver = rel
         .tag_name
@@ -166,51 +185,47 @@ fn parse_release_response(
         .trim_start_matches(['v', 'V'])
         .to_string();
 
-    if !is_newer_version(current_version, &rel.tag_name) {
+    Some((
+        semver,
+        ReleaseInfo {
+            version: clean_ver,
+            tag_name: rel.tag_name,
+            release_url: rel.html_url,
+            download_url: asset.browser_download_url.clone(),
+            sha256_url: sha_url,
+            asset_size: asset.size,
+        },
+    ))
+}
+
+fn parse_release_response(
+    current_version: &str,
+    json_body: &str,
+) -> Result<UpdateCheckOutcome, String> {
+    let releases: Vec<GhLatestRelease> = serde_json::from_str(json_body)
+        .map_err(|e| format!("Invalid GitHub release payload: {e}"))?;
+
+    let latest_pc = releases
+        .into_iter()
+        .filter_map(extract_pc_release)
+        .max_by_key(|(ver, _)| *ver);
+
+    let Some((_, info)) = latest_pc else {
         return Ok(UpdateCheckOutcome::UpToDate {
-            latest_version: clean_ver,
+            latest_version: current_version
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .to_string(),
+        });
+    };
+
+    if !is_newer_version(current_version, &info.tag_name) {
+        return Ok(UpdateCheckOutcome::UpToDate {
+            latest_version: info.version,
         });
     }
 
-    // Prefer the direct x64 Windows Setup `.exe` asset if published, falling back to the release page.
-    let exe_asset = rel
-        .assets
-        .iter()
-        .find(|a| {
-            let n = a.name.to_ascii_lowercase();
-            n.ends_with(".exe") && n.contains("setup")
-        })
-        .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-        });
-
-    let (download_url, sha256_url, asset_size) = if let Some(asset) = exe_asset {
-        let sha_name = format!("{}.sha256", asset.name.to_ascii_lowercase());
-        let sha_url = rel
-            .assets
-            .iter()
-            .find(|a| a.name.to_ascii_lowercase() == sha_name)
-            .or_else(|| {
-                rel.assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".sha256"))
-            })
-            .map(|a| a.browser_download_url.clone());
-        (asset.browser_download_url.clone(), sha_url, asset.size)
-    } else {
-        (rel.html_url.clone(), None, None)
-    };
-
-    Ok(UpdateCheckOutcome::UpdateAvailable(ReleaseInfo {
-        version: clean_ver,
-        tag_name: rel.tag_name,
-        release_url: rel.html_url,
-        download_url,
-        sha256_url,
-        asset_size,
-    }))
+    Ok(UpdateCheckOutcome::UpdateAvailable(info))
 }
 
 /// Queries GitHub Releases over HTTPS using Windows WinHTTP (`winhttp.dll`) with a short timeout.
@@ -780,24 +795,88 @@ mod tests {
 
     #[test]
     fn test_parse_github_release_prefers_setup_exe() {
-        let sample = r#"{
-            "tag_name": "v0.0.9",
-            "html_url": "https://github.com/zh6xk/screenx/releases/tag/v0.0.9",
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-                {
-                    "name": "ScreenX-Setup-0.0.9-x64.exe.sha256",
-                    "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.9/setup.sha256",
-                    "size": 96
-                },
-                {
-                    "name": "ScreenX-Setup-0.0.9-x64.exe",
-                    "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.9/ScreenX-Setup-0.0.9-x64.exe",
-                    "size": 26032597
-                }
-            ]
-        }"#;
+        let sample = r#"[
+            {
+                "tag_name": "android-v0.3.0",
+                "html_url": "https://github.com/zh6xk/screenx/releases/tag/android-v0.3.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "ScreenX-Android-0.3.0.apk",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/android-v0.3.0/ScreenX-Android-0.3.0.apk",
+                        "size": 120000
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.9.9",
+                "html_url": "https://github.com/zh6xk/screenx/releases/tag/v0.9.9",
+                "draft": false,
+                "prerelease": true,
+                "assets": [
+                    {
+                        "name": "ScreenX-Setup-0.9.9-x64.exe",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.9.9/ScreenX-Setup-0.9.9-x64.exe",
+                        "size": 26032597
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.8.0",
+                "html_url": "https://github.com/zh6xk/screenx/releases/tag/v0.8.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "ScreenX-Android-0.8.0.apk",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.8.0/ScreenX-Android-0.8.0.apk",
+                        "size": 150000
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.0.9",
+                "html_url": "https://github.com/zh6xk/screenx/releases/tag/v0.0.9",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "ScreenX-Android-0.0.9.apk.sha256",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.9/android.sha256",
+                        "size": 96
+                    },
+                    {
+                        "name": "ScreenX-Setup-0.0.9-x64.exe.sha256",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.9/setup.sha256",
+                        "size": 96
+                    },
+                    {
+                        "name": "ScreenX-Portable-0.0.9.exe",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.9/ScreenX-Portable-0.0.9.exe",
+                        "size": 10000000
+                    },
+                    {
+                        "name": "ScreenX-Setup-0.0.9-x64.exe",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.9/ScreenX-Setup-0.0.9-x64.exe",
+                        "size": 26032597
+                    }
+                ]
+            },
+            {
+                "tag_name": "v0.0.8",
+                "html_url": "https://github.com/zh6xk/screenx/releases/tag/v0.0.8",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "ScreenX-Setup-0.0.8-x64.exe",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/v0.0.8/ScreenX-Setup-0.0.8-x64.exe",
+                        "size": 25000000
+                    }
+                ]
+            }
+        ]"#;
 
         let res = parse_release_response("0.0.8", sample).expect("valid payload");
         match res {
@@ -823,6 +902,28 @@ mod tests {
             same,
             UpdateCheckOutcome::UpToDate {
                 latest_version: "0.0.9".to_string()
+            }
+        );
+
+        let android_only = r#"[
+            {
+                "tag_name": "android-v0.4.0",
+                "html_url": "https://github.com/zh6xk/screenx/releases/tag/android-v0.4.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "ScreenX-Android-0.4.0.apk",
+                        "browser_download_url": "https://github.com/zh6xk/screenx/releases/download/android-v0.4.0/ScreenX-Android-0.4.0.apk",
+                        "size": 120000
+                    }
+                ]
+            }
+        ]"#;
+        assert_eq!(
+            parse_release_response("0.0.18", android_only).expect("valid payload"),
+            UpdateCheckOutcome::UpToDate {
+                latest_version: "0.0.18".to_string()
             }
         );
     }

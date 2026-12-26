@@ -929,6 +929,12 @@ mod tests {
     }
 
     #[test]
+    fn test_release_without_checksum_is_rejected() {
+        let raw_sha = "";
+        assert!(parse_sha256_checksum(raw_sha).is_none());
+        assert!(parse_sha256_checksum("deadbeef").is_none());
+    }
+    #[test]
     fn test_updater_url_sha256_and_silent_args() {
         assert_eq!(
             parse_https_url("https://github.com/zh6xk/screenx/releases/download/v0.0.15/a.exe"),

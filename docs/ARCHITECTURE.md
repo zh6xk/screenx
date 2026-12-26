@@ -4,7 +4,7 @@ Technical reference for ScreenX (Windows 10/11 native Rust desktop app + Android
 
 ## Overview
 
-- **Desktop App (`src/`)**: Native Rust using Win32 + Direct3D 11 Flip Model rendering (`egui` UI host), wired USB dock/AOA pipelines, in-process LGPL v3 FFmpeg shared decoding (`avcodec-61.dll`, `avutil-59.dll`, `swresample-59.dll`), WASAPI audio playback, recording/replay, and virtual camera/audio output.
+- **Desktop App (`src/`)**: Native Rust using Win32 + Direct3D 11 Flip Model rendering (`egui` UI host), wired USB dock/AOA pipelines, in-process LGPL v3 FFmpeg shared decoding (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`), WASAPI audio playback, recording/replay, and virtual camera/audio output.
 - **Android Companion (`android/`)**: Zero-AndroidX Kotlin app (`minSdk 29`, `targetSdk 35`, `v0.3.0`) using `MediaProjection` + `AudioPlaybackCapture` over AOA 2.0 `SXAM` framing with dynamic rotation surface swap and manual update checks.
 - **Driver Layer**: `libusb-win32` (`assets/libusb0/`) for zero-reboot Windows USB access where applicable.
 

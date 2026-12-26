@@ -181,7 +181,6 @@ if ($MissingDll -and -not $SkipFfmpegDownload) {
     Remove-Item -Recurse -Force $tmpExt -ErrorAction SilentlyContinue
     Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
     Write-Host "    + Official LGPL v3 avcodec-61 / avutil-59 / swresample-5 staged." -ForegroundColor DarkGray
-    }
 } elseif ($MissingDll -and $SkipFfmpegDownload) {
     Write-Warning "Skipping FFmpeg LGPL download (-SkipFfmpegDownload). Missing DLLs: $($MissingDll -join ', ')"
 }

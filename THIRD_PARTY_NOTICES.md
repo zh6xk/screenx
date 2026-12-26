@@ -11,7 +11,7 @@ ScreenX incorporates or bundles third-party software components under their resp
 Under the GNU Lesser General Public License (LGPL), recipients have the right to obtain the corresponding source code for the LGPL libraries included with ScreenX:
 
 - **FFmpeg (LGPL v3 build in `third_party/ffmpeg-lgpl/`)**:
-  - Bundled shared libraries: `avcodec-61.dll`, `avutil-59.dll`, `swresample-59.dll` (FFmpeg `n7.1.5` LGPL shared build, e.g., BtbN `ffmpeg-n7.1.5-12-g1fdbca85aa-win64-lgpl-shared-7.1`).
+  - Bundled shared libraries: `avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll` (FFmpeg `n7.1.5` LGPL shared build, e.g., BtbN `ffmpeg-n7.1.5-12-g1fdbca85aa-win64-lgpl-shared-7.1`).
   - License text bundled at: `FFMPEG-LICENSE.txt` (`third_party/ffmpeg-lgpl/FFMPEG-LICENSE.txt`).
   - Upstream project & source code: https://ffmpeg.org/ and https://github.com/FFmpeg/FFmpeg (build scripts/releases: https://github.com/BtbN/FFmpeg-Builds/releases).
   - Note: While earlier documentation referred to "LGPL-2.1", the bundled `FFMPEG-LICENSE.txt` is **LGPL v3**.

@@ -1,69 +1,72 @@
 # ScreenX
 
-**Fast, ultra-lightweight native Rust iPhone & iPad USB Dock Connector screen mirroring for Windows 10 & 11.**
+**Fast, ultra-lightweight native Rust iOS, iPadOS & Android (AOA 2.0) wired USB screen mirroring for Windows 10 & 11.**
 
-No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3D 11 Flip Model rendering, bundled LGPL-2.1 in-process video decoding, and 48 kHz lossless audio.
+No Electron. No WebView2. No OpenGL/wgpu bloat. No ADB or USB Debugging on Android. Pure native Rust Win32 + Direct3D 11 Flip Model rendering, bundled LGPL-2.1 in-process video decoding, and 48 kHz lossless USB audio.
 
 ---
 
-## Features (v0.0.17)
+## iOS vs. Android at a Glance
 
-- **Silk-Smooth 60 FPS Pacing & Frame-Drop Fixes (144 Hz / Intel UHD)**:
-  - Restored the **3-slot micro-jitter pacing queue** in `NativeSmooth` mode (eliminates silent burst overwrites while sleeping for VBlank and activates `NativeVSyncPacer` catch-up servo; `LowLatency`/`Off` modes remain strictly 0-queue mailbox).
-  - Upgraded D3D11 Flip Discard swapchain to **triple-buffered (`BufferCount = 3`, fallback `2`)** with `SetMaximumFrameLatency(1)`, enabled `ID3D11Multithread::SetMultithreadProtected(true)`, and **released `ctx_lock` before `Present()`** in both the video stage and `egui` UI host so 1 Hz HUD repaints never stall video flips.
-  - Increased `NativeVSyncPacer` wake lead time from `1.8 ms → 2.8 ms` and switched 4:4:4 chroma taps from Catmull-Rom to linear (`bicubic_chroma = false`, cutting shader taps **15 → 7** with full Catmull-Rom luma sharpness).
-  - Scaled **HEVC 4:4:4** `FF_THREAD_FRAME` decode workers from `3 → 4` on `≥8`-thread CPUs for sustained 60 fps headroom during heavy-motion gameplay.
-  - Replaced the greedy recorder `try_recv()` drain with a bounded 4-slot FIFO popping 1 frame per `16.667 ms` tick to eliminate duplicate-frame stutter in MP4 recordings.
-  - Added 15-second `Stage present stats` (`fps` + `q_drops`) logging to `session.log`.
+| Feature | iOS & iPadOS (USB Dock) | Android (AOA 2.0) |
+| --- | --- | --- |
+| **Connection** | Wired USB Dock Connector (no Wi-Fi) | Wired USB via Android Open Accessory 2.0 (no Wi-Fi) |
+| **Developer Mode / Debugging** | Not required | **Not required** (USB Debugging & Developer Options stay **OFF**) |
+| **Companion App** | None needed | **ScreenX Android** (`ScreenX-Android-0.3.0.apk`, Android 10+ / API 29+) |
+| **Windows USB Driver** | Auto-installed zero-reboot `libusb-win32` | Auto-installed zero-reboot `libusb-win32` (device + AOA PID) |
+| **Video Stream** | Native Retina **HEVC 4:4:4 (`hvc1`)** default (toggleable to H.264 4:4:4) | Annex-B **H.264** default (HEVC fallback), 60 fps target (30 fps fallback), 20 Mbps default (4–60 Mbps) |
+| **Audio Stream** | 48 kHz lossless USB audio | 48 kHz stereo `s16le` PCM internal game/media audio (`AudioPlaybackCapture`) |
+| **Auto-Rotation** | Dynamic portrait ↔ landscape | Dynamic portrait ↔ landscape via `VirtualDisplay` surface swap (audio & capture stay alive) |
+| **Extra Platform Feature** | Apple USB Fast Charge (`Ctrl+Shift+F`) | Zero-AndroidX lightweight APK with manual update banner & built-in `Log` viewer |
 
+---
+
+## Features (v0.0.18)
+
+### Android AOA 2.0 Mirroring (New in v0.0.18)
+- **Zero USB Debugging / No ADB**: Plug in an Android 10+ phone or tablet with Developer Options and USB Debugging turned **OFF**. ScreenX sends the standard AOA 2.0 control handshake (`51` `GET_PROTOCOL` → `52` `SEND_STRING` → `53` `START`), switches the device into Accessory Mode (`18D1:2D00/2D01/2D04/2D05`), and automatically launches the companion app.
+- **Automatic Zero-Reboot `libusb-win32` Driver Setup**: Supports both regular Android USB VIDs and AOA Accessory PIDs out of the box without rebooting Windows.
+  - Known OEM Vendor IDs include **Google / Pixel / Nexus**, **Samsung**, **Xiaomi / Redmi / POCO**, **OPPO / Realme / OnePlus**, **Vivo / iQOO**, **Huawei / Honor**, **Motorola**, **Sony**, **LG**, **ASUS**, **HTC**, **MediaTek / Infinix / Tecno / Itel**, **Unisoc / Spreadtrum**, **Nothing**, **Lenovo**, **ZUK**, **Meizu**, **ZTE / Nubia**, and **Sharp**.
+- **Seamless Dynamic Rotation (Portrait ↔ Landscape)**: Reuses the active `VirtualDisplay` via `setSurface()` + `resize()` when rotating into landscape games (triggered by `DisplayManager.DisplayListener` + `onConfigurationChanged` with 180 ms debounce), keeping `MediaProjection` and `AudioRecord` active with zero black bars. Includes a single-encoder fallback path for devices limited to one active hardware encoder instance and automatically refreshes the PC decoder when codec config changes.
+- **Compact `SXAM` Framing & 48 kHz Internal Audio**: Streams Annex-B H.264/HEVC video (decoded via ScreenX's in-process `avcodec` with `D3D11VA`) and 48 kHz stereo `s16le` PCM game/system audio (played via native WASAPI) over the same USB bulk pipe with pre-allocated reusable buffers.
+- **Lightweight Companion APK (`v0.3.0`)**: Zero AndroidX/Jetpack dependencies (`minSdk 29`, `targetSdk 35`), Plug & Play minimal dark UI, hardware encoder alignment/resolution/codec fallback, built-in `Log` crash viewer, and manual GitHub Releases update notification banner + **`Cek Update`** link (no auto-download).
+
+### iOS & iPadOS Mirroring
 - **Native Retina HEVC 4:4:4 (`hvc1` / H.265) Enabled by Default**:
   - Negotiates `HEVCDecoderSupports444: true` + `H264DecoderSupports444: true` + `Stevenote: true` (`DisplaySize=4096×4096`, `Valeria=false`) by default — verified on iPhone 14 Pro (`iOS 27.2.1`) to deliver native `1179×2556` **HEVC Main 4:4:4 RExt (`I444`)** at ~58.4 fps decode with ~35–50% better fast-motion sharpness per Mbps than H.264 4:4:4.
   - Includes a one-click **HEVC 4:4:4 (Sharp / H.265)** toggle in **Settings → Video** (all 7 languages) to switch back to H.264 4:4:4 anytime.
-
-- **One-Click Launcher-Style In-App Self-Updater**:
-  - Click **Update** inside ScreenX (Home banner or **Settings → System**) to download updates directly over HTTPS (`winhttp.dll`) with a live `%` / MB progress bar, streaming SHA-256 verification, silent in-place upgrade (no browser, no installer wizard), and automatic relaunch.
-- **Faster USB Handshake & Bitrate Diagnostics**:
-  - Pre-allocates the 16×64 KB async URB ring and warms `avcodec-61.dll` before Phase 1 handshake reads (reusing `buffers[0]` to save 64 KB RAM and remove transition stalls right after `SYNC_CVRP`).
-  - Logs `ASYN_NEED` write failures and periodic 15s stream bitrate/FPS stats to `session.log`.
-
-- **Consistent Plug-In Bitrate & Lower RAM Overhead**:
-  - Moved warm-adopted `CFG=5` USB Fast Charge syncing before Phase 1 handshake reads so a blocking vendor control transfer can no longer stall `ASYN_FEED` startup past iOS's 16.67 ms QoS threshold.
-  - Raised the USB Dock ingest thread priority to `THREAD_PRIORITY_ABOVE_NORMAL` so `ASYN_NEED` replies stay deterministic under background load.
-  - Reclaimed temporary CPU RGBA/OCR caches (`FrameStore::clear_rgba_cache()`), dropped the 64 KB handshake buffer after Phase 1, and tightened `rx_buf` shrink threshold (`> 1 MB → 512 KB`).
-
-- **Fresh Blue UI, Accordion Settings & Smooth Controls**:
-  - Updated Dark (**Midnight Sapphire**) & Light (**Ice-Blue**) palettes with crisp azure accents across the titlebar, inspector, PiP bar, and status chrome.
-  - Collapsible single-open **Settings** accordions (**Devices**, **Video**, **Audio & Recording**, **Appearance**, **System**) with a **Show All / Single** pill toggle in all 7 languages.
-  - Smooth native window dragging & resizing via `GetCursorPos` + `PostMessageW` (drag from the top bar or directly on the video stage in windowed mode).
-  - Flicker-free & ghost-free live **Decoder** switching (`stop_and_join`, global monotonic frame sequence IDs, pacing queue clear without black blink, and zero teardown on 4:4:4 mode changes).
-
-- **Pure Rust Win32 + Direct3D 11 Architecture (Wired USB Only)**:
-  - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL driver overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
-  - Dedicated child-HWND **Direct3D 11 Flip Model** triple-buffered video renderer (`BufferCount = 3`, fallback `2`, 3-slot micro-jitter pacing queue, `2.8 ms` VBlank lead time) with DWM VBlank PLL pacing, Native VSync, and Catmull-Rom luma scaling.
-  - **Wired USB Dock Connector only** — wireless Wi-Fi AirPlay / mDNS broadcasting removed; internal loopback listeners bind strictly to `127.0.0.1`.
-  - **Instant Auto-Connect After Driver Install** — software USB hub port cycle (`IOCTL_USB_HUB_CYCLE_PORT` + `CM_Reenumerate_DevNode`) and fast post-install rescan so newly plugged iPhones/iPads connect immediately without unplugging the cable.
-  - **Clean Responsive Settings Inspector** — fixed panel width & truncation across all 7 languages so controls never clip or collide with the video stage.
-- **Lightweight GPU Image Filters (D3D11 Pixel Shader)**:
-  - Real-time halo-free luma **Sharpness**, **Brightness**, and smart **Vibrance** sliders executed directly inside the pre-compiled D3D11 pixel shader (0% CPU, 0 MB extra RAM) with one-click Reset.
-- **Instant Replay (`Ctrl+Shift+S`) & Recording Quality / Encoder Presets**:
-  - Zero-CPU compressed H.264/HEVC + 48 kHz LPCM ring buffer (`15s` / `30s` / `60s`, 0 MB RAM when OFF) saves on-demand highlight clips without continuous re-encoding.
-  - Choose recording quality (**Balanced**, **High**, **Ultra**) and hardware encoder (**Auto GPU**, **NVIDIA NVENC**, **Intel QSV**, **AMD AMF**, or **CPU x264**), plus custom output folder selection.
-- **Borderless PiP (`Ctrl+Shift+P`) & Multi-Device Support**:
-  - Floating Always-on-Top borderless Picture-in-Picture mode with exact aspect-ratio snapping, drag-anywhere window movement, and top-edge hover exit pill.
-  - Switch between multiple plugged-in iPhones/iPads live from Settings, or open true simultaneous side-by-side windows via the **New Window** button (`screenx.exe --device <UDID>`).
-- **Live Audio Output Device Selector**:
-  - Hot-swap 48 kHz lossless WASAPI audio playback between Speakers, Headsets, USB DACs, or Virtual Cables without interrupting mirroring.
-- **System Tray, Auto-Popup & Auto-Update Checker**:
-  - Optional Minimize/Close to Windows System Tray (`Shell_NotifyIconW`) with quick tray menu (`Show/Hide`, `USB Fast Charge`, `Quit`) and automatic window restore when plugging in an iPhone or iPad.
-  - Zero-bloat Windows `winhttp.dll` GitHub Releases update checker with one-click installer download.
 - **Apple USB Fast Charge (`Ctrl+Shift+F`)**:
   - Built-in Apple USB Extra-Current handshake (`0x40 / 0x6400`) unlocks high-current USB charging while gaming & mirroring (or while plugged in on the Home screen), with live ON/OFF toggling from the Home card, Settings, or System Tray.
-- **Standalone Zero-Delay Mirroring on Clean PCs**:
-  - Bundles official **FFmpeg 7.1.5 LGPL-2.1** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) so fresh Windows 10/11 PCs get full zero-copy 3-thread 60fps native decoding right out of the box — no third-party mirroring software required.
-  - Built-in zero-reboot `libusb-win32` Composite Parent driver setup with clean public-DER certificate installation — works on fresh PCs without iTunes or 3uTools.
-- **Multi-Language UI (English Default)**:
-  - Launches in **English** by default with instant 1-click switching to **Bahasa Indonesia**, **Español**, **Français**, **Deutsch**, **Português**, and **Tiếng Việt** from the Home card or **Settings → Appearance → Language**.
-- **Built-in Utilities**:
+- **Consistent Plug-In Bitrate & Fast USB Handshake**:
+  - Pre-allocates the 16×64 KB async URB ring and warms `avcodec-61.dll` before Phase 1 handshake reads (reusing `buffers[0]` to save 64 KB RAM and avoid stalls right after `SYNC_CVRP`).
+  - Syncs warm-adopted `CFG=5` USB Fast Charge before Phase 1 handshake reads and runs the USB Dock ingest thread at `THREAD_PRIORITY_ABOVE_NORMAL` so `ASYN_NEED` replies stay deterministic under background load.
+  - Reclaims temporary CPU RGBA/OCR caches (`FrameStore::clear_rgba_cache()`), drops the 64 KB handshake buffer after Phase 1, and logs `ASYN_NEED` write failures plus periodic 15s stream bitrate/FPS stats to `session.log`.
+
+### Shared Engine & Desktop Features
+- **Silk-Smooth 60 FPS Pacing (144 Hz / Intel UHD Ready)**:
+  - Triple-buffered **Direct3D 11 Flip Discard** swapchain (`BufferCount = 3`, fallback `2`) with `SetMaximumFrameLatency(1)`, `ID3D11Multithread::SetMultithreadProtected(true)`, and releasing `ctx_lock` before `Present()` so 1 Hz HUD repaints never stall video flips.
+  - 3-slot micro-jitter pacing queue in `NativeSmooth` mode (`LowLatency`/`Off` stay strictly 0-queue mailbox), `2.8 ms` `NativeVSyncPacer` wake lead time, Catmull-Rom luma / linear chroma 7-tap shader, `FF_THREAD_FRAME` scaled to 4 workers for HEVC 4:4:4 on ≥8-thread CPUs, and 15-second `Stage present stats` (`fps` + `q_drops`) logging.
+- **Pure Rust Win32 + Direct3D 11 Architecture (Wired USB Only)**:
+  - Custom native Win32 + Direct3D 11 `egui` UI host with pre-compiled DXBC shaders — zero `wgpu`, zero OpenGL overhead, zero `d3dcompiler_47.dll`, and **~6 MB idle RAM**.
+  - Wireless Wi-Fi AirPlay / mDNS broadcasting removed; internal loopback listeners bind strictly to `127.0.0.1`.
+  - Instant software USB hub port cycle (`IOCTL_USB_HUB_CYCLE_PORT` + `CM_Reenumerate_DevNode`) after driver install so devices connect immediately without unplugging the cable.
+- **Fresh Blue UI, Accordion Settings & Multi-Language Support**:
+  - **Midnight Sapphire** (Dark) & **Ice-Blue** (Light) themes with collapsible single-open **Settings** accordions (**Devices**, **Video**, **Audio & Recording**, **Appearance**, **System**) and a **Show All / Single** pill toggle.
+  - Smooth native window dragging/resizing via `GetCursorPos` + `PostMessageW`, flicker-free live decoder switching, and 7 languages: **English** (default), **Bahasa Indonesia**, **Español**, **Français**, **Deutsch**, **Português**, and **Tiếng Việt**.
+- **Lightweight GPU Image Filters (D3D11 Pixel Shader)**:
+  - Real-time halo-free luma **Sharpness**, **Brightness**, and smart **Vibrance** sliders executed directly in the pre-compiled pixel shader (0% CPU, 0 MB extra RAM) with one-click Reset.
+- **Recording, Instant Replay (`Ctrl+Shift+S`) & Live Audio Routing**:
+  - Bounded 4-slot FIFO MP4 recording (`16.667 ms` pop cadence to prevent duplicate-frame stutter) with **Balanced / High / Ultra** quality presets and **Auto GPU / NVIDIA NVENC / Intel QSV / AMD AMF / CPU x264** encoder selection, plus custom output folder.
+  - Zero-CPU compressed H.264/HEVC + 48 kHz LPCM **Instant Replay** ring buffer (`15s` / `30s` / `60s`, 0 MB RAM when OFF).
+  - Hot-swap 48 kHz lossless WASAPI audio output between Speakers, Headsets, USB DACs, or Virtual Cables without interrupting mirroring.
+- **Borderless PiP (`Ctrl+Shift+P`), Multi-Device & System Tray**:
+  - Always-on-Top borderless Picture-in-Picture with aspect-ratio snapping, drag-anywhere movement, and hover exit pill.
+  - Switch between multiple plugged-in devices live or launch simultaneous side-by-side windows (`screenx.exe --device <UDID>`).
+  - Minimize/Close to System Tray (`Shell_NotifyIconW`) with quick actions and automatic window restore on USB plug-in.
+- **One-Click In-App Self-Updater (PC)**:
+  - Click **Update** in ScreenX (Home banner or **Settings → System**) to download updates over HTTPS (`winhttp.dll`) with live `%` / MB progress, streaming SHA-256 verification, silent in-place upgrade, and automatic relaunch.
+- **Standalone Clean-PC Bundle & Utilities**:
+  - Bundles official **FFmpeg 7.1.5 LGPL-2.1** shared decoder DLLs (`avcodec-61.dll`, `avutil-59.dll`, `swresample-5.dll`) and signed zero-reboot `libusb-win32 1.2.6.0` binaries — no iTunes, 3uTools, or ADB required.
   - **Screen OCR (`Ctrl+Shift+O`)**: Native Windows WinRT `OcrEngine` text detection & one-click copy.
   - **Virtual Camera & Virtual Audio (`Ctrl+Shift+V`)**: Pure Rust DirectShow bridge (`ScreenX Virtual Camera` & `ScreenX Virtual Audio`) for OBS Studio and Discord.
 
@@ -71,42 +74,61 @@ No Electron. No WebView2. No OpenGL/wgpu bloat. Pure native Rust Win32 + Direct3
 
 ## Installation
 
-### Windows Installer (Recommended)
-1. Download **`ScreenX-Setup-0.0.17-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
+### 1. Windows PC App (Required for both iOS & Android)
+1. Download **`ScreenX-Setup-0.0.18-x64.exe`** from the [Releases](https://github.com/zh6xk/screenx/releases) page.
 2. Run the setup wizard (per-user or all-users install with Start Menu shortcut and clean uninstaller).
-3. Launch **ScreenX** and plug in your iPhone or iPad via USB.
+3. Launch **ScreenX**.
+
+### 2. Connect an iPhone or iPad (iOS / iPadOS)
+1. Plug in your iPhone or iPad via USB.
+2. On first connection, ScreenX automatically configures the signed `libusb-win32` USB driver (no reboot, no iTunes required) and prompts to Trust the computer if needed.
+3. Mirroring starts automatically.
+
+### 3. Connect an Android Phone or Tablet (AOA 2.0, No USB Debugging)
+1. Download and install **`ScreenX-Android-0.3.0.apk`** from the [Releases](https://github.com/zh6xk/screenx/releases) page (requires **Android 10 / API 29 or newer**).
+2. Keep **Developer Options / USB Debugging OFF**.
+3. Plug your Android device into the PC via USB while ScreenX is running.
+4. On first connection, ScreenX automatically installs the zero-reboot `libusb-win32` driver for your device and switches it to AOA Accessory Mode, launching the **ScreenX** Android app automatically.
+5. Approve the USB accessory, screen capture, and audio recording prompts on the phone. Future plug-ins reconnect straight into mirroring.
 
 ### Optional Prerequisites
-- **FFmpeg CLI** (optional — only needed if you want to use built-in MP4 screen recording; live mirroring already works out of the box with the bundled LGPL decoder DLLs):
+- **FFmpeg CLI** (optional — only needed for built-in MP4 screen recording; live mirroring for both iOS and Android works out of the box with the bundled LGPL decoder DLLs):
   ```powershell
   winget install Gyan.FFmpeg
   ```
-- **USB Driver**: ScreenX automatically configures the signed `libusb-win32` USB driver on first device connection (no reboot, no iTunes required).
 
 ---
 
 ## Building from Source
 
+### Windows PC App
 Requires **Windows 10/11 (x64)** and **Rust** (Edition 2024).
 
-### Build & Run
 ```powershell
 cargo build --release
 .\target\release\screenx.exe
 ```
 
-### Build Optional Virtual Camera DLL
+#### Optional Virtual Camera DLL
 ```powershell
 cargo build --release --manifest-path vcam_dll\Cargo.toml
 Copy-Item .\vcam_dll\target\release\screenx_vcam.dll .\target\release\screenx_vcam.dll
 ```
 
-### Build Windows Setup Installer (`.exe`)
+#### Windows Setup Installer (`.exe`)
 Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php) (`winget install JRSoftware.InnoSetup`):
 ```powershell
 .\scripts\build-installer.ps1
 ```
-The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.17-x64.exe` with its `.sha256` checksum.
+The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 LGPL-2.1 shared DLLs and builds `dist\ScreenX-Setup-0.0.18-x64.exe` with its `.sha256` checksum.
+
+### Android Companion APK (`android/`)
+Requires **JDK 17**, **Android SDK (API 35)**, and **Gradle 8.10.2**:
+```powershell
+cd android
+gradle assembleDebug --no-daemon
+```
+The APK is output to `android\app\build\outputs\apk\debug\app-debug.apk`. You can also build and publish releases via GitHub Actions (`.github/workflows/build-android-apk.yml`) using `workflow_dispatch` or by pushing an `android-v*` tag.
 
 ---
 
@@ -119,7 +141,7 @@ The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 
 | `Ctrl+Shift+P` | Toggle Borderless PiP (Always-on-Top floating corner) |
 | `Ctrl+Shift+O` | Scan mirrored screen text with Windows OCR |
 | `Ctrl+Shift+V` | Toggle Virtual Camera & Virtual Audio (OBS / Discord) |
-| `Ctrl+Shift+F` | Toggle Apple USB Fast Charge |
+| `Ctrl+Shift+F` | Toggle Apple USB Fast Charge (iOS / iPadOS) |
 | `Ctrl+,` | Toggle Settings inspector |
 | `F11` | Toggle fullscreen |
 | `Esc` | Exit fullscreen, Borderless PiP, or close Settings / OCR panel |
@@ -128,7 +150,7 @@ The script automatically downloads & SHA-256 verifies the official FFmpeg 7.1.5 
 
 ## License
 
-ScreenX is open-source software licensed under the **[MIT License](LICENSE)**.
+ScreenX (including the Windows desktop app and Android companion app) is open-source software licensed under the **[MIT License](LICENSE)**.
 
 > **Third-Party Notices**:
 > - Bundled `libusb-win32` driver binaries under `assets/libusb0/` are distributed under the GNU Lesser General Public License v2.1 (LGPL-2.1).

@@ -2612,6 +2612,10 @@ fn derive_fairplay_eaes_key(fp_aes_key: &[u8; 16], verify_shared_key: &[u8; 32])
 }
 
 fn apply_fairplay_ekey(ekey: &[u8], guard: &mut AirPlaySessionCrypto) {
+    const MAX_EKEY_LEN: usize = 4096;
+    if ekey.is_empty() || ekey.len() > MAX_EKEY_LEN {
+        return;
+    }
     if ekey.len() >= 72
         && let Some(m3) = guard.fp_m3
     {

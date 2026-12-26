@@ -4,11 +4,15 @@ import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.drawable.Icon
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.hardware.usb.UsbAccessory
@@ -31,8 +35,6 @@ import android.os.ParcelFileDescriptor
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Surface
-import androidx.core.app.ServiceCompat
-import androidx.core.content.ContextCompat
 import org.json.JSONObject
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -53,6 +55,8 @@ class MirrorService : Service() {
         const val EXTRA_DPI = "display_dpi"
         private const val CHANNEL_ID = "screenx_mirror"
         private const val NOTIF_ID = 1001
+
+        val isRunning = AtomicBoolean(false)
     }
 
     private data class EncoderSession(
@@ -68,6 +72,7 @@ class MirrorService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    private var detachRegistered = false
 
     @Volatile private var pfd: ParcelFileDescriptor? = null
     @Volatile private var outStream: FileOutputStream? = null
@@ -81,18 +86,55 @@ class MirrorService : Service() {
     @Volatile private var audioThread: Thread? = null
     @Volatile private var cmdThread: Thread? = null
 
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != UsbManager.ACTION_USB_ACCESSORY_DETACHED) return
+            val acc: UsbAccessory? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+            }
+            if (acc != null && !(acc.manufacturer == "ScreenX" && acc.model == "ScreenX Mirror")) {
+                return
+            }
+            if (running.get()) {
+                CrashLog.record(this@MirrorService, "INFO", "USB accessory detached; stopping mirror")
+                stopMirror()
+                CrashLog.setStatus(this@MirrorService, "Kabel USB terputus")
+                stopForegroundCompat()
+                stopSelf()
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         CrashLog.installUncaughtHandler(this)
+        registerDetachReceiver()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun registerDetachReceiver() {
+        if (detachRegistered) return
+        val filter = IntentFilter(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(detachReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                registerReceiver(detachReceiver, filter)
+            }
+            detachRegistered = true
+        }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             CrashLog.record(this, "INFO", "ACTION_STOP received")
             stopMirror()
-            CrashLog.setStatus(this, "Stopped")
+            CrashLog.setStatus(this, "Berhenti")
             stopForegroundCompat()
             stopSelf()
             return START_NOT_STICKY
@@ -102,10 +144,8 @@ class MirrorService : Service() {
             return START_NOT_STICKY
         }
 
-        // Always satisfy Android 14/15 startForeground contract immediately on ACTION_START,
-        // even if a session is already running (avoids ForegroundServiceDidNotStartInTimeException).
-        val fgsOk = startForegroundCompat()
-        if (!fgsOk) {
+        // Satisfy Android 14/15/16 startForeground contract immediately on ACTION_START.
+        if (!startForegroundCompat("Menyiapkan USB mirror...")) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -134,33 +174,33 @@ class MirrorService : Service() {
             return START_NOT_STICKY
         }
 
-        // 1. Validate & open USB Accessory safely (with explicit permission check).
+        // 1. Validate & open USB Accessory safely.
         val usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
         val accessory: UsbAccessory? = try {
             usbManager.accessoryList?.firstOrNull {
                 it.manufacturer == "ScreenX" && it.model == "ScreenX Mirror"
             }
         } catch (t: Throwable) {
-            failAndStop("Failed to query USB accessories", t)
+            failAndStop("Gagal membaca aksesori USB", t)
             return START_NOT_STICKY
         }
         if (accessory == null) {
-            failAndStop("ScreenX USB Accessory not attached")
+            failAndStop("Aksesori USB ScreenX tidak terdeteksi")
             return START_NOT_STICKY
         }
         if (!usbManager.hasPermission(accessory)) {
-            failAndStop("USB Accessory permission not granted yet — press Start Mirroring again")
+            failAndStop("Izin aksesori USB belum diberikan")
             return START_NOT_STICKY
         }
 
         val opened = try {
             usbManager.openAccessory(accessory)
         } catch (t: Throwable) {
-            failAndStop("openAccessory() failed", t)
+            failAndStop("openAccessory() gagal", t)
             return START_NOT_STICKY
         }
         if (opened == null) {
-            failAndStop("openAccessory() returned null (try replugging USB cable)")
+            failAndStop("openAccessory() null — coba cabut & colok ulang kabel USB")
             return START_NOT_STICKY
         }
 
@@ -176,11 +216,11 @@ class MirrorService : Service() {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mpm.getMediaProjection(resultCode, data)
         } catch (t: Throwable) {
-            failAndStop("getMediaProjection() failed (Android ${Build.VERSION.RELEASE} / SDK ${Build.VERSION.SDK_INT})", t)
+            failAndStop("getMediaProjection() gagal", t)
             return START_NOT_STICKY
         }
         if (proj == null) {
-            failAndStop("getMediaProjection() returned null")
+            failAndStop("getMediaProjection() null")
             return START_NOT_STICKY
         }
         projection = proj
@@ -190,17 +230,17 @@ class MirrorService : Service() {
                 override fun onStop() {
                     CrashLog.record(this@MirrorService, "INFO", "MediaProjection stopped by system/user")
                     stopMirror()
-                    CrashLog.setStatus(this@MirrorService, "Stopped")
+                    CrashLog.setStatus(this@MirrorService, "Berhenti")
                     stopForegroundCompat()
                     stopSelf()
                 }
             }, mainHandler)
         } catch (t: Throwable) {
-            failAndStop("projection.registerCallback() failed", t)
+            failAndStop("projection.registerCallback() gagal", t)
             return START_NOT_STICKY
         }
 
-        // 3. Determine raw display size without touching WindowManager from a Service context.
+        // 3. Resolve raw display dimensions.
         val (dispW, dispH, dispDpi) = resolveDisplaySize(reqWidth, reqHeight, reqDpi)
         CrashLog.record(
             this,
@@ -212,7 +252,7 @@ class MirrorService : Service() {
         val session = try {
             createEncoderWithFallback(dispW, dispH, useHevc, bitrateMbps * 1_000_000)
         } catch (t: Throwable) {
-            failAndStop("Failed to initialize video encoder", t)
+            failAndStop("Gagal inisialisasi encoder video", t)
             return START_NOT_STICKY
         }
         codec = session.codec
@@ -236,31 +276,49 @@ class MirrorService : Service() {
                 mainHandler
             )
         } catch (t: Throwable) {
-            failAndStop("createVirtualDisplay() failed", t)
+            failAndStop("createVirtualDisplay() gagal", t)
             return START_NOT_STICKY
         }
 
         running.set(true)
+        isRunning.set(true)
         val codecLabel = if (session.codecByte == AoaProtocol.CODEC_HEVC) "HEVC" else "H.264"
-        CrashLog.setStatus(
-            this,
-            "Streaming $codecLabel ${session.width}x${session.height}@${session.fps}fps"
-        )
+        val statusText = "Streaming $codecLabel ${session.width}×${session.height}@${session.fps}fps"
+        startForegroundCompat(statusText)
+        CrashLog.setStatus(this, statusText)
         startWorkerThreads(out, inp, proj, session, captureAudio)
         return START_NOT_STICKY
     }
 
-    private fun startForegroundCompat(): Boolean {
+    private fun startForegroundCompat(contentText: String): Boolean {
         return try {
             ensureNotificationChannel()
+            val openAppPi = PendingIntent.getActivity(
+                this,
+                0,
+                Intent(this, MainActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val stopPi = PendingIntent.getService(
+                this,
+                1,
+                Intent(this, MirrorService::class.java).apply { action = ACTION_STOP },
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val stopAction = Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                "Stop",
+                stopPi
+            ).build()
             val notif = Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("ScreenX USB Mirror")
-                .setContentText("Mirroring screen & audio over USB (No Debugging)")
+                .setContentTitle("ScreenX")
+                .setContentText(contentText)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentIntent(openAppPi)
+                .addAction(stopAction)
                 .setOngoing(true)
                 .build()
-            ServiceCompat.startForeground(
-                this,
+            startForeground(
                 NOTIF_ID,
                 notif,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
@@ -275,7 +333,7 @@ class MirrorService : Service() {
 
     private fun stopForegroundCompat() {
         runCatching {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
 
@@ -286,9 +344,10 @@ class MirrorService : Service() {
         } else {
             reason
         }
-        CrashLog.setStatus(this, shortErr)
         running.set(false)
+        isRunning.set(false)
         releaseResources()
+        CrashLog.setStatus(this, shortErr)
         stopForegroundCompat()
         stopSelf()
     }
@@ -324,7 +383,6 @@ class MirrorService : Service() {
 
     private fun alignDown(value: Int, alignment: Int): Int {
         val raw = if (alignment > 0) alignment else 2
-        // Prefer 16-pixel alignment when compatible with the codec's reported alignment.
         val step = if (raw < 16 && 16 % raw == 0) 16 else raw
         return ((value / step) * step).coerceAtLeast(step)
     }
@@ -449,7 +507,6 @@ class MirrorService : Service() {
             enc.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             fullFormat
         } catch (firstErr: Throwable) {
-            // Retry with bare minimum keys in case vendor codec rejects optional parameters.
             CrashLog.record(
                 this,
                 "WARN",
@@ -478,7 +535,6 @@ class MirrorService : Service() {
         val codecByte = session.codecByte
 
         videoThread = Thread({
-            // Send HELLO on worker thread so main thread is never blocked on USB I/O.
             val hello = JSONObject().apply {
                 put("name", Build.MODEL)
                 put("model", Build.DEVICE)
@@ -501,6 +557,7 @@ class MirrorService : Service() {
             }
 
             val info = MediaCodec.BufferInfo()
+            var frameBuf = ByteArray(128 * 1024)
             var frameCount = 0L
             while (running.get()) {
                 val idx = try {
@@ -515,10 +572,12 @@ class MirrorService : Service() {
                     try {
                         val buf = enc.getOutputBuffer(idx)
                         if (buf != null && info.size > 0) {
-                            val bytes = ByteArray(info.size)
+                            if (info.size > frameBuf.size) {
+                                frameBuf = ByteArray(maxOf(info.size, frameBuf.size * 2))
+                            }
                             buf.position(info.offset)
                             buf.limit(info.offset + info.size)
-                            buf.get(bytes)
+                            buf.get(frameBuf, 0, info.size)
                             val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                             val kind = if (isConfig) AoaProtocol.KIND_VIDEO_CONFIG else AoaProtocol.KIND_VIDEO_FRAME
@@ -529,17 +588,18 @@ class MirrorService : Service() {
                                 flags.toByte(),
                                 codecByte,
                                 (info.presentationTimeUs and 0xFFFF_FFFFL).toInt(),
-                                bytes
+                                frameBuf,
+                                info.size
                             )
                             frameCount++
                             if (frameCount == 1L) {
-                                CrashLog.record(this, "INFO", "First encoded packet sent (${bytes.size}B, config=$isConfig, key=$isKey)")
+                                CrashLog.record(this, "INFO", "First encoded packet sent (${info.size}B, config=$isConfig, key=$isKey)")
                             }
                         }
                     } catch (t: Throwable) {
                         if (running.get()) {
                             CrashLog.record(this, "ERROR", "Video USB send failed", t)
-                            mainHandler.post { failAndStop("USB video stream disconnected", t) }
+                            mainHandler.post { failAndStop("Koneksi video USB terputus", t) }
                         }
                         break
                     } finally {
@@ -549,12 +609,10 @@ class MirrorService : Service() {
             }
         }, "screenx-aoa-video").apply { start() }
 
-        // Internal game/media audio capture (Android 10+ / API 29+) in 48 kHz stereo s16le PCM.
+        // Internal game/media audio capture (48 kHz stereo s16le PCM) with reusable chunk buffer.
         if (captureAudio) {
-            val hasRecordAudio = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
+            val hasRecordAudio = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
             if (!hasRecordAudio) {
                 CrashLog.record(this, "INFO", "RECORD_AUDIO not granted; continuing video-only")
             } else {
@@ -631,7 +689,7 @@ class MirrorService : Service() {
                         CrashLog.record(this, "INFO", "PC sent STOP command")
                         mainHandler.post {
                             stopMirror()
-                            CrashLog.setStatus(this, "Stopped by PC")
+                            CrashLog.setStatus(this, "Dihentikan oleh PC")
                             stopForegroundCompat()
                             stopSelf()
                         }
@@ -646,10 +704,8 @@ class MirrorService : Service() {
     }
 
     private fun stopMirror() {
-        if (!running.getAndSet(false)) {
-            releaseResources()
-            return
-        }
+        running.set(false)
+        isRunning.set(false)
         releaseResources()
     }
 
@@ -684,6 +740,10 @@ class MirrorService : Service() {
     }
 
     override fun onDestroy() {
+        if (detachRegistered) {
+            runCatching { unregisterReceiver(detachReceiver) }
+            detachRegistered = false
+        }
         stopMirror()
         super.onDestroy()
     }

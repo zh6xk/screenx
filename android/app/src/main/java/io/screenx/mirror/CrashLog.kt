@@ -9,24 +9,23 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Lightweight on-device crash & diagnostic logger so failures are visible
- * directly in the app even when USB Debugging (adb logcat) is turned off.
+ * Minimal on-device crash & lifecycle logger (never invoked on steady-state video/audio frames).
  */
 object CrashLog {
     private const val TAG = "ScreenXAOA"
     private const val LOG_FILE = "screenx_debug.log"
     private const val PREFS_NAME = "screenx_diag"
     private const val KEY_STATUS = "last_status"
-    private const val MAX_LOG_BYTES = 64 * 1024L
+    private const val MAX_LOG_BYTES = 48 * 1024L
 
     private val lock = Any()
     @Volatile
     private var handlerInstalled = false
     @Volatile
-    private var listener: (() -> Unit)? = null
+    private var statusListener: (() -> Unit)? = null
 
-    fun setListener(cb: (() -> Unit)?) {
-        listener = cb
+    fun setStatusListener(cb: (() -> Unit)?) {
+        statusListener = cb
     }
 
     fun installUncaughtHandler(context: Context) {
@@ -37,7 +36,7 @@ object CrashLog {
             record(
                 appCtx,
                 "CRASH",
-                "Uncaught exception on thread '${thread.name}' (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL})",
+                "Uncaught exception on '${thread.name}' (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT}, ${Build.MANUFACTURER} ${Build.MODEL})",
                 throwable
             )
             setStatus(appCtx, "Crash: ${throwable.javaClass.simpleName}: ${throwable.message ?: "no message"}")
@@ -70,7 +69,6 @@ object CrashLog {
                 file.appendText(line, Charsets.UTF_8)
             }
         }
-        listener?.invoke()
     }
 
     fun setStatus(context: Context, status: String) {
@@ -81,7 +79,7 @@ object CrashLog {
                 .putString(KEY_STATUS, status)
                 .apply()
         }
-        listener?.invoke()
+        statusListener?.invoke()
     }
 
     fun getStatus(context: Context): String {
@@ -89,15 +87,15 @@ object CrashLog {
             context.applicationContext
                 .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .getString(KEY_STATUS, null)
-        }.getOrNull() ?: "Plug into PC running ScreenX (No USB Debugging needed)"
+        }.getOrNull() ?: "Colokkan kabel USB ke PC (ScreenX)"
     }
 
     fun readLog(context: Context): String {
         synchronized(lock) {
             return runCatching {
                 val file = File(context.applicationContext.filesDir, LOG_FILE)
-                if (!file.exists()) "(no logs yet)" else file.readText(Charsets.UTF_8)
-            }.getOrElse { "Failed to read log: ${it.message}" }
+                if (!file.exists()) "(belum ada log)" else file.readText(Charsets.UTF_8)
+            }.getOrElse { "Gagal membaca log: ${it.message}" }
         }
     }
 
@@ -108,6 +106,5 @@ object CrashLog {
                 if (file.exists()) file.delete()
             }
         }
-        listener?.invoke()
     }
 }

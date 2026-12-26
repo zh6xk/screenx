@@ -2,12 +2,10 @@ package io.screenx.mirror
 
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
  * Compact 16-byte `SXAM` wire protocol matching `src/usb_aoa.rs` byte-for-byte.
- * No USB debugging / no ADB required — runs directly over `UsbManager.openAccessory()`.
+ * Uses reusable pre-allocated TX/RX buffers to avoid per-frame GC churn at 60+ fps.
  */
 object AoaProtocol {
     val MAGIC = byteArrayOf('S'.code.toByte(), 'X'.code.toByte(), 'A'.code.toByte(), 'M'.code.toByte())
@@ -35,6 +33,21 @@ object AoaProtocol {
     const val FLAG_KEYFRAME: Byte = 0x01
 
     private val writeLock = Any()
+    private val txChunkBuf = ByteArray(MAX_USB_CHUNK)
+
+    private fun writeLeInt(buf: ByteArray, offset: Int, value: Int) {
+        buf[offset] = (value and 0xFF).toByte()
+        buf[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+        buf[offset + 2] = ((value ushr 16) and 0xFF).toByte()
+        buf[offset + 3] = ((value ushr 24) and 0xFF).toByte()
+    }
+
+    private fun readLeInt(buf: ByteArray, offset: Int): Int {
+        return (buf[offset].toInt() and 0xFF) or
+            ((buf[offset + 1].toInt() and 0xFF) shl 8) or
+            ((buf[offset + 2].toInt() and 0xFF) shl 16) or
+            ((buf[offset + 3].toInt() and 0xFF) shl 24)
+    }
 
     fun writeFrame(
         out: OutputStream,
@@ -46,32 +59,28 @@ object AoaProtocol {
         payloadLen: Int = payload.size
     ) {
         val safeLen = payloadLen.coerceAtLeast(0).coerceAtMost(payload.size)
-        val header = ByteArray(HEADER_LEN)
-        ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).apply {
-            put(MAGIC)
-            put(kind)
-            put(flags)
-            put(codec)
-            put(0) // reserved
-            putInt(safeLen)
-            putInt(ptsUs)
-        }
-
         synchronized(writeLock) {
+            txChunkBuf[0] = MAGIC[0]
+            txChunkBuf[1] = MAGIC[1]
+            txChunkBuf[2] = MAGIC[2]
+            txChunkBuf[3] = MAGIC[3]
+            txChunkBuf[4] = kind
+            txChunkBuf[5] = flags
+            txChunkBuf[6] = codec
+            txChunkBuf[7] = 0 // reserved
+            writeLeInt(txChunkBuf, 8, safeLen)
+            writeLeInt(txChunkBuf, 12, ptsUs)
+
             if (safeLen <= MAX_USB_CHUNK - HEADER_LEN) {
-                val pkt = ByteArray(HEADER_LEN + safeLen)
-                System.arraycopy(header, 0, pkt, 0, HEADER_LEN)
                 if (safeLen > 0) {
-                    System.arraycopy(payload, 0, pkt, HEADER_LEN, safeLen)
+                    System.arraycopy(payload, 0, txChunkBuf, HEADER_LEN, safeLen)
                 }
-                out.write(pkt, 0, pkt.size)
+                out.write(txChunkBuf, 0, HEADER_LEN + safeLen)
             } else {
                 // Combine header with start of payload so first USB bulk transfer stays full-sized.
                 val firstPayload = MAX_USB_CHUNK - HEADER_LEN
-                val first = ByteArray(MAX_USB_CHUNK)
-                System.arraycopy(header, 0, first, 0, HEADER_LEN)
-                System.arraycopy(payload, 0, first, HEADER_LEN, firstPayload)
-                out.write(first, 0, first.size)
+                System.arraycopy(payload, 0, txChunkBuf, HEADER_LEN, firstPayload)
+                out.write(txChunkBuf, 0, MAX_USB_CHUNK)
 
                 var offset = firstPayload
                 while (offset < safeLen) {
@@ -87,8 +96,8 @@ object AoaProtocol {
     data class HostCommand(val kind: Byte, val payload: ByteArray)
 
     /**
-     * Reads full 16 KB USB accessory transfers at once (per Android `UsbManager.openAccessory`
-     * guidance) and parses coalesced/fragmented `SXAM` host commands with magic resynchronization.
+     * Reads full 16 KB USB accessory transfers at once and parses coalesced/fragmented
+     * `SXAM` host commands with magic resynchronization.
      */
     class HostCommandReader(private val input: InputStream) {
         private val transferBuf = ByteArray(MAX_USB_CHUNK)
@@ -152,14 +161,13 @@ object AoaProtocol {
                         pos = found
                         continue
                     }
-                    // Retain up to 3 trailing bytes in case MAGIC spans two USB transfers.
                     pos = maxOf(pos, limit - 3)
                     if (!fill()) return null
                     continue
                 }
 
                 val kind = buf[pos + 4]
-                val len = ByteBuffer.wrap(buf, pos + 8, 4).order(ByteOrder.LITTLE_ENDIAN).int
+                val len = readLeInt(buf, pos + 8)
                 if (len < 0 || len > MAX_CMD_PAYLOAD) {
                     pos += 4
                     continue

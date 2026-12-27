@@ -395,30 +395,32 @@ fn download_and_verify_inner(
     wake();
 
     let actual_sha = format!("{:x}", hasher.finalize());
-    if let Some(sha_url) = &rel.sha256_url {
-        let (shost, spath) = parse_https_url(sha_url)
-            .ok_or_else(|| "Invalid SHA-256 asset URL".to_string())?;
-        let mut sha_bytes = Vec::with_capacity(256);
-        winhttp_https_get(
-            &shost,
-            &spath,
-            env!("CARGO_PKG_VERSION"),
-            Some("Accept: text/plain\r\n"),
-            10_000,
-            MAX_CHECKSUM_BYTES as u64,
-            |_t| {},
-            |chunk| {
-                sha_bytes.extend_from_slice(chunk);
-                Ok(())
-            },
-        )?;
-        let sha_txt = String::from_utf8_lossy(&sha_bytes);
-        let expected_sha = parse_sha256_checksum(&sha_txt)
-            .ok_or_else(|| "Invalid SHA-256 checksum file format".to_string())?;
-        if actual_sha != expected_sha {
-            let _ = fs::remove_file(&part_path);
-            return Err("SHA-256 checksum mismatch (download corrupted)".to_string());
-        }
+    let Some(sha_url) = &rel.sha256_url else {
+        let _ = fs::remove_file(&part_path);
+        return Err("Missing SHA-256 checksum asset for release".to_string());
+    };
+    let (shost, spath) =
+        parse_https_url(sha_url).ok_or_else(|| "Invalid SHA-256 asset URL".to_string())?;
+    let mut sha_bytes = Vec::with_capacity(256);
+    winhttp_https_get(
+        &shost,
+        &spath,
+        env!("CARGO_PKG_VERSION"),
+        Some("Accept: text/plain\r\n"),
+        10_000,
+        MAX_CHECKSUM_BYTES as u64,
+        |_t| {},
+        |chunk| {
+            sha_bytes.extend_from_slice(chunk);
+            Ok(())
+        },
+    )?;
+    let sha_txt = String::from_utf8_lossy(&sha_bytes);
+    let expected_sha = parse_sha256_checksum(&sha_txt)
+        .ok_or_else(|| "Invalid SHA-256 checksum file format".to_string())?;
+    if actual_sha != expected_sha {
+        let _ = fs::remove_file(&part_path);
+        return Err("SHA-256 checksum mismatch (download corrupted)".to_string());
     }
 
     fs::rename(&part_path, &final_path).map_err(|e| {

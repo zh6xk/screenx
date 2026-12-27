@@ -203,13 +203,6 @@ ServiceBinary = %12%\\libusb0.sys\r\n\
 }
 
 /// Checks `C:\Windows\INF\oem*.inf` for an already staged `libusb-win32` (`Service = libusb0`)
-/// INF matching `VID_05AC&PID_XXXX` so existing signed DriverStore packages are reused cleanly.
-#[allow(dead_code)]
-pub fn find_existing_libusb0_oem_inf(pid: u16) -> Option<PathBuf> {
-    find_existing_libusb0_oem_inf_for_vid(APPLE_VID, pid)
-}
-
-/// Checks `C:\Windows\INF\oem*.inf` for an already staged `libusb-win32` (`Service = libusb0`)
 /// INF matching `VID_XXXX&PID_YYYY`.
 pub fn find_existing_libusb0_oem_inf_for_vid(vid: u16, pid: u16) -> Option<PathBuf> {
     let target_hwid = format!("VID_{vid:04X}&PID_{pid:04X}").to_ascii_uppercase();
@@ -239,12 +232,6 @@ pub fn find_existing_libusb0_oem_inf_for_vid(vid: u16, pid: u16) -> Option<PathB
         }
     }
     None
-}
-
-/// Path where ScreenX stages extracted/generated `libusb-win32` driver packages.
-#[allow(dead_code)]
-pub fn driver_package_dir(pid: u16) -> PathBuf {
-    driver_package_dir_for_vid(APPLE_VID, pid)
 }
 
 /// Path where ScreenX stages extracted/generated `libusb-win32` driver packages for `(vid, pid)`.
@@ -372,15 +359,22 @@ pub fn install_android_driver_direct(vid: u16, pid: u16, device_name: &str) -> R
 fn sanitize_driver_name(name: &str, vid: u16, pid: u16) -> String {
     let cleaned: String = name
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| match c {
             '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             _ => c,
         })
         .collect::<String>()
         .trim()
+        .trim_end_matches(['\\', '.'])
         .to_string();
     if cleaned.is_empty() {
-        format!("Android_USB_{vid:04X}_{pid:04X}")
+        let prefix = if vid == APPLE_VID {
+            "Apple_USB"
+        } else {
+            "Android_USB"
+        };
+        format!("{prefix}_{vid:04X}_{pid:04X}")
     } else {
         cleaned
     }
@@ -475,7 +469,7 @@ pub fn is_process_elevated() -> bool {
 
 #[cfg(windows)]
 fn run_elevated_driver_helper(pid: u16, device_name: &str) -> Result<()> {
-    win_impl::run_elevated_driver_helper_impl(pid, device_name)
+    win_impl::run_elevated_driver_helper_for_vid_impl(APPLE_VID, pid, device_name, false)
 }
 
 #[cfg(windows)]
@@ -2055,16 +2049,6 @@ mod win_impl {
     }
 
     /// Writes the 4 signed `libusb-win32` binaries + `.inf` + signed `.cat` into `pkg_dir`.
-    #[cfg(test)]
-    pub(super) fn prepare_driver_package(
-        pkg_dir: &Path,
-        pid: u16,
-        device_name: &str,
-        install_cert_to_machine: bool,
-    ) -> Result<PathBuf> {
-        prepare_driver_package_for_vid(pkg_dir, APPLE_VID, pid, device_name, install_cert_to_machine)
-    }
-
     pub(super) fn prepare_driver_package_for_vid(
         pkg_dir: &Path,
         vid: u16,
@@ -2513,10 +2497,6 @@ mod win_impl {
         Ok(())
     }
 
-    pub(super) fn run_elevated_driver_helper_impl(pid: u16, device_name: &str) -> Result<()> {
-        run_elevated_driver_helper_for_vid_impl(APPLE_VID, pid, device_name, false)
-    }
-
     pub(super) fn run_elevated_driver_helper_for_vid_impl(
         vid: u16,
         pid: u16,
@@ -2524,6 +2504,7 @@ mod win_impl {
         is_android: bool,
     ) -> Result<()> {
         let exe = std::env::current_exe().context("Gagal mendapatkan lokasi screenx.exe")?;
+        let safe_name = sanitize_driver_name(device_name, vid, pid);
         let log_path = std::env::temp_dir().join(format!(
             "screenx_drv_{:04x}_{:04x}_{}.log",
             vid,
@@ -2532,12 +2513,12 @@ mod win_impl {
         ));
         let params = if is_android {
             format!(
-                "--install-android-driver {vid:04X} {pid:04X} \"{device_name}\" --log \"{}\"",
+                "--install-android-driver {vid:04X} {pid:04X} \"{safe_name}\" --log \"{}\"",
                 log_path.display()
             )
         } else {
             format!(
-                "--install-dock-driver {pid:04X} \"{device_name}\" --log \"{}\"",
+                "--install-dock-driver {pid:04X} \"{safe_name}\" --log \"{}\"",
                 log_path.display()
             )
         };
@@ -2655,9 +2636,14 @@ mod tests {
             "screenx_wdi_test_{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let inf_path =
-            win_impl::prepare_driver_package(&tmp, 0x12AB, "iPad (Composite Parent)", false)
-                .expect("prepare_driver_package (INF + CAT + SignerSignEx) must succeed");
+        let inf_path = win_impl::prepare_driver_package_for_vid(
+            &tmp,
+            APPLE_VID,
+            0x12AB,
+            "iPad (Composite Parent)",
+            false,
+        )
+        .expect("prepare_driver_package_for_vid (INF + CAT + SignerSignEx) must succeed");
         let cat_path = tmp.join("iPad (Composite Parent).cat");
         assert!(inf_path.exists());
         assert!(cat_path.exists());
@@ -2671,5 +2657,17 @@ mod tests {
         assert_eq!(cat_bytes[0], 0x30);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sanitize_driver_name_strips_unsafe_chars() {
+        let bad = "Phone\" --log C:\\evil\\\r\n";
+        let out = sanitize_driver_name(bad, 0x0E8D, 0x2004);
+        assert!(!out.contains('"'));
+        assert!(!out.contains('\\'));
+        assert!(!out.contains('\r'));
+        assert!(!out.contains('\n'));
+        assert_eq!(sanitize_driver_name("   ", 0x05AC, 0x12A8), "Apple_USB_05AC_12A8");
+        assert_eq!(sanitize_driver_name("   ", 0x0E8D, 0x2004), "Android_USB_0E8D_2004");
     }
 }

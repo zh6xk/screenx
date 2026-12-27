@@ -180,9 +180,22 @@ impl WireFrameParser {
     }
 
     pub fn push(&mut self, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.buf.extend_from_slice(bytes);
+        if bytes.is_empty() {
+            return;
         }
+        // Hard cap prevents unbounded RAM growth on garbage or stalled oversized headers.
+        const MAX_BUF: usize = WIRE_MAX_PAYLOAD * 2;
+        if self.buf.len().saturating_add(bytes.len()) > MAX_BUF {
+            let keep = self.buf.len().min(3);
+            let drop_n = self.buf.len() - keep;
+            self.buf.drain(..drop_n);
+            if bytes.len() > MAX_BUF {
+                let tail = &bytes[bytes.len() - 3..];
+                self.buf.extend_from_slice(tail);
+                return;
+            }
+        }
+        self.buf.extend_from_slice(bytes);
     }
 
     pub fn next_frame(&mut self) -> Option<WireFrame> {
@@ -671,14 +684,20 @@ pub fn run_android_aoa_session(
     }
 
     // Step 2: Wait up to 6s for Android to re-enumerate under `18D1:2D00/2D01/2D04/2D05`
-    let deadline = Instant::now() + Duration::from_secs(if found_aoa { 1 } else { 6 });
+    let started_wait = Instant::now();
+    let deadline = started_wait + Duration::from_secs(if found_aoa { 1 } else { 6 });
     let mut opened_handle: Option<(*mut std::ffi::c_void, AoaEndpoints)> = None;
     while !stop.load(Ordering::Acquire) {
         {
             let _guard = LIBUSB0_SCAN_LOCK
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some((dev, _vid, pid, true)) = unsafe { find_aoa_or_android_device(api, "") }
+            let match_id = if started_wait.elapsed() < Duration::from_secs(3) {
+                target_id.as_str()
+            } else {
+                ""
+            };
+            if let Some((dev, _vid, pid, true)) = unsafe { find_aoa_or_android_device(api, match_id) }
                 && let Some(eps) = unsafe { find_aoa_bulk_endpoints(dev) }
             {
                 let h = unsafe { (api.usb_open)(dev.cast()) };
@@ -1031,5 +1050,20 @@ mod tests {
         let f = parser.next_frame().expect("resynced KEEPALIVE");
         assert_eq!(f.kind, KIND_KEEPALIVE);
         assert_eq!(f.pts_us, 42);
+    }
+
+    #[test]
+    fn test_aoa_parser_caps_unbounded_garbage_buffer() {
+        let mut parser = WireFrameParser::new();
+        let chunk = vec![0xAAu8; 1024 * 1024]; // 1 MiB garbage
+        for _ in 0..20 {
+            parser.push(&chunk);
+        }
+        assert!(parser.buf.len() <= WIRE_MAX_PAYLOAD * 2);
+        let good = encode_wire_frame(KIND_KEEPALIVE, 0, 0, 99, &[]);
+        parser.push(&good);
+        let f = parser.next_frame().expect("recovers after cap");
+        assert_eq!(f.kind, KIND_KEEPALIVE);
+        assert_eq!(f.pts_us, 99);
     }
 }

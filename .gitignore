@@ -6,3 +6,4 @@ dist/
 Thumbs.db
 .agents/
 third_party/ffmpeg-lgpl/*.dll
+third_party/ffmpeg-cli/

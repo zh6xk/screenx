@@ -2,7 +2,7 @@
 ; Build via: .\scripts\build-installer.ps1  (or: ISCC.exe installer\ScreenX.iss)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.18"
+  #define MyAppVersion "0.0.19"
 #endif
 
 #ifndef BinDir
@@ -28,7 +28,7 @@ VersionInfoVersion={#MyAppVersion}.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
-VersionInfoDescription=ScreenX Setup - iOS & iPadOS USB Screen Mirroring
+VersionInfoDescription=ScreenX Setup - iOS, iPadOS & Android USB Screen Mirroring
 
 ; Install location: resolves to {localappdata}\Programs\ScreenX for per-user installs,
 ; or {commonpf}\ScreenX when the user selects all-users install in the privileges dialog.
@@ -67,7 +67,7 @@ RestartApplications=no
 AlwaysRestart=no
 RestartIfNeededByRun=no
 
-; Output installer binary into ..\dist\ScreenX-Setup-0.0.3-x64.exe
+; Output installer binary into ..\dist\ScreenX-Setup-<version>-x64.exe
 OutputDir=..\dist
 OutputBaseFilename=ScreenX-Setup-{#MyAppVersion}-x64
 
@@ -82,11 +82,16 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "{#BinDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 ; Signed libusb-win32 runtime DLL (also embedded in binary as fallback)
 Source: "..\assets\libusb0\amd64\libusb0.dll"; DestDir: "{app}"; Flags: ignoreversion
-; Official LGPL-2.1 FFmpeg 7.1 shared decoder runtime (standalone zero-delay 4:4:4 H.264/HEVC on clean PCs)
+; Official LGPL v3 FFmpeg 7.1 shared decoder runtime (standalone zero-delay 4:4:4 H.264/HEVC on clean PCs)
 Source: "..\third_party\ffmpeg-lgpl\avutil-59.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\third_party\ffmpeg-lgpl\swresample-5.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\third_party\ffmpeg-lgpl\avcodec-61.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\third_party\ffmpeg-lgpl\FFMPEG-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+; Standalone static FFmpeg 9.1 essentials CLI (GPLv3, separate subprocess for MP4 recording & Instant Replay)
+; Placed in {app}\bin\ to keep it isolated from the LGPL v3 in-process mirroring decoder DLLs in {app}\
+Source: "..\third_party\ffmpeg-cli\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg-cli\FFMPEG-CLI-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg-cli\FFMPEG-CLI-README.txt"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; Optional pure-Rust DirectShow Virtual Camera & Virtual Audio filter (OBS / Discord)
 Source: "{#BinDir}\screenx_vcam.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 ; App icon, license, and documentation
@@ -107,6 +112,7 @@ Type: files; Name: "{localappdata}\ScreenX\session.log"
 Type: files; Name: "{localappdata}\ScreenX\crash.log"
 Type: filesandordirs; Name: "{localappdata}\ScreenX\driver_tmp"
 Type: dirifempty; Name: "{localappdata}\ScreenX"
+Type: dirifempty; Name: "{app}\bin"
 Type: dirifempty; Name: "{app}"
 
 [Code]
@@ -221,6 +227,7 @@ begin
     EvacuateLockedFile(ExpandConstant('{app}\avcodec-61.dll'), 'avcodec');
     EvacuateLockedFile(ExpandConstant('{app}\avutil-59.dll'), 'avutil');
     EvacuateLockedFile(ExpandConstant('{app}\swresample-5.dll'), 'swr');
+    EvacuateLockedFile(ExpandConstant('{app}\bin\ffmpeg.exe'), 'ffmpeg');
     CleanupEvacuatedTempFiles();
   end;
 end;

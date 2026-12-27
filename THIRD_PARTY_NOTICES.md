@@ -23,18 +23,28 @@ Under the GNU Lesser General Public License (LGPL), recipients have the right to
 
 ---
 
-## 2. Rust Crates (`Cargo.lock`)
+## 2. Bundled Standalone GPLv3 CLI Tool (Mere Aggregation)
+
+- **FFmpeg Essentials CLI (`third_party/ffmpeg-cli/`, installed to `bin\ffmpeg.exe`)**:
+  - Standalone static 64-bit executable: `ffmpeg.exe` (Gyan.dev FFmpeg `9.1` essentials build, `ffmpeg-9.1-essentials_build.zip`, SHA-256 `b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`).
+  - License: GNU General Public License version 3 (**GPLv3**). Bundled unmodified as a separate command-line executable invoked only via subprocess pipes/local TCP sockets for MP4 recording and Instant Replay export — **not** linked into `screenx.exe` and kept isolated in `bin\` apart from the LGPL v3 in-process mirroring decoder DLLs.
+  - License & build README bundled at: `bin\FFMPEG-CLI-LICENSE.txt` and `bin\FFMPEG-CLI-README.txt`.
+  - Upstream source code & build scripts: https://ffmpeg.org/ , https://github.com/FFmpeg/FFmpeg (release `9.1`), https://github.com/GyanD/codexffmpeg/releases/tag/9.1 , and https://www.gyan.dev/ffmpeg/builds/
+
+---
+
+## 3. Rust Crates (`Cargo.lock`)
 
 All Rust dependencies are declared in `Cargo.toml` and locked in `Cargo.lock` (MIT / Apache-2.0 / BSD / ISC / Unicode / MPL-2.0 ecosystem crates, including `egui`, `tokio`, `serde`, `serde_json`, `plist`, `idevice`, `ring`, `aes`, `cbc`, `ctr`, `chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `hkdf`, `idevice-srp`, `sha2`, `rand`, `hex`, `base64`, `cpal`, `arboard`, `libloading`, `tracing`, `tracing-subscriber`, `anyhow`, `thiserror`, `parking_lot`, `crossbeam-channel`, `directories`, `uuid`, `flate2`, `windows`). Exact per-crate license verification should be generated via `cargo-license` or `cargo-deny` in CI.
 
 ---
 
-## 3. Android Companion App (`android/`)
+## 4. Android Companion App (`android/`)
 
 - **Android SDK / Gradle Plugin / Kotlin Standard Library**: Android Gradle Plugin `8.7.3`, Kotlin `2.0.21` (zero AndroidX/Jetpack runtime dependencies in `android/app/build.gradle.kts`).
 
 ---
 
-## 4. Pending Legal / Provenance Review
+## 5. Pending Legal / Provenance Review
 
 - **`src/playfair.rs` & `src/playfair_tables.rs`**: FairPlay v3 handshake/key-decryption implementation (`git log` shows initial introduction in commit `ffcbb4a`). Its provenance and compatibility with the repository's MIT `LICENSE` are **pending legal/counsel review**; do not re-license or strip notices without explicit approval.

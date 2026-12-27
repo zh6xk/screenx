@@ -378,20 +378,20 @@ impl AudioPlayer {
         let out_rate = self.sample_rate.load(Ordering::Relaxed).max(8_000);
         let ms_samples = |ms: usize| -> usize { (((out_rate as usize * 2) * ms) / 1000) & !1 };
 
-        let mut rb = self.ring.lock();
-        let pushed_len = if src_rate == out_rate {
-            for &s in samples {
-                rb.samples.push_back(s as f32 * (1.0 / 32768.0));
-            }
-            samples.len()
+        // Resample BEFORE taking `self.ring.lock()` so the real-time WASAPI callback is never stalled.
+        let owned_resampled;
+        let to_push: &[i16] = if src_rate == out_rate {
+            samples
         } else {
-            let resampled = resample_stereo_i16(samples, src_rate, out_rate);
-            let n = resampled.len();
-            for s in resampled {
-                rb.samples.push_back(s as f32 * (1.0 / 32768.0));
-            }
-            n
+            owned_resampled = resample_stereo_i16(samples, src_rate, out_rate);
+            &owned_resampled
         };
+        let pushed_len = to_push.len();
+
+        let mut rb = self.ring.lock();
+        for &s in to_push {
+            rb.samples.push_back(s as f32 * (1.0 / 32768.0));
+        }
 
         // Track incoming packet size (e.g. 1024 stereo frames = 21.33 ms on USB LPCM, 2048 = 42.67 ms).
         // Because trimming happens AFTER `push_back`, keeping `recent_pkt_samples + 10 ms` post-push
@@ -413,11 +413,11 @@ impl AudioPlayer {
                 .min(drop_even / 2)
                 .min(rb.samples.len().saturating_sub(drop_even) / 2);
             if drop_even >= 4 && fade_frames >= 4 {
-                // Smooth 64-frame stereo overlap-blend between tail of dropped region and kept audio
-                let mut tail_fade = Vec::with_capacity(fade_frames * 2);
+                // Smooth 64-frame stereo overlap-blend using a fixed stack buffer (zero heap alloc under lock).
+                let mut tail_fade = [0.0f32; 128];
                 let tail_start = drop_even - fade_frames * 2;
-                for i in 0..(fade_frames * 2) {
-                    tail_fade.push(rb.samples[tail_start + i]);
+                for (i, slot) in tail_fade[..(fade_frames * 2)].iter_mut().enumerate() {
+                    *slot = rb.samples[tail_start + i];
                 }
                 rb.samples.drain(..drop_even);
                 for f in 0..fade_frames {

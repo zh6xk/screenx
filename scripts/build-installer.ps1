@@ -22,7 +22,9 @@ param(
     [string]$Version = "",
     [string]$BinDir = "",
     [string]$FfmpegSha256 = "0F376F96FB38554CCEFB1B2AE9C7C6A7B351F0E60A372B38262C320E8392C5D0",
-    [switch]$SkipFfmpegDownload
+    [switch]$SkipFfmpegDownload,
+    [string]$FfmpegCliSha256 = "B9BBBB3ACECE000CBEEC994F856649354E52C773807841E78908374B24D658FD",
+    [switch]$SkipFfmpegCliDownload
 )
 
 $ErrorActionPreference = "Stop"
@@ -183,6 +185,54 @@ if ($MissingDll -and -not $SkipFfmpegDownload) {
     Write-Host "    + Official LGPL v3 avcodec-61 / avutil-59 / swresample-5 staged." -ForegroundColor DarkGray
 } elseif ($MissingDll -and $SkipFfmpegDownload) {
     Write-Warning "Skipping FFmpeg LGPL download (-SkipFfmpegDownload). Missing DLLs: $($MissingDll -join ', ')"
+}
+
+# Ensure standalone static FFmpeg 9.1 essentials CLI (GPLv3, separate subprocess for MP4 recording & Instant Replay)
+# is staged in third_party\ffmpeg-cli\ and installed into {app}\bin\ (isolated from LGPL v3 mirroring DLLs).
+$FfmpegCliDir = Join-Path $RepoRoot "third_party\ffmpeg-cli"
+$FfmpegCliFiles = @("ffmpeg.exe", "FFMPEG-CLI-LICENSE.txt", "FFMPEG-CLI-README.txt")
+$MissingCli = $FfmpegCliFiles | Where-Object { -not (Test-Path (Join-Path $FfmpegCliDir $_)) }
+if ($MissingCli -and -not $SkipFfmpegCliDownload) {
+    Write-Host "==> Downloading official Gyan.dev FFmpeg 9.1 essentials CLI (GPLv3)..." -ForegroundColor Cyan
+    $cliUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+    $cliExpectedSha = $FfmpegCliSha256.ToUpperInvariant()
+    $tmpCliZip = Join-Path $env:TEMP "screenx-ffmpeg-9.1-essentials.zip"
+    $tmpCliExt = Join-Path $env:TEMP "screenx-ffmpeg-9.1-essentials-ext"
+    $prevProgress = $ProgressPreference
+    $ProgressPreference = "SilentlyContinue"
+    try {
+        $curlCmd = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+        if ($null -ne $curlCmd) {
+            & $curlCmd.Source -fsSL --retry 3 -o $tmpCliZip $cliUrl
+            if ($LASTEXITCODE -ne 0) {
+                throw "curl.exe failed downloading FFmpeg CLI archive (exit code $LASTEXITCODE)"
+            }
+        } else {
+            Invoke-WebRequest -Uri $cliUrl -OutFile $tmpCliZip -UseBasicParsing
+        }
+    } finally {
+        $ProgressPreference = $prevProgress
+    }
+    $cliActualSha = (Get-FileHash -Path $tmpCliZip -Algorithm SHA256).Hash
+    if ($cliActualSha -ne $cliExpectedSha) {
+        throw "FFmpeg CLI archive SHA-256 mismatch! Expected $cliExpectedSha, got $cliActualSha"
+    }
+    if (Test-Path $tmpCliExt) { Remove-Item -Recurse -Force $tmpCliExt }
+    Expand-Archive -Path $tmpCliZip -DestinationPath $tmpCliExt -Force
+    $cliInnerRoot = (Get-ChildItem $tmpCliExt -Directory | Select-Object -First 1).FullName
+    New-Item -ItemType Directory -Force -Path $FfmpegCliDir | Out-Null
+    Copy-Item -Force (Join-Path $cliInnerRoot "bin\ffmpeg.exe") (Join-Path $FfmpegCliDir "ffmpeg.exe")
+    $licSrc = @("LICENSE", "LICENSE.txt") | ForEach-Object { Join-Path $cliInnerRoot $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($null -eq $licSrc) { throw "LICENSE file not found inside FFmpeg CLI archive." }
+    Copy-Item -Force $licSrc (Join-Path $FfmpegCliDir "FFMPEG-CLI-LICENSE.txt")
+    $readmeSrc = @("README.txt", "README.md") | ForEach-Object { Join-Path $cliInnerRoot $_ } | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($null -eq $readmeSrc) { throw "README file not found inside FFmpeg CLI archive." }
+    Copy-Item -Force $readmeSrc (Join-Path $FfmpegCliDir "FFMPEG-CLI-README.txt")
+    Remove-Item -Recurse -Force $tmpCliExt -ErrorAction SilentlyContinue
+    Remove-Item -Force $tmpCliZip -ErrorAction SilentlyContinue
+    Write-Host "    + Official static FFmpeg 9.1 essentials CLI (GPLv3) staged in third_party\ffmpeg-cli\." -ForegroundColor DarkGray
+} elseif ($MissingCli -and $SkipFfmpegCliDownload) {
+    Write-Warning "Skipping FFmpeg CLI download (-SkipFfmpegCliDownload). Missing files: $($MissingCli -join ', ')"
 }
 
 # Ensure dist/ exists

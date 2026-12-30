@@ -440,6 +440,7 @@ pub struct FrameStore {
     vcam_wake: Mutex<Option<Arc<(Mutex<u64>, Condvar)>>>,
     recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
     recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
+    streamer_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
     replay_buffer: Arc<crate::recorder::ReplayBuffer>,
     auto_rot: Mutex<AutoRotationState>,
 }
@@ -484,6 +485,7 @@ impl FrameStore {
             vcam_wake: Mutex::new(None),
             recorder_tap: Mutex::new(None),
             recorder_yuv_tap: Mutex::new(None),
+            streamer_yuv_tap: Mutex::new(None),
             replay_buffer: Arc::new(crate::recorder::ReplayBuffer::new()),
             auto_rot: Mutex::new(AutoRotationState::default()),
         })
@@ -643,6 +645,11 @@ impl FrameStore {
         *self.recorder_yuv_tap.lock() = tap;
     }
 
+    /// Zero-copy planar YUV tap for live streaming: O(1) atomic Arc clone independent from recorder.
+    pub fn set_streamer_yuv_tap(&self, tap: Option<Sender<Arc<YuvVideoFrame>>>) {
+        *self.streamer_yuv_tap.lock() = tap;
+    }
+
     pub fn request_repaint(&self) {
         if let Some(cb) = self.repaint_cb.lock().as_ref() {
             cb();
@@ -730,8 +737,11 @@ impl FrameStore {
         self.notify_render_engine();
         self.notify_vcam();
 
-        // 2. Zero-copy YUV recorder tap: O(1) atomic Arc clone (0 bytes copied, 0 CPU on decoder thread!)
+        // 2. Zero-copy YUV recorder & streamer taps: O(1) atomic Arc clone (0 bytes copied, 0 CPU on decoder thread!)
         if let Some(tx) = self.recorder_yuv_tap.lock().as_ref() {
+            let _ = tx.try_send(Arc::clone(&arc_yuv));
+        }
+        if let Some(tx) = self.streamer_yuv_tap.lock().as_ref() {
             let _ = tx.try_send(Arc::clone(&arc_yuv));
         }
 

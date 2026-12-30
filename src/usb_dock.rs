@@ -3861,8 +3861,15 @@ fn bulk_write_qt_timeout(
             std::thread::sleep(Duration::from_millis(12));
         }
     }
+    if last_rc == LIBUSB0_ETIMEDOUT {
+        // Stale warm-adopted CFG=5 pipe (e.g. after app force-kill/reopen):
+        // force endpoint reset on the next auto-reconnect attempt.
+        FORCE_COLD_RESET_EP.store(true, Ordering::Relaxed);
+    }
     bail!("USB Dock bulk_write gagal ({last_rc}): {}", usb_err(api));
 }
+
+static FORCE_COLD_RESET_EP: AtomicBool = AtomicBool::new(false);
 
 struct UsbDockHandleGuard {
     api: &'static LibUsb0,
@@ -4152,12 +4159,14 @@ fn activate_douwan_valeria_session(
             1,
             500,
         );
-        // Only call usb_set_configuration(qt.config_value) when not already in CFG=5 (DouWan 0x081BD1)!
-        if active_cfg != qt.config_value {
+        let force_reset = FORCE_COLD_RESET_EP.swap(false, Ordering::Relaxed);
+        // Only call usb_set_configuration(qt.config_value) when not already in CFG=5 (DouWan 0x081BD1),
+        // OR when recovering from a stalled warm-adopted pipe (`bulk_write -116` timeout).
+        if active_cfg != qt.config_value || force_reset {
             newly_configured_cfg5 = true;
             let cfg_rc = (api.usb_set_configuration)(h, qt.config_value as c_int);
             info!(
-                "usb_set_configuration(valeria_cfg={}) => rc={cfg_rc} (prev={active_cfg})",
+                "usb_set_configuration(valeria_cfg={}) => rc={cfg_rc} (prev={active_cfg}, force_reset={force_reset})",
                 qt.config_value
             );
             if cfg_rc < 0 {

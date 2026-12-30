@@ -70,6 +70,7 @@ pub struct AudioPlayer {
     volume_bits: Arc<AtomicU32>,
     vcam_tap: Mutex<Option<Sender<Vec<i16>>>>,
     recorder_tap: Mutex<Option<Sender<Vec<i16>>>>,
+    streamer_tap: Mutex<Option<Sender<Vec<i16>>>>,
     replay_buffer: Mutex<Option<Arc<crate::recorder::ReplayBuffer>>>,
     stream: Mutex<Option<cpal::Stream>>,
     sample_rate: AtomicU32,
@@ -245,6 +246,7 @@ impl AudioPlayer {
                 volume_bits,
                 vcam_tap: Mutex::new(None),
                 recorder_tap: Mutex::new(None),
+                streamer_tap: Mutex::new(None),
                 replay_buffer: Mutex::new(None),
                 stream: Mutex::new(Some(stream)),
                 sample_rate: AtomicU32::new(sample_rate),
@@ -258,6 +260,7 @@ impl AudioPlayer {
                     volume_bits,
                     vcam_tap: Mutex::new(None),
                     recorder_tap: Mutex::new(None),
+                    streamer_tap: Mutex::new(None),
                     replay_buffer: Mutex::new(None),
                     stream: Mutex::new(None),
                     sample_rate: AtomicU32::new(48_000),
@@ -328,6 +331,10 @@ impl AudioPlayer {
         *self.recorder_tap.lock() = tap;
     }
 
+    pub fn set_streamer_tap(&self, tap: Option<Sender<Vec<i16>>>) {
+        *self.streamer_tap.lock() = tap;
+    }
+
     /// Push interleaved stereo i16 PCM samples at `src_rate` Hz.
     /// Strictly enforces even L/R stereo sample pairs so channels never swap.
     pub fn push_pcm_i16_stereo_at_rate(&self, raw_samples: &[i16], src_rate: u32) {
@@ -337,16 +344,17 @@ impl AudioPlayer {
         }
         let samples = &raw_samples[..pair_len];
 
-        // 1. Tap pure pre-mute 48 kHz stereo iPhone audio to Virtual Camera, Recorder & Instant Replay
+        // 1. Tap pure pre-mute 48 kHz stereo iPhone audio to Virtual Camera, Recorder, Streamer & Instant Replay
         let vcam_tx = self.vcam_tap.lock().clone();
         let rec_tx = self.recorder_tap.lock().clone();
+        let stream_tx = self.streamer_tap.lock().clone();
         let replay_buf = self
             .replay_buffer
             .lock()
             .as_ref()
             .filter(|r| r.is_enabled())
             .cloned();
-        if vcam_tx.is_some() || rec_tx.is_some() || replay_buf.is_some() {
+        if vcam_tx.is_some() || rec_tx.is_some() || stream_tx.is_some() || replay_buf.is_some() {
             let pcm_48k = if src_rate == 48_000 {
                 samples.to_vec()
             } else {
@@ -354,6 +362,9 @@ impl AudioPlayer {
             };
             if let Some(rb) = replay_buf {
                 rb.push_audio_pcm_48k(&pcm_48k);
+            }
+            if let Some(stx) = stream_tx {
+                let _ = stx.try_send(pcm_48k.clone());
             }
             match (vcam_tx, rec_tx) {
                 (Some(vtx), Some(rtx)) => {
@@ -486,6 +497,7 @@ mod tests {
             volume_bits: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             vcam_tap: Mutex::new(None),
             recorder_tap: Mutex::new(None),
+            streamer_tap: Mutex::new(None),
             replay_buffer: Mutex::new(None),
             stream: Mutex::new(None),
             sample_rate: AtomicU32::new(48_000),

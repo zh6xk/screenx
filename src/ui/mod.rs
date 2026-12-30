@@ -22,9 +22,39 @@ use crate::state::{
     BackendChannels, BackendCommand, BackendEvent, ConnectionTransport, DiscoveredDevice,
     DisplaySettings, FrameStore, OcrResult, Rotation, VideoFrame,
 };
+use crate::streamer::{
+    DEFAULT_CHAT_PORT, LiveChatBuffer, LiveChatListener, LiveStreamer, ManagedChatBridge,
+    StreamConfig, StreamPlatform, StreamStatus, load_chat_auth_status,
+    logout_chat_platform, redact_secrets, validate_chat_url,
+};
+use crate::streamlabs_tiktok::{
+    TikTokAccountInfo, TikTokGameCategory, TikTokLiveSession, TikTokSlabsConfig,
+    end_tiktok_stream, fetch_account_info, find_local_streamlabs_token,
+    load_config as load_tt_slabs_config, open_url_in_default_browser, run_web_oauth_flow,
+    save_config as save_tt_slabs_config, search_categories, start_tiktok_stream,
+};
+use crate::youtube_oauth::{
+    YouTubeOAuthConfig, clear_tokens as clear_yt_oauth_tokens, ensure_broadcast_ready,
+    fetch_stream_ingestion, load_config as load_yt_oauth_config, run_google_oauth_flow,
+    save_config as save_yt_oauth_config, spawn_live_chat_poller, stop_active_broadcasts,
+};
+
+enum TtSlabsMsg {
+    TokenLoaded(Result<String, String>),
+    AccountInfo(Result<TikTokAccountInfo, String>),
+    Categories(Result<Vec<TikTokGameCategory>, String>),
+    StartReady(Result<TikTokLiveSession, String>),
+}
+
+enum YtOAuthMsg {
+    LoginDone(Result<YouTubeOAuthConfig, String>),
+    StreamKeyReady(Result<(String, String), String>),
+    BroadcastReady(Result<String, String>),
+    StopDone(Result<usize, String>),
+}
 use crate::ui::panels::{
-    ActiveDrawer, DisplayDrawerContext, SettingsAccordionState, draw_display_drawer,
-    draw_ocr_drawer,
+    ActiveDrawer, DisplayDrawerContext, LiveStreamUiState, SettingsAccordionState, SettingsActions,
+    draw_display_drawer, draw_live_chat_panel, draw_ocr_drawer,
 };
 use crate::ui::theme::{
     MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
@@ -84,6 +114,20 @@ pub struct ScreenXApp {
     folder_pick_busy: bool,
     last_saved_settings: DisplaySettings,
     vcam: Option<VirtualCamBridge>,
+    live_streamer: Option<LiveStreamer>,
+    chat_buffer: Arc<parking_lot::Mutex<LiveChatBuffer>>,
+    chat_listener: Option<LiveChatListener>,
+    chat_bridge: Option<ManagedChatBridge>,
+    yt_chat_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    yt_chat_status: Arc<parking_lot::Mutex<String>>,
+    chat_login_child: Option<(StreamPlatform, std::process::Child)>,
+    tt_slabs_tx: crossbeam_channel::Sender<TtSlabsMsg>,
+    tt_slabs_rx: crossbeam_channel::Receiver<TtSlabsMsg>,
+    tt_slabs_oauth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    yt_oauth_tx: crossbeam_channel::Sender<YtOAuthMsg>,
+    yt_oauth_rx: crossbeam_channel::Receiver<YtOAuthMsg>,
+    yt_oauth_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    live_ui: LiveStreamUiState,
 
     // GitHub Auto-Update checker & System Tray auto-popup state
     update_checking: bool,
@@ -168,6 +212,50 @@ impl ScreenXApp {
 
         let initial_status = settings.language.strings().status_ready_usb.to_string();
 
+        let (tt_slabs_tx, tt_slabs_rx) = crossbeam_channel::unbounded();
+        let (yt_oauth_tx, yt_oauth_rx) = crossbeam_channel::unbounded();
+        let saved_tt_slabs = load_tt_slabs_config();
+        let saved_yt_oauth = load_yt_oauth_config();
+        let mut init_live_ui = LiveStreamUiState::default();
+        let init_auth = load_chat_auth_status();
+        init_live_ui.yt_logged_in = init_auth.yt_logged_in;
+        init_live_ui.yt_account_label = init_auth.yt_label;
+        init_live_ui.tt_logged_in = init_auth.tt_logged_in;
+        init_live_ui.tt_account_label = init_auth.tt_label;
+        init_live_ui.tt_slabs_token = saved_tt_slabs.token.clone();
+        if !saved_tt_slabs.username.trim().is_empty()
+            && !saved_tt_slabs.username.trim().eq_ignore_ascii_case("unknown")
+        {
+            init_live_ui.tt_slabs_account = Some(TikTokAccountInfo {
+                username: saved_tt_slabs.username.trim().trim_start_matches('@').to_string(),
+                status: String::new(),
+                can_go_live: true,
+            });
+        }
+        init_live_ui.tt_slabs_title = saved_tt_slabs.title;
+        init_live_ui.tt_slabs_game_query = saved_tt_slabs.game_name;
+        init_live_ui.tt_slabs_game_id = saved_tt_slabs.game_id;
+        init_live_ui.tt_slabs_mature = saved_tt_slabs.audience_type == "1";
+        init_live_ui.yt_oauth_client_id = saved_yt_oauth.client_id.clone();
+        init_live_ui.yt_oauth_client_secret = saved_yt_oauth.client_secret.clone();
+        init_live_ui.yt_oauth_logged_in = saved_yt_oauth.is_logged_in();
+        init_live_ui.yt_oauth_channel_title = saved_yt_oauth.channel_title;
+        if !init_live_ui.tt_slabs_token.trim().is_empty() {
+            let tok = init_live_ui.tt_slabs_token.trim().to_string();
+            let tx = tt_slabs_tx.clone();
+            std::thread::spawn(move || {
+                let res = fetch_account_info(&tok).map_err(|e| e.to_string());
+                let _ = tx.send(TtSlabsMsg::AccountInfo(res));
+            });
+        }
+        if init_live_ui.yt_oauth_logged_in {
+            let tx = yt_oauth_tx.clone();
+            std::thread::spawn(move || {
+                let res = fetch_stream_ingestion().map_err(|e| e.to_string());
+                let _ = tx.send(YtOAuthMsg::StreamKeyReady(res));
+            });
+        }
+
         let mut app = Self {
             frames,
             audio,
@@ -201,6 +289,20 @@ impl ScreenXApp {
             folder_pick_busy: false,
             last_saved_settings,
             vcam: None,
+            live_streamer: None,
+            chat_buffer: Arc::new(parking_lot::Mutex::new(LiveChatBuffer::new())),
+            chat_listener: None,
+            chat_bridge: None,
+            yt_chat_stop: None,
+            yt_chat_status: Arc::new(parking_lot::Mutex::new(String::new())),
+            chat_login_child: None,
+            tt_slabs_tx,
+            tt_slabs_rx,
+            tt_slabs_oauth_cancel: None,
+            yt_oauth_tx,
+            yt_oauth_rx,
+            yt_oauth_cancel: None,
+            live_ui: init_live_ui,
             update_checking: false,
             update_manual_check: false,
             available_update: None,
@@ -245,6 +347,7 @@ impl ScreenXApp {
             ocr_tx,
         };
 
+        app.refresh_chat_auth_status();
         if auto_check_updates {
             app.trigger_update_check(false);
         }
@@ -324,6 +427,661 @@ impl ScreenXApp {
             self.rec_saving = true;
             rec.stop_async_result(self.rec_done_tx.clone());
             self.toast = Some((t.toast_rec_saving.to_string(), Instant::now()));
+        }
+    }
+
+    fn save_tt_slabs_state(&self) {
+        let username = self
+            .live_ui
+            .tt_slabs_account
+            .as_ref()
+            .map(|a| a.username.trim().trim_start_matches('@').to_string())
+            .filter(|u| !u.is_empty() && !u.eq_ignore_ascii_case("unknown"))
+            .unwrap_or_default();
+        save_tt_slabs_config(&TikTokSlabsConfig {
+            token: self.live_ui.tt_slabs_token.trim().to_string(),
+            username,
+            title: self.live_ui.tt_slabs_title.clone(),
+            game_name: self.live_ui.tt_slabs_game_query.clone(),
+            game_id: self.live_ui.tt_slabs_game_id.clone(),
+            audience_type: if self.live_ui.tt_slabs_mature { "1" } else { "0" }.to_string(),
+        });
+    }
+
+    fn cancel_yt_oauth(&mut self) {
+        if let Some(flag) = self.yt_oauth_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.live_ui.yt_oauth_waiting = false;
+        self.live_ui.yt_oauth_status.clear();
+    }
+
+    fn poll_yt_oauth_msgs(&mut self) {
+        while let Ok(msg) = self.yt_oauth_rx.try_recv() {
+            match msg {
+                YtOAuthMsg::LoginDone(Ok(cfg)) => {
+                    self.yt_oauth_cancel = None;
+                    self.live_ui.yt_oauth_waiting = false;
+                    self.live_ui.yt_oauth_logged_in = cfg.is_logged_in();
+                    self.live_ui.yt_oauth_channel_title = cfg.channel_title;
+                    self.live_ui.yt_oauth_error = None;
+                    self.live_ui.yt_oauth_status.clear();
+                    self.refresh_chat_auth_status();
+                    self.toast = Some(("Login Google berhasil. Mengambil Stream Key...".into(), Instant::now()));
+                    self.trigger_yt_oauth_fetch_key();
+                }
+                YtOAuthMsg::LoginDone(Err(e)) => {
+                    if e == "Login Google dibatalkan." {
+                        continue;
+                    }
+                    self.yt_oauth_cancel = None;
+                    self.live_ui.yt_oauth_waiting = false;
+                    self.live_ui.yt_oauth_error = Some(e);
+                    self.live_ui.yt_oauth_status.clear();
+                }
+                YtOAuthMsg::StreamKeyReady(Ok((url, key))) => {
+                    if let Some(t) = self
+                        .live_ui
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.platform == StreamPlatform::YouTube)
+                    {
+                        t.server_url = url;
+                        t.stream_key = key;
+                    }
+                    self.live_ui.yt_oauth_error = None;
+                    self.toast = Some(("URL & Stream Key YouTube terisi otomatis.".into(), Instant::now()));
+                }
+                YtOAuthMsg::StreamKeyReady(Err(e)) => {
+                    self.live_ui.yt_oauth_error = Some(e);
+                }
+                YtOAuthMsg::BroadcastReady(Ok(vid)) => {
+                    self.live_ui.yt_oauth_error = None;
+                    self.toast = Some((
+                        format!("YouTube Live aktif: youtube.com/watch?v={vid}"),
+                        Instant::now(),
+                    ));
+                }
+                YtOAuthMsg::BroadcastReady(Err(e)) => {
+                    self.live_ui.yt_oauth_error = Some(e);
+                }
+                YtOAuthMsg::StopDone(Ok(n)) => {
+                    if n > 0 {
+                        self.toast = Some((format!("YouTube Live ditutup otomatis ({n} siaran)."), Instant::now()));
+                    }
+                }
+                YtOAuthMsg::StopDone(Err(e)) => {
+                    self.live_ui.yt_oauth_error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn trigger_yt_oauth_login(&mut self) {
+        self.cancel_yt_oauth();
+        let mut cfg = load_yt_oauth_config();
+        cfg.client_id = self.live_ui.yt_oauth_client_id.trim().to_string();
+        cfg.client_secret = self.live_ui.yt_oauth_client_secret.trim().to_string();
+        save_yt_oauth_config(&cfg);
+        if cfg.effective_client_id().is_empty() {
+            self.live_ui.yt_oauth_error = Some("Isi Google OAuth Client ID dulu.".to_string());
+            return;
+        }
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.yt_oauth_cancel = Some(Arc::clone(&cancel));
+        self.live_ui.yt_oauth_waiting = true;
+        self.live_ui.yt_oauth_error = None;
+        self.live_ui.yt_oauth_status = "Menunggu login Google di browser...".to_string();
+        let tx = self.yt_oauth_tx.clone();
+        std::thread::spawn(move || {
+            let res = run_google_oauth_flow(cfg, Duration::from_secs(300), cancel)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(YtOAuthMsg::LoginDone(res));
+        });
+    }
+
+    fn trigger_yt_oauth_fetch_key(&mut self) {
+        self.live_ui.yt_oauth_error = None;
+        let tx = self.yt_oauth_tx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_stream_ingestion().map_err(|e| e.to_string());
+            let _ = tx.send(YtOAuthMsg::StreamKeyReady(res));
+        });
+    }
+
+    fn trigger_yt_oauth_logout(&mut self) {
+        self.cancel_yt_oauth();
+        let mut cfg = load_yt_oauth_config();
+        clear_yt_oauth_tokens(&mut cfg);
+        self.live_ui.yt_oauth_logged_in = false;
+        self.live_ui.yt_oauth_channel_title.clear();
+        self.live_ui.yt_oauth_error = None;
+        self.live_ui.yt_oauth_status.clear();
+        self.refresh_chat_auth_status();
+        self.toast = Some(("Logout Google selesai.".into(), Instant::now()));
+    }
+
+    fn cancel_tt_slabs_oauth(&mut self) {
+        if let Some(flag) = self.tt_slabs_oauth_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.live_ui.tt_slabs_oauth_waiting = false;
+        self.live_ui.tt_slabs_busy = false;
+        self.live_ui.tt_slabs_status.clear();
+    }
+
+    fn poll_tt_slabs_msgs(&mut self) {
+        while let Ok(msg) = self.tt_slabs_rx.try_recv() {
+            self.live_ui.tt_slabs_busy = false;
+            match msg {
+                TtSlabsMsg::TokenLoaded(Ok(tok)) => {
+                    self.tt_slabs_oauth_cancel = None;
+                    self.live_ui.tt_slabs_oauth_waiting = false;
+                    self.live_ui.tt_slabs_token = tok;
+                    self.live_ui.tt_slabs_error = None;
+                    self.live_ui.tt_slabs_status = "Token dimuat. Memverifikasi...".to_string();
+                    self.save_tt_slabs_state();
+                    self.trigger_tt_slabs_verify();
+                }
+                TtSlabsMsg::TokenLoaded(Err(e)) => {
+                    if e == "Login Streamlabs dibatalkan." {
+                        continue;
+                    }
+                    self.tt_slabs_oauth_cancel = None;
+                    self.live_ui.tt_slabs_oauth_waiting = false;
+                    self.live_ui.tt_slabs_error = Some(e);
+                    self.live_ui.tt_slabs_status.clear();
+                }
+                TtSlabsMsg::AccountInfo(Ok(info)) => {
+                    self.live_ui.tt_slabs_error = None;
+                    self.live_ui.tt_slabs_status = "Token valid.".to_string();
+                    self.live_ui.tt_slabs_account = Some(info);
+                    self.save_tt_slabs_state();
+                    self.refresh_chat_auth_status();
+                    if self.chat_listener.is_some()
+                        && self.chat_bridge.is_none()
+                        && let Some(l) = &self.chat_listener
+                    {
+                        let port = l.port();
+                        self.start_chat_bridge_if_configured(port);
+                    }
+                }
+                TtSlabsMsg::AccountInfo(Err(e)) => {
+                    self.live_ui.tt_slabs_error = Some(e);
+                    self.live_ui.tt_slabs_status.clear();
+                    self.live_ui.tt_slabs_account = None;
+                    self.refresh_chat_auth_status();
+                }
+                TtSlabsMsg::Categories(Ok(cats)) => {
+                    self.live_ui.tt_slabs_error = None;
+                    if cats.is_empty() {
+                        self.live_ui.tt_slabs_status = "Kategori tidak ditemukan.".to_string();
+                    } else {
+                        self.live_ui.tt_slabs_status = format!("{} kategori ditemukan.", cats.len());
+                    }
+                    self.live_ui.tt_slabs_game_suggestions = cats;
+                }
+                TtSlabsMsg::Categories(Err(e)) => {
+                    self.live_ui.tt_slabs_error = Some(e);
+                    self.live_ui.tt_slabs_status.clear();
+                }
+                TtSlabsMsg::StartReady(Ok(session)) => {
+                    if let Some(t) = self
+                        .live_ui
+                        .targets
+                        .iter_mut()
+                        .find(|t| t.platform == StreamPlatform::TikTok)
+                    {
+                        t.server_url = session.rtmp;
+                        t.stream_key = session.key;
+                    }
+                    self.live_ui.tt_slabs_active_stream_id = if session.stream_id.is_empty() {
+                        None
+                    } else {
+                        Some(session.stream_id)
+                    };
+                    self.live_ui.tt_slabs_error = None;
+                    self.live_ui.tt_slabs_status = "TikTok Live siap, memulai stream...".to_string();
+                    self.start_live_streamer_now();
+                }
+                TtSlabsMsg::StartReady(Err(e)) => {
+                    self.live_ui.tt_slabs_error = Some(e.clone());
+                    self.live_ui.tt_slabs_status.clear();
+                    self.live_ui.status = StreamStatus::Error(e.clone());
+                    self.toast = Some((format!("Gagal verifikasi TikTok: {e}"), Instant::now()));
+                }
+            }
+        }
+    }
+
+    fn trigger_tt_slabs_load_pc(&mut self) {
+        self.cancel_tt_slabs_oauth();
+        self.live_ui.tt_slabs_busy = true;
+        self.live_ui.tt_slabs_error = None;
+        self.live_ui.tt_slabs_status = "Mencari token Streamlabs di PC...".to_string();
+        let tx = self.tt_slabs_tx.clone();
+        std::thread::spawn(move || {
+            let res = find_local_streamlabs_token().map_err(|e| e.to_string());
+            let _ = tx.send(TtSlabsMsg::TokenLoaded(res));
+        });
+    }
+
+    fn trigger_tt_slabs_load_web(&mut self) {
+        self.cancel_tt_slabs_oauth();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.tt_slabs_oauth_cancel = Some(Arc::clone(&cancel));
+        self.live_ui.tt_slabs_oauth_waiting = true;
+        self.live_ui.tt_slabs_busy = true;
+        self.live_ui.tt_slabs_error = None;
+        self.live_ui.tt_slabs_status = "Membuka login TikTok Streamlabs di browser...".to_string();
+        let tx = self.tt_slabs_tx.clone();
+        std::thread::spawn(move || {
+            let res =
+                run_web_oauth_flow(Duration::from_secs(300), cancel).map_err(|e| e.to_string());
+            let _ = tx.send(TtSlabsMsg::TokenLoaded(res));
+        });
+    }
+
+    fn trigger_tt_slabs_verify(&mut self) {
+        self.cancel_tt_slabs_oauth();
+        let tok = self.live_ui.tt_slabs_token.trim().to_string();
+        if tok.is_empty() {
+            self.live_ui.tt_slabs_error = Some("Token Streamlabs masih kosong.".to_string());
+            return;
+        }
+        self.save_tt_slabs_state();
+        self.live_ui.tt_slabs_busy = true;
+        self.live_ui.tt_slabs_error = None;
+        self.live_ui.tt_slabs_status = "Memverifikasi token...".to_string();
+        let tx = self.tt_slabs_tx.clone();
+        std::thread::spawn(move || {
+            let res = fetch_account_info(&tok).map_err(|e| e.to_string());
+            let _ = tx.send(TtSlabsMsg::AccountInfo(res));
+        });
+    }
+
+    fn trigger_tt_slabs_search_games(&mut self) {
+        let tok = self.live_ui.tt_slabs_token.trim().to_string();
+        let query = self.live_ui.tt_slabs_game_query.trim().to_string();
+        if tok.is_empty() {
+            self.live_ui.tt_slabs_error = Some("Token Streamlabs masih kosong.".to_string());
+            return;
+        }
+        self.live_ui.tt_slabs_busy = true;
+        self.live_ui.tt_slabs_error = None;
+        self.live_ui.tt_slabs_status = "Mencari kategori game...".to_string();
+        let tx = self.tt_slabs_tx.clone();
+        std::thread::spawn(move || {
+            let res = search_categories(&tok, &query).map_err(|e| e.to_string());
+            let _ = tx.send(TtSlabsMsg::Categories(res));
+        });
+    }
+
+    fn toggle_live_stream(&mut self) {
+        if let Some(streamer) = self.live_streamer.take() {
+            streamer.stop();
+            self.stop_yt_chat_poller();
+            if let Some(bridge) = self.chat_bridge.take() {
+                bridge.stop();
+            }
+            if let Some(listener) = self.chat_listener.take() {
+                listener.stop();
+            }
+            self.live_ui.chat_listener_active = false;
+            self.live_ui.chat_status_text.clear();
+            self.live_ui.status = StreamStatus::Offline;
+            self.live_ui.elapsed_secs = 0;
+            self.live_ui.active_encoder.clear();
+            self.live_ui.active_target_count = 0;
+            self.live_ui.active_warning = None;
+            if let Some(sid) = self.live_ui.tt_slabs_active_stream_id.take() {
+                let tok = self.live_ui.tt_slabs_token.trim().to_string();
+                std::thread::spawn(move || {
+                    let _ = end_tiktok_stream(&tok, &sid);
+                });
+            }
+            if self.live_ui.yt_oauth_logged_in {
+                let tx = self.yt_oauth_tx.clone();
+                std::thread::spawn(move || {
+                    let res = stop_active_broadcasts().map_err(|e| e.to_string());
+                    let _ = tx.send(YtOAuthMsg::StopDone(res));
+                });
+            }
+            self.toast = Some(("Live stream dihentikan.".into(), Instant::now()));
+            return;
+        }
+
+        let tiktok_enabled = self
+            .live_ui
+            .targets
+            .iter()
+            .any(|t| t.platform == StreamPlatform::TikTok && t.enabled);
+        let tok = self.live_ui.tt_slabs_token.trim().to_string();
+        if tiktok_enabled && !tok.is_empty() {
+            // Always verify token & fetch a fresh TikTok RTMP/Key via Streamlabs before going live.
+            self.save_tt_slabs_state();
+            self.live_ui.tt_slabs_busy = true;
+            self.live_ui.tt_slabs_error = None;
+            self.live_ui.tt_slabs_status = "Memverifikasi token & membuka room TikTok...".to_string();
+            let title = self.live_ui.tt_slabs_title.clone();
+            let cat_id = self.live_ui.tt_slabs_game_id.clone();
+            let aud = if self.live_ui.tt_slabs_mature { "1" } else { "0" }.to_string();
+            let tx = self.tt_slabs_tx.clone();
+            std::thread::spawn(move || {
+                let res = start_tiktok_stream(&tok, &title, &cat_id, &aud).map_err(|e| e.to_string());
+                let _ = tx.send(TtSlabsMsg::StartReady(res));
+            });
+            return;
+        }
+
+        self.start_live_streamer_now();
+    }
+
+    fn start_live_streamer_now(&mut self) {
+
+        let (width, height) = self
+            .frames
+            .latest_yuv()
+            .map(|f| (f.width, f.height))
+            .unwrap_or((1280, 720));
+
+        let secrets: Vec<String> = self
+            .live_ui
+            .targets
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| t.stream_key.clone())
+            .collect();
+
+        let cfg = StreamConfig {
+            targets: self.live_ui.targets.clone(),
+            width,
+            height,
+            rotation: self.settings.rotation,
+            resolution: self.live_ui.resolution,
+            fps: self.live_ui.fps,
+            video_bitrate_kbps: self.live_ui.video_bitrate_kbps,
+            audio_bitrate_kbps: 128,
+            encoder_mode: self.settings.record_encoder,
+        };
+
+        match LiveStreamer::start(cfg, Arc::clone(&self.frames), Arc::clone(&self.audio)) {
+            Ok(s) => {
+                self.live_ui.status = s.status();
+                self.live_ui.active_encoder = s.encoder_name().to_string();
+                self.live_ui.active_target_count = s.target_count();
+                self.live_ui.active_warning = None;
+                self.live_ui.elapsed_secs = 0;
+
+                // Auto-start Live Chat listener (and bridge if YT/TikTok target is filled).
+                if self.chat_listener.is_none() {
+                    match LiveChatListener::start(DEFAULT_CHAT_PORT, Arc::clone(&self.chat_buffer)) {
+                        Ok(l) => {
+                            let port = l.port();
+                            self.chat_listener = Some(l);
+                            self.live_ui.chat_listener_active = true;
+                            self.live_ui.chat_error = None;
+                            self.start_chat_bridge_if_configured(port);
+                        }
+                        Err(err) => {
+                            self.live_ui.chat_error = Some(err.to_string());
+                        }
+                    }
+                } else if self.chat_bridge.is_none()
+                    && let Some(l) = &self.chat_listener
+                {
+                    let port = l.port();
+                    self.start_chat_bridge_if_configured(port);
+                }
+
+                // Auto-create/bind YouTube Live broadcast with enableAutoStart=true so the stream
+                // always appears publicly on YouTube without opening YouTube Studio manually.
+                let yt_enabled = self
+                    .live_ui
+                    .targets
+                    .iter()
+                    .any(|t| t.platform == StreamPlatform::YouTube && t.enabled);
+                if yt_enabled && self.live_ui.yt_oauth_logged_in {
+                    let title_hint = self.live_ui.tt_slabs_title.clone();
+                    let tx = self.yt_oauth_tx.clone();
+                    std::thread::spawn(move || {
+                        let res = ensure_broadcast_ready(&title_hint).map_err(|e| e.to_string());
+                        let _ = tx.send(YtOAuthMsg::BroadcastReady(res));
+                    });
+                }
+
+                let msg = format!(
+                    "Live stream dimulai ke {} tujuan ({})",
+                    s.target_count(),
+                    s.encoder_name()
+                );
+                self.live_streamer = Some(s);
+                self.toast = Some((msg, Instant::now()));
+            }
+            Err(e) => {
+                let safe = redact_secrets(&e.to_string(), &secrets);
+                self.live_ui.status = StreamStatus::Error(safe.clone());
+                self.toast = Some((format!("Gagal mulai live: {safe}"), Instant::now()));
+            }
+        }
+    }
+
+    fn refresh_chat_auth_status(&mut self) {
+        let auth = load_chat_auth_status();
+        // Prefer native Google OAuth session for YouTube Live Chat.
+        if self.live_ui.yt_oauth_logged_in {
+            self.live_ui.yt_logged_in = true;
+            self.live_ui.yt_account_label = if !self.live_ui.yt_oauth_channel_title.trim().is_empty() {
+                self.live_ui.yt_oauth_channel_title.clone()
+            } else if !auth.yt_label.trim().is_empty() {
+                auth.yt_label
+            } else {
+                "YouTube".to_string()
+            };
+        } else {
+            self.live_ui.yt_logged_in = auth.yt_logged_in;
+            self.live_ui.yt_account_label = auth.yt_label;
+        }
+        // Prefer native Streamlabs TikTok session for TikTok Live Chat.
+        if let Some(acc) = &self.live_ui.tt_slabs_account {
+            self.live_ui.tt_logged_in = true;
+            let uname = acc.username.trim().trim_start_matches('@');
+            self.live_ui.tt_account_label = if uname.is_empty() {
+                "TikTok".to_string()
+            } else {
+                format!("@{uname}")
+            };
+        } else if !self.live_ui.tt_slabs_token.trim().is_empty() {
+            self.live_ui.tt_logged_in = true;
+            self.live_ui.tt_account_label = if !auth.tt_label.trim().is_empty() {
+                auth.tt_label
+            } else {
+                "TikTok".to_string()
+            };
+        } else {
+            self.live_ui.tt_logged_in = auth.tt_logged_in;
+            self.live_ui.tt_account_label = auth.tt_label;
+        }
+    }
+
+    fn start_chat_login(&mut self, platform: StreamPlatform) {
+        self.live_ui.chat_error = None;
+        match platform {
+            StreamPlatform::YouTube => {
+                // Reuse the official native Google OAuth 2.0 login (works on fresh PCs).
+                self.trigger_yt_oauth_login();
+                self.live_ui.chat_status_text =
+                    "Menunggu login Google di browser...".to_string();
+            }
+            StreamPlatform::TikTok => {
+                // Reuse the native Streamlabs TikTok PKCE OAuth login (works on fresh PCs).
+                self.trigger_tt_slabs_load_web();
+                self.live_ui.chat_status_text =
+                    "Menunggu login TikTok di browser...".to_string();
+            }
+            StreamPlatform::Custom => {}
+        }
+    }
+
+    fn logout_chat(&mut self, platform: StreamPlatform) {
+        let _ = logout_chat_platform(platform);
+        match platform {
+            StreamPlatform::YouTube => {
+                self.trigger_yt_oauth_logout();
+            }
+            StreamPlatform::TikTok => {
+                self.cancel_tt_slabs_oauth();
+                self.live_ui.tt_slabs_token.clear();
+                self.live_ui.tt_slabs_account = None;
+                self.live_ui.tt_slabs_status.clear();
+                self.live_ui.tt_slabs_error = None;
+                self.save_tt_slabs_state();
+            }
+            StreamPlatform::Custom => {}
+        }
+        self.refresh_chat_auth_status();
+        if let Some(old) = self.chat_bridge.take() {
+            old.stop();
+        }
+        if let Some(l) = &self.chat_listener {
+            let port = l.port();
+            self.start_chat_bridge_if_configured(port);
+        }
+        self.toast = Some(("Akun live chat berhasil logout.".into(), Instant::now()));
+    }
+
+    fn stop_yt_chat_poller(&mut self) {
+        if let Some(flag) = self.yt_chat_stop.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.yt_chat_status.lock().clear();
+    }
+
+    fn start_chat_bridge_if_configured(&mut self, port: u16) {
+        self.stop_yt_chat_poller();
+        if let Some(old) = self.chat_bridge.take() {
+            old.stop();
+        }
+        self.refresh_chat_auth_status();
+        let auth = load_chat_auth_status();
+
+        // Start pure-Rust YouTube Live Chat poller via official YouTube Data API v3 when logged into Google OAuth.
+        let use_native_yt = self.live_ui.yt_oauth_logged_in;
+        if use_native_yt {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.yt_chat_stop = Some(Arc::clone(&stop));
+            let _ = spawn_live_chat_poller(
+                Arc::clone(&self.chat_buffer),
+                Arc::clone(&self.yt_chat_status),
+                stop,
+            );
+        }
+
+        // Resolve TikTok chat target: prefer verified Streamlabs @username.
+        let tt_target = if let Some(acc) = &self.live_ui.tt_slabs_account {
+            let uname = acc.username.trim().trim_start_matches('@');
+            if !uname.is_empty() && !uname.eq_ignore_ascii_case("unknown") {
+                format!("@{uname}")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+
+        // If Streamlabs token exists but username isn't resolved yet, fetch it now so
+        // AccountInfo handler will immediately attach the TikTok chat bridge.
+        if tt_target.is_empty() && !self.live_ui.tt_slabs_token.trim().is_empty() {
+            tracing::info!("TikTok chat bridge menunggu verifikasi username Streamlabs...");
+            let tok = self.live_ui.tt_slabs_token.trim().to_string();
+            let tx = self.tt_slabs_tx.clone();
+            std::thread::spawn(move || {
+                let res = fetch_account_info(&tok).map_err(|e| e.to_string());
+                let _ = tx.send(TtSlabsMsg::AccountInfo(res));
+            });
+        }
+
+        let use_legacy_yt = !use_native_yt && auth.yt_logged_in;
+        let use_legacy_tt = tt_target.is_empty() && auth.tt_logged_in;
+
+        if tt_target.is_empty() && !use_legacy_yt && !use_legacy_tt {
+            if !use_native_yt {
+                self.live_ui.chat_status_text.clear();
+            }
+            return;
+        }
+
+        tracing::info!("Memulai live chat bridge (port={port}, yt={use_legacy_yt}, tt='{tt_target}')");
+
+        let res = if !tt_target.is_empty() {
+            let yt_arg = if use_legacy_yt {
+                auth.yt_label
+            } else {
+                String::new()
+            };
+            ManagedChatBridge::start(port, &yt_arg, &tt_target)
+        } else {
+            ManagedChatBridge::start_auto(port, use_legacy_yt, use_legacy_tt)
+        };
+
+        match res {
+            Ok(b) => {
+                self.live_ui.chat_status_text = b.status_text();
+                self.chat_bridge = Some(b);
+                self.live_ui.chat_error = None;
+            }
+            Err(e) => {
+                self.live_ui.chat_error = Some(e.to_string());
+                if !use_native_yt {
+                    self.live_ui.chat_status_text.clear();
+                }
+            }
+        }
+    }
+
+    fn toggle_chat_listener(&mut self) {
+        self.stop_yt_chat_poller();
+        if let Some(bridge) = self.chat_bridge.take() {
+            bridge.stop();
+        }
+        if let Some(listener) = self.chat_listener.take() {
+            listener.stop();
+            self.live_ui.chat_listener_active = false;
+            self.live_ui.chat_status_text.clear();
+            self.toast = Some(("Live chat dihentikan.".into(), Instant::now()));
+            return;
+        }
+        match LiveChatListener::start(DEFAULT_CHAT_PORT, Arc::clone(&self.chat_buffer)) {
+            Ok(l) => {
+                let port = l.port();
+                self.chat_listener = Some(l);
+                self.live_ui.chat_listener_active = true;
+                self.live_ui.chat_error = None;
+                self.start_chat_bridge_if_configured(port);
+                let msg = if self.chat_bridge.is_some() || self.yt_chat_stop.is_some() {
+                    "Live chat dimulai (YouTube / TikTok).".to_string()
+                } else {
+                    format!("Chat listener aktif di 127.0.0.1:{port}")
+                };
+                self.toast = Some((msg, Instant::now()));
+            }
+            Err(e) => {
+                self.live_ui.chat_error = Some(e.to_string());
+                self.live_ui.chat_listener_active = false;
+            }
+        }
+    }
+
+    fn open_live_chat_url(&mut self, raw_url: &str) {
+        match validate_chat_url(raw_url) {
+            Ok(url) => {
+                self.live_ui.chat_error = None;
+                open_url_in_default_browser(&url);
+                self.toast = Some(("Dibuka di browser.".into(), Instant::now()));
+            }
+            Err(e) => {
+                self.live_ui.chat_error = Some(e.to_string());
+            }
         }
     }
 
@@ -929,7 +1687,11 @@ impl ScreenXApp {
                         .or_else(|| self.active_udid.clone())
                         .or_else(|| self.devices.first().map(|d| d.id.clone()));
 
-                    if was_streaming_usb
+                    let err_low = err.to_ascii_lowercase();
+                    let is_transient_usb = err_low.contains("-116")
+                        || err_low.contains("timeout")
+                        || err_low.contains("bulk_write");
+                    if (was_streaming_usb || is_transient_usb)
                         && self.auto_connect_usb
                         && self.auto_reconnect_attempts < 3
                         && let Some(udid) = udid_opt
@@ -937,6 +1699,12 @@ impl ScreenXApp {
                         let dev_name = self
                             .connected_name
                             .clone()
+                            .or_else(|| {
+                                self.devices
+                                    .iter()
+                                    .find(|d| crate::usb_dock::udids_match(&d.id, &udid))
+                                    .map(|d| d.name.clone())
+                            })
                             .unwrap_or_else(|| "iPhone".to_string());
                         self.auto_reconnect_attempts =
                             self.auto_reconnect_attempts.saturating_add(1);
@@ -957,7 +1725,11 @@ impl ScreenXApp {
                         if let Some(udid) = udid_opt {
                             self.blocked_auto_udid = Some(udid);
                         }
-                        let short = sanitize_toast_message(&err);
+                        let short = if is_transient_usb {
+                            "Kabel USB perlu dicabut dan dicolok ulang.".to_string()
+                        } else {
+                            sanitize_toast_message(&err)
+                        };
                         self.status_line = short.clone();
                         self.toast = Some((short, Instant::now()));
                     }
@@ -1610,6 +2382,39 @@ impl ScreenXApp {
                         Stroke::new(1.0, palette.border_strong),
                     );
 
+                    let chat_active = self.live_ui.chat_panel_open;
+                    let chat_fill = if chat_active {
+                        palette.accent
+                    } else {
+                        palette.control_bg
+                    };
+                    let chat_fg = if chat_active {
+                        Color32::WHITE
+                    } else {
+                        palette.text_secondary
+                    };
+                    if ui
+                        .add_sized(
+                            Vec2::new(52.0, 26.0),
+                            egui::Button::new(semibold("Chat", tokens::text::CAPTION, chat_fg))
+                                .fill(chat_fill)
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if chat_active {
+                                        palette.accent
+                                    } else {
+                                        palette.border
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Buka / Tutup panel Live Chat")
+                        .clicked()
+                    {
+                        self.live_ui.chat_panel_open = !self.live_ui.chat_panel_open;
+                    }
+
                     let t = self.settings.language.strings();
                     if icon_tile_button(
                         ui,
@@ -2156,6 +2961,42 @@ impl ScreenXApp {
                     .clicked()
                     {
                         self.disconnect_session();
+                    }
+
+                    // Live Chat panel toggle
+                    let chat_on = self.live_ui.chat_panel_open;
+                    if ui
+                        .add_sized(
+                            Vec2::new(52.0, 26.0),
+                            egui::Button::new(semibold(
+                                "Chat",
+                                tokens::text::CAPTION,
+                                if chat_on {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(203, 213, 225)
+                                },
+                            ))
+                            .fill(if chat_on {
+                                Color32::from_rgb(37, 140, 255)
+                            } else {
+                                Color32::from_rgba_unmultiplied(30, 41, 59, 180)
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if chat_on {
+                                    Color32::from_rgb(37, 140, 255)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(148, 163, 184, 70)
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Buka / Tutup panel Live Chat")
+                        .clicked()
+                    {
+                        self.live_ui.chat_panel_open = !self.live_ui.chat_panel_open;
                     }
 
                     // Settings (with subtle green dot if VCam is running)
@@ -2798,6 +3639,28 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut pick_recording_dir = false;
                 let mut reset_recording_dir = false;
                 let mut toggle_vcam = false;
+                let mut toggle_live_stream = false;
+                let mut toggle_chat_listener = false;
+                let mut toggle_chat_panel = false;
+                let mut clear_chat = false;
+                let mut open_live_chat: Option<String> = None;
+                let mut chat_login: Option<StreamPlatform> = None;
+                let mut chat_logout: Option<StreamPlatform> = None;
+                let mut tt_slabs_load_pc = false;
+                let mut tt_slabs_load_web = false;
+                let mut tt_slabs_cancel_web = false;
+                let mut tt_slabs_verify = false;
+                let mut tt_slabs_search_games = false;
+                let mut yt_oauth_login = false;
+                let mut yt_oauth_cancel = false;
+                let mut yt_oauth_logout = false;
+                let mut yt_oauth_fetch_key = false;
+
+                self.poll_tt_slabs_msgs();
+                self.poll_yt_oauth_msgs();
+                if self.live_ui.tt_slabs_busy || self.live_ui.yt_oauth_waiting {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
 
                 // 1. Full-width top bar FIRST so right inspector docks cleanly BELOW it (zero overlap!)
                 if in_focus_stage {
@@ -2857,11 +3720,164 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                         });
                 }
 
-                // 2. Right Settings / OCR Inspector docked cleanly below the top bar
+                // 2. Rightmost dedicated Live Chat panel (sits to the RIGHT of Settings!)
                 let mut inspector_reserved_w = 0.0_f32;
+                if self.live_ui.chat_panel_open {
+                    // Poll active login browser window and refresh saved account state when finished
+                    if let Some((plat, child)) = self.chat_login_child.as_mut() {
+                        match child.try_wait() {
+                            Ok(Some(_)) => {
+                                let finished_plat = *plat;
+                                self.chat_login_child = None;
+                                self.live_ui.login_busy = None;
+                                self.refresh_chat_auth_status();
+                                let ok = match finished_plat {
+                                    StreamPlatform::YouTube => self.live_ui.yt_logged_in,
+                                    StreamPlatform::TikTok => self.live_ui.tt_logged_in,
+                                    StreamPlatform::Custom => false,
+                                };
+                                if ok {
+                                    self.live_ui.chat_status_text = "Login berhasil. Siap Start Chat.".to_string();
+                                } else {
+                                    self.live_ui.chat_status_text.clear();
+                                }
+                            }
+                            Ok(None) => {
+                                ui.ctx().request_repaint_after(Duration::from_millis(600));
+                            }
+                            Err(_) => {
+                                self.chat_login_child = None;
+                                self.live_ui.login_busy = None;
+                            }
+                        }
+                    }
+                    self.live_ui.chat_listener_active = self.chat_listener.is_some();
+                    {
+                        let yt_st = self.yt_chat_status.lock().clone();
+                        let py_st = self
+                            .chat_bridge
+                            .as_ref()
+                            .map(|b| b.status_text())
+                            .unwrap_or_default();
+                        let combined = match (yt_st.is_empty(), py_st.is_empty()) {
+                            (true, true) => String::new(),
+                            (false, true) => yt_st,
+                            (true, false) => py_st,
+                            (false, false) => format!("{yt_st} | {py_st}"),
+                        };
+                        if !combined.is_empty() {
+                            self.live_ui.chat_status_text = combined;
+                        }
+                    }
+                    if self.chat_listener.is_some()
+                        || self.chat_bridge.is_some()
+                        || self.yt_chat_stop.is_some()
+                    {
+                        ui.ctx().request_repaint_after(Duration::from_millis(120));
+                    }
+                    {
+                        let buf = self.chat_buffer.lock();
+                        self.live_ui.chat_messages = buf
+                            .iter()
+                            .map(|m| (m.platform, m.author.clone(), m.text.clone()))
+                            .collect();
+                    }
+                    let avail_w = ui.available_width();
+                    let avail_h = ui.available_height();
+                    let is_portrait_layout =
+                        avail_w < 640.0 || (avail_h > avail_w * 1.15 && avail_w < 820.0);
+                    let mut run_chat_panel = |ui: &mut egui::Ui, max_w: f32| {
+                        ui.set_max_width(max_w);
+                        ui.shrink_clip_rect(ui.max_rect());
+                        let mut chat_acts = SettingsActions::default();
+                        draw_live_chat_panel(ui, &palette, &mut self.live_ui, &mut chat_acts);
+                        if chat_acts.toggle_chat_listener {
+                            toggle_chat_listener = true;
+                        }
+                        if chat_acts.toggle_chat_panel {
+                            toggle_chat_panel = true;
+                        }
+                        if chat_acts.clear_chat {
+                            clear_chat = true;
+                        }
+                        if chat_acts.open_live_chat.is_some() {
+                            open_live_chat = chat_acts.open_live_chat;
+                        }
+                        if chat_acts.chat_login.is_some() {
+                            chat_login = chat_acts.chat_login;
+                        }
+                        if chat_acts.chat_logout.is_some() {
+                            chat_logout = chat_acts.chat_logout;
+                        }
+                    };
+                    if is_portrait_layout {
+                        let chat_h = (avail_h * 0.34).clamp(210.0, 320.0);
+                        let pad = tokens::space::MD;
+                        let chat_max = (avail_w - pad * 2.0 - 2.0).max(160.0);
+                        egui::Panel::bottom("screenx-live-chat-bottom")
+                            .resizable(false)
+                            .exact_size(chat_h)
+                            .frame(
+                                Frame::new()
+                                    .fill(palette.surface_bg)
+                                    .stroke(Stroke::NONE)
+                                    .inner_margin(Margin::same(pad as i8)),
+                            )
+                            .show(ui, |ui| {
+                                let r = ui.max_rect();
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(r.left() - pad, r.top() - pad),
+                                        Pos2::new(r.right() + pad, r.top() - pad),
+                                    ],
+                                    Stroke::new(1.0, palette.border),
+                                );
+                                run_chat_panel(ui, chat_max);
+                            });
+                    } else {
+                        let target_chat_w: f32 = if avail_w >= 1080.0 {
+                            300.0
+                        } else if avail_w >= 840.0 {
+                            260.0
+                        } else {
+                            220.0
+                        };
+                        let chat_w = target_chat_w.min((avail_w - 260.0).max(200.0));
+                        inspector_reserved_w += chat_w;
+                        let chat_max = (chat_w - tokens::space::LG * 2.0 - 2.0).max(150.0);
+                        egui::Panel::right("screenx-live-chat")
+                            .resizable(false)
+                            .exact_size(chat_w)
+                            .frame(
+                                Frame::new()
+                                    .fill(palette.surface_bg)
+                                    .stroke(Stroke::NONE)
+                                    .inner_margin(Margin::same(tokens::space::LG as i8)),
+                            )
+                            .show(ui, |ui| {
+                                let r = ui.max_rect();
+                                ui.painter().line_segment(
+                                    [
+                                        Pos2::new(
+                                            r.left() - tokens::space::LG,
+                                            r.top() - tokens::space::LG,
+                                        ),
+                                        Pos2::new(
+                                            r.left() - tokens::space::LG,
+                                            r.bottom() + tokens::space::LG,
+                                        ),
+                                    ],
+                                    Stroke::new(1.0, palette.border),
+                                );
+                                run_chat_panel(ui, chat_max);
+                            });
+                    }
+                }
+
+                // 3. Right Settings / OCR Inspector docked cleanly left of Live Chat
                 if self.drawer != ActiveDrawer::None {
                     let insp_w = tokens::layout::INSPECTOR_W.min((ui.available_width() - 40.0).max(160.0));
-                    inspector_reserved_w = insp_w;
+                    inspector_reserved_w += insp_w;
                     let content_max = (insp_w - tokens::space::MD * 2.0 - 2.0).max(120.0);
                     let rp = egui::Panel::right("screenx-inspector")
                         .resizable(false)
@@ -2910,11 +3926,29 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     update_state: &self.update_state,
                                     show_close: true,
                                 };
+                                if let Some(s) = &self.live_streamer {
+                                    s.set_rotation(self.settings.rotation);
+                                    self.live_ui.status = s.status();
+                                    self.live_ui.elapsed_secs = s.elapsed().as_secs();
+                                    self.live_ui.active_encoder = s.encoder_name().to_string();
+                                    self.live_ui.active_target_count = s.active_target_count();
+                                    self.live_ui.active_warning = s.last_warning();
+                                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                                }
+                                self.live_ui.chat_listener_active = self.chat_listener.is_some();
+                                {
+                                    let buf = self.chat_buffer.lock();
+                                    self.live_ui.chat_messages = buf
+                                        .iter()
+                                        .map(|m| (m.platform, m.author.clone(), m.text.clone()))
+                                        .collect();
+                                }
                                 let acts = draw_display_drawer(
                                     ui,
                                     &palette,
                                     &mut self.settings,
                                     &mut self.settings_accordion,
+                                    &mut self.live_ui,
                                     &dctx,
                                 );
                                 if acts.effects_dirty {
@@ -2936,6 +3970,24 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 pick_recording_dir = acts.pick_recording_dir;
                                 reset_recording_dir = acts.reset_recording_dir;
                                 toggle_vcam = acts.toggle_vcam;
+                                toggle_live_stream = acts.toggle_live_stream;
+                                toggle_chat_listener |= acts.toggle_chat_listener;
+                                if acts.toggle_chat_panel {
+                                    toggle_chat_panel = true;
+                                }
+                                clear_chat |= acts.clear_chat;
+                                if acts.open_live_chat.is_some() {
+                                    open_live_chat = acts.open_live_chat;
+                                }
+                                tt_slabs_load_pc = acts.tt_slabs_load_pc;
+                                tt_slabs_load_web = acts.tt_slabs_load_web;
+                                tt_slabs_cancel_web = acts.tt_slabs_cancel_web;
+                                tt_slabs_verify = acts.tt_slabs_verify;
+                                tt_slabs_search_games = acts.tt_slabs_search_games;
+                                yt_oauth_login = acts.yt_oauth_login;
+                                yt_oauth_cancel = acts.yt_oauth_cancel;
+                                yt_oauth_logout = acts.yt_oauth_logout;
+                                yt_oauth_fetch_key = acts.yt_oauth_fetch_key;
                                 run_ocr = acts.run_ocr;
                                 close_drawer = acts.close;
                             }
@@ -3037,6 +4089,55 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 }
                 if toggle_vcam {
                     self.toggle_vcam();
+                }
+                if toggle_live_stream {
+                    self.toggle_live_stream();
+                }
+                if toggle_chat_listener {
+                    self.toggle_chat_listener();
+                }
+                if toggle_chat_panel {
+                    self.live_ui.chat_panel_open = !self.live_ui.chat_panel_open;
+                }
+                if clear_chat {
+                    self.chat_buffer.lock().clear();
+                    self.live_ui.chat_messages.clear();
+                }
+                if let Some(chat_url) = open_live_chat {
+                    self.open_live_chat_url(&chat_url);
+                }
+                if let Some(plat) = chat_login {
+                    self.start_chat_login(plat);
+                }
+                if let Some(plat) = chat_logout {
+                    self.logout_chat(plat);
+                }
+                if tt_slabs_load_pc {
+                    self.trigger_tt_slabs_load_pc();
+                }
+                if tt_slabs_load_web {
+                    self.trigger_tt_slabs_load_web();
+                }
+                if tt_slabs_cancel_web {
+                    self.cancel_tt_slabs_oauth();
+                }
+                if tt_slabs_verify {
+                    self.trigger_tt_slabs_verify();
+                }
+                if tt_slabs_search_games {
+                    self.trigger_tt_slabs_search_games();
+                }
+                if yt_oauth_login {
+                    self.trigger_yt_oauth_login();
+                }
+                if yt_oauth_cancel {
+                    self.cancel_yt_oauth();
+                }
+                if yt_oauth_logout {
+                    self.trigger_yt_oauth_logout();
+                }
+                if yt_oauth_fetch_key {
+                    self.trigger_yt_oauth_fetch_key();
                 }
                 if run_ocr {
                     self.trigger_ocr();
@@ -3593,11 +4694,13 @@ mod tests {
                                         update_state: &upd_state,
                                         show_close: true,
                                     };
+                                    let mut test_live_ui = LiveStreamUiState::default();
                                     let _ = draw_display_drawer(
                                         ui,
                                         &palette,
                                         &mut settings,
                                         &mut accordion,
+                                        &mut test_live_ui,
                                         &dctx,
                                     );
                                 });

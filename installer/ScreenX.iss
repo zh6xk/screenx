@@ -2,7 +2,7 @@
 ; Build via: .\scripts\build-installer.ps1  (or: ISCC.exe installer\ScreenX.iss)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.0.19"
+  #define MyAppVersion "0.0.20"
 #endif
 
 #ifndef BinDir
@@ -94,6 +94,8 @@ Source: "..\third_party\ffmpeg-cli\FFMPEG-CLI-LICENSE.txt"; DestDir: "{app}\bin"
 Source: "..\third_party\ffmpeg-cli\FFMPEG-CLI-README.txt"; DestDir: "{app}\bin"; Flags: ignoreversion
 ; Optional pure-Rust DirectShow Virtual Camera & Virtual Audio filter (OBS / Discord)
 Source: "{#BinDir}\screenx_vcam.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+; Unified live chat bridge script (YouTube fallback + TikTok zero-extension headless capture)
+Source: "..\scripts\live-chat-bridge.py"; DestDir: "{app}\scripts"; Flags: ignoreversion
 ; App icon, license, and documentation
 Source: "..\assets\screenx.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion

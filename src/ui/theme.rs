@@ -1130,18 +1130,16 @@ pub fn accordion_section_card(
                 Pos2::new(hdr_rect.left() + 12.0, hdr_rect.top()),
                 Pos2::new(hdr_rect.right() - 20.0, hdr_rect.bottom()),
             );
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(label_rect)
-                    .layout(Layout::left_to_right(Align::Center)),
-                |ui| {
-                    ui.set_max_width(label_rect.width().max(20.0));
-                    ui.add(
-                        egui::Label::new(semibold(title, tokens::text::CAPTION, text_col))
-                            .truncate(),
-                    );
-                },
+            let title_font = egui::FontId::new(tokens::text::CAPTION, egui::FontFamily::Proportional);
+            let title_galley = ui.painter().layout(
+                title.to_string(),
+                title_font,
+                text_col,
+                label_rect.width().max(20.0),
             );
+            let text_y = label_rect.center().y - title_galley.size().y * 0.5;
+            ui.painter()
+                .galley(Pos2::new(label_rect.left(), text_y), title_galley, text_col);
 
             // Crisp geometric vector chevron (right when collapsed, down when expanded)
             let c = Pos2::new(hdr_rect.right() - 8.0, hdr_rect.center().y);

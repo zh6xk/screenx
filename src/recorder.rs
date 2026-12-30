@@ -1462,7 +1462,7 @@ fn unique_recording_path(rec_dir: &Path) -> PathBuf {
     rec_dir.join(format!("{base}_{nanos}.mp4"))
 }
 
-fn resolve_ffmpeg_exe() -> Result<PathBuf> {
+pub(crate) fn resolve_ffmpeg_exe() -> Result<PathBuf> {
     static CACHED: OnceLock<PathBuf> = OnceLock::new();
     if let Some(p) = CACHED.get()
         && p.is_file()
@@ -1570,7 +1570,7 @@ fn find_ffmpeg_binary() -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResolvedEncoder {
+pub(crate) enum ResolvedEncoder {
     Nvenc,
     Qsv,
     Amf,
@@ -1578,7 +1578,7 @@ enum ResolvedEncoder {
 }
 
 impl ResolvedEncoder {
-    fn ffmpeg_name(self) -> &'static str {
+    pub(crate) fn ffmpeg_name(self) -> &'static str {
         match self {
             Self::Nvenc => "h264_nvenc",
             Self::Qsv => "h264_qsv",
@@ -1745,7 +1745,7 @@ fn probe_hw_encoder(ffmpeg_exe: &Path, encoder: ResolvedEncoder) -> bool {
     success
 }
 
-fn resolve_encoder(
+pub(crate) fn resolve_encoder(
     ffmpeg_exe: &Path,
     mode: RecordEncoderMode,
     out_w: usize,
@@ -2081,7 +2081,7 @@ fn push_raw_mic_to_ring_i16(
     }
 }
 
-fn compute_even_record_dims(w: usize, h: usize, max_long_edge: usize) -> (usize, usize) {
+pub(crate) fn compute_even_record_dims(w: usize, h: usize, max_long_edge: usize) -> (usize, usize) {
     let w = w.max(64) as f32;
     let h = h.max(64) as f32;
     let long = w.max(h);
@@ -2101,7 +2101,7 @@ fn compute_even_record_dims(w: usize, h: usize, max_long_edge: usize) -> (usize,
     (ow, oh)
 }
 
-fn fill_i420_bg(dst: &mut [u8], out_w: usize, out_h: usize, full_range: bool) {
+pub(crate) fn fill_i420_bg(dst: &mut [u8], out_w: usize, out_h: usize, full_range: bool) {
     let y_len = out_w * out_h;
     if dst.len() < y_len + (y_len / 2) {
         return;
@@ -2231,7 +2231,7 @@ fn blit_u8_plane(
 
 /// Blits any zero-copy `YuvVideoFrame` (`I444`/`I422`/`I420`/`Nv12`, `AvFrame` or `Packed`) directly
 /// into an even-sized `yuv420p` canvas with zero RGBA conversion and zero heap allocation on 1:1 paths!
-fn blit_yuv_to_i420_canvas(
+pub(crate) fn blit_yuv_to_i420_canvas(
     frame: &YuvVideoFrame,
     rot: Rotation,
     out_w: usize,
@@ -2491,7 +2491,7 @@ fn blit_frame_to_rgba_canvas(
     current_box
 }
 
-fn rotation_to_u8(r: Rotation) -> u8 {
+pub(crate) fn rotation_to_u8(r: Rotation) -> u8 {
     match r {
         Rotation::Deg0 => 0,
         Rotation::Deg90 => 1,
@@ -2500,7 +2500,7 @@ fn rotation_to_u8(r: Rotation) -> u8 {
     }
 }
 
-fn u8_to_rotation(v: u8) -> Rotation {
+pub(crate) fn u8_to_rotation(v: u8) -> Rotation {
     match v {
         1 => Rotation::Deg90,
         2 => Rotation::Deg180,

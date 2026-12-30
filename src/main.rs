@@ -15,6 +15,8 @@ mod playfair_tables;
 mod recorder;
 mod render_engine;
 mod state;
+mod streamer;
+mod streamlabs_tiktok;
 mod ui;
 mod updater;
 mod usb_aoa;
@@ -23,6 +25,7 @@ mod usb_driver;
 mod vcam;
 mod video;
 mod window_fx;
+mod youtube_oauth;
 
 use std::sync::Arc;
 
@@ -144,7 +147,7 @@ fn main() -> anyhow::Result<()> {
         d3d11_ui_host::run_native_d3d11(
             d3d11_ui_host::HostConfig {
                 title,
-                initial_size: egui::Vec2::new(780.0, 560.0),
+                initial_size: egui::Vec2::new(1040.0, 620.0),
                 min_size: egui::Vec2::new(160.0, 140.0),
                 enable_tray: !is_secondary,
             },

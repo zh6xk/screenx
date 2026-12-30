@@ -1365,13 +1365,13 @@ mod tests {
         let yt = parse_chat_json_line(r#"{"platform":"youtube","username":"budi","text":"halo bang"}"#)
             .unwrap();
         assert_eq!(yt.platform, StreamPlatform::YouTube);
-        assert_eq!(yt.author, "@budi");
+        assert_eq!(yt.author, "budi");
         assert_eq!(yt.text, "halo bang");
 
         let tt = parse_chat_json_line(r#"{"platform":"tiktok","author":"@sari","text":"mantap"}"#)
             .unwrap();
         assert_eq!(tt.platform, StreamPlatform::TikTok);
-        assert_eq!(tt.author, "@sari");
+        assert_eq!(tt.author, "sari");
         assert_eq!(tt.text, "mantap");
 
         assert!(parse_chat_json_line(r#"{"platform":"tiktok","username":"a","text":"   "}"#).is_none());

@@ -30,9 +30,8 @@ VersionInfoProductName={#MyAppName}
 VersionInfoProductVersion={#MyAppVersion}
 VersionInfoDescription=ScreenX Setup - iOS, iPadOS & Android USB Screen Mirroring
 
-; Install location: resolves to {localappdata}\Programs\ScreenX for per-user installs,
-; or {commonpf}\ScreenX when the user selects all-users install in the privileges dialog.
-DefaultDirName={autopf}\{#MyAppName}
+; Install location: always install system-wide under Program Files ({commonpf}\ScreenX).
+DefaultDirName={commonpf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
@@ -45,9 +44,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 
-; No forced UAC prompt by default, with optional dialog override for all-users install
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; Require administrator privileges so ScreenX always installs into Program Files
+PrivilegesRequired=admin
 
 ; High-ratio solid LZMA2 compression & modern Windows 10/11 wizard
 Compression=lzma2/ultra64

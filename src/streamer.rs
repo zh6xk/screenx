@@ -1253,7 +1253,7 @@ impl LiveStreamer {
         *self.status.lock() = StreamStatus::Offline;
 
         let child = self.child.lock().take();
-        let workers: Vec<JoinHandle<()>> = self.workers.drain(..).collect();
+        let workers: Vec<JoinHandle<()>> = std::mem::take(&mut self.workers);
         let v_sent = Arc::clone(&self.video_frames_sent);
         let a_sent = Arc::clone(&self.audio_chunks_sent);
 

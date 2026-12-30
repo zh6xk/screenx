@@ -504,7 +504,7 @@ pub fn draw_live_chat_panel(
                         ui.spacing_mut().item_spacing.x = tokens::space::XS;
                         paint_platform_logo(ui, *plat);
                         ui.label(semibold(
-                            &format!("{author}:"),
+                            format!("{author}:"),
                             tokens::text::BODY,
                             palette.text_primary,
                         ));
@@ -2048,7 +2048,7 @@ pub fn draw_display_drawer(
                                 .add_enabled(
                                     !is_live,
                                     egui::Button::new(semibold(
-                                        &format!("{fps} fps"),
+                                        format!("{fps} fps"),
                                         tokens::text::CAPTION,
                                         if active {
                                             Color32::WHITE

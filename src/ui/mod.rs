@@ -120,6 +120,7 @@ pub struct ScreenXApp {
     chat_bridge: Option<ManagedChatBridge>,
     yt_chat_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     yt_chat_status: Arc<parking_lot::Mutex<String>>,
+    yt_broadcast_active_api: bool,
     chat_login_child: Option<(StreamPlatform, std::process::Child)>,
     tt_slabs_tx: crossbeam_channel::Sender<TtSlabsMsg>,
     tt_slabs_rx: crossbeam_channel::Receiver<TtSlabsMsg>,
@@ -240,6 +241,18 @@ impl ScreenXApp {
         init_live_ui.yt_oauth_client_secret = saved_yt_oauth.client_secret.clone();
         init_live_ui.yt_oauth_logged_in = saved_yt_oauth.is_logged_in();
         init_live_ui.yt_oauth_channel_title = saved_yt_oauth.channel_title;
+        init_live_ui.yt_auto_broadcast = saved_yt_oauth.auto_broadcast_api;
+        if !saved_yt_oauth.cached_stream_key.trim().is_empty()
+            && let Some(t) = init_live_ui
+                .targets
+                .iter_mut()
+                .find(|t| t.platform == StreamPlatform::YouTube)
+        {
+            if !saved_yt_oauth.cached_rtmp_url.trim().is_empty() {
+                t.server_url = saved_yt_oauth.cached_rtmp_url.trim().to_string();
+            }
+            t.stream_key = saved_yt_oauth.cached_stream_key.trim().to_string();
+        }
         if !init_live_ui.tt_slabs_token.trim().is_empty() {
             let tok = init_live_ui.tt_slabs_token.trim().to_string();
             let tx = tt_slabs_tx.clone();
@@ -248,7 +261,8 @@ impl ScreenXApp {
                 let _ = tx.send(TtSlabsMsg::AccountInfo(res));
             });
         }
-        if init_live_ui.yt_oauth_logged_in {
+        // Only spend 1 YouTube API unit on startup if no cached stream key is saved yet.
+        if init_live_ui.yt_oauth_logged_in && saved_yt_oauth.cached_stream_key.trim().is_empty() {
             let tx = yt_oauth_tx.clone();
             std::thread::spawn(move || {
                 let res = fetch_stream_ingestion().map_err(|e| e.to_string());
@@ -295,6 +309,7 @@ impl ScreenXApp {
             chat_bridge: None,
             yt_chat_stop: None,
             yt_chat_status: Arc::new(parking_lot::Mutex::new(String::new())),
+            yt_broadcast_active_api: false,
             chat_login_child: None,
             tt_slabs_tx,
             tt_slabs_rx,
@@ -467,7 +482,7 @@ impl ScreenXApp {
                     self.live_ui.yt_oauth_error = None;
                     self.live_ui.yt_oauth_status.clear();
                     self.refresh_chat_auth_status();
-                    self.toast = Some(("Login Google berhasil. Mengambil Stream Key...".into(), Instant::now()));
+                    self.toast = Some(("Google sign-in successful. Fetching Stream Key...".into(), Instant::now()));
                     self.trigger_yt_oauth_fetch_key();
                 }
                 YtOAuthMsg::LoginDone(Err(e)) => {
@@ -490,7 +505,7 @@ impl ScreenXApp {
                         t.stream_key = key;
                     }
                     self.live_ui.yt_oauth_error = None;
-                    self.toast = Some(("URL & Stream Key YouTube terisi otomatis.".into(), Instant::now()));
+                    self.toast = Some(("YouTube URL & Stream Key filled automatically.".into(), Instant::now()));
                 }
                 YtOAuthMsg::StreamKeyReady(Err(e)) => {
                     self.live_ui.yt_oauth_error = Some(e);
@@ -498,7 +513,7 @@ impl ScreenXApp {
                 YtOAuthMsg::BroadcastReady(Ok(vid)) => {
                     self.live_ui.yt_oauth_error = None;
                     self.toast = Some((
-                        format!("YouTube Live aktif: youtube.com/watch?v={vid}"),
+                        format!("YouTube Live active: youtube.com/watch?v={vid}"),
                         Instant::now(),
                     ));
                 }
@@ -507,7 +522,7 @@ impl ScreenXApp {
                 }
                 YtOAuthMsg::StopDone(Ok(n)) => {
                     if n > 0 {
-                        self.toast = Some((format!("YouTube Live ditutup otomatis ({n} siaran)."), Instant::now()));
+                        self.toast = Some((format!("YouTube Live ended automatically ({n})."), Instant::now()));
                     }
                 }
                 YtOAuthMsg::StopDone(Err(e)) => {
@@ -524,14 +539,14 @@ impl ScreenXApp {
         cfg.client_secret = self.live_ui.yt_oauth_client_secret.trim().to_string();
         save_yt_oauth_config(&cfg);
         if cfg.effective_client_id().is_empty() {
-            self.live_ui.yt_oauth_error = Some("Isi Google OAuth Client ID dulu.".to_string());
+            self.live_ui.yt_oauth_error = Some("Enter Google OAuth Client ID first.".to_string());
             return;
         }
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.yt_oauth_cancel = Some(Arc::clone(&cancel));
         self.live_ui.yt_oauth_waiting = true;
         self.live_ui.yt_oauth_error = None;
-        self.live_ui.yt_oauth_status = "Menunggu login Google di browser...".to_string();
+        self.live_ui.yt_oauth_status = "Waiting for Google sign-in in browser...".to_string();
         let tx = self.yt_oauth_tx.clone();
         std::thread::spawn(move || {
             let res = run_google_oauth_flow(cfg, Duration::from_secs(300), cancel)
@@ -579,7 +594,7 @@ impl ScreenXApp {
                     self.live_ui.tt_slabs_oauth_waiting = false;
                     self.live_ui.tt_slabs_token = tok;
                     self.live_ui.tt_slabs_error = None;
-                    self.live_ui.tt_slabs_status = "Token dimuat. Memverifikasi...".to_string();
+                    self.live_ui.tt_slabs_status = "Token loaded. Verifying...".to_string();
                     self.save_tt_slabs_state();
                     self.trigger_tt_slabs_verify();
                 }
@@ -615,9 +630,9 @@ impl ScreenXApp {
                 TtSlabsMsg::Categories(Ok(cats)) => {
                     self.live_ui.tt_slabs_error = None;
                     if cats.is_empty() {
-                        self.live_ui.tt_slabs_status = "Kategori tidak ditemukan.".to_string();
+                        self.live_ui.tt_slabs_status = "No categories found.".to_string();
                     } else {
-                        self.live_ui.tt_slabs_status = format!("{} kategori ditemukan.", cats.len());
+                        self.live_ui.tt_slabs_status = format!("{} categories found.", cats.len());
                     }
                     self.live_ui.tt_slabs_game_suggestions = cats;
                 }
@@ -641,14 +656,14 @@ impl ScreenXApp {
                         Some(session.stream_id)
                     };
                     self.live_ui.tt_slabs_error = None;
-                    self.live_ui.tt_slabs_status = "TikTok Live siap, memulai stream...".to_string();
+                    self.live_ui.tt_slabs_status = "TikTok Live ready, starting stream...".to_string();
                     self.start_live_streamer_now();
                 }
                 TtSlabsMsg::StartReady(Err(e)) => {
                     self.live_ui.tt_slabs_error = Some(e.clone());
                     self.live_ui.tt_slabs_status.clear();
                     self.live_ui.status = StreamStatus::Error(e.clone());
-                    self.toast = Some((format!("Gagal verifikasi TikTok: {e}"), Instant::now()));
+                    self.toast = Some((format!("TikTok verification failed: {e}"), Instant::now()));
                 }
             }
         }
@@ -658,7 +673,7 @@ impl ScreenXApp {
         self.cancel_tt_slabs_oauth();
         self.live_ui.tt_slabs_busy = true;
         self.live_ui.tt_slabs_error = None;
-        self.live_ui.tt_slabs_status = "Mencari token Streamlabs di PC...".to_string();
+        self.live_ui.tt_slabs_status = "Searching for Streamlabs token on PC...".to_string();
         let tx = self.tt_slabs_tx.clone();
         std::thread::spawn(move || {
             let res = find_local_streamlabs_token().map_err(|e| e.to_string());
@@ -673,7 +688,7 @@ impl ScreenXApp {
         self.live_ui.tt_slabs_oauth_waiting = true;
         self.live_ui.tt_slabs_busy = true;
         self.live_ui.tt_slabs_error = None;
-        self.live_ui.tt_slabs_status = "Membuka login TikTok Streamlabs di browser...".to_string();
+        self.live_ui.tt_slabs_status = "Opening Streamlabs TikTok sign-in in browser...".to_string();
         let tx = self.tt_slabs_tx.clone();
         std::thread::spawn(move || {
             let res =
@@ -686,13 +701,13 @@ impl ScreenXApp {
         self.cancel_tt_slabs_oauth();
         let tok = self.live_ui.tt_slabs_token.trim().to_string();
         if tok.is_empty() {
-            self.live_ui.tt_slabs_error = Some("Token Streamlabs masih kosong.".to_string());
+            self.live_ui.tt_slabs_error = Some("Streamlabs token is empty.".to_string());
             return;
         }
         self.save_tt_slabs_state();
         self.live_ui.tt_slabs_busy = true;
         self.live_ui.tt_slabs_error = None;
-        self.live_ui.tt_slabs_status = "Memverifikasi token...".to_string();
+        self.live_ui.tt_slabs_status = "Verifying token...".to_string();
         let tx = self.tt_slabs_tx.clone();
         std::thread::spawn(move || {
             let res = fetch_account_info(&tok).map_err(|e| e.to_string());
@@ -704,12 +719,12 @@ impl ScreenXApp {
         let tok = self.live_ui.tt_slabs_token.trim().to_string();
         let query = self.live_ui.tt_slabs_game_query.trim().to_string();
         if tok.is_empty() {
-            self.live_ui.tt_slabs_error = Some("Token Streamlabs masih kosong.".to_string());
+            self.live_ui.tt_slabs_error = Some("Streamlabs token is empty.".to_string());
             return;
         }
         self.live_ui.tt_slabs_busy = true;
         self.live_ui.tt_slabs_error = None;
-        self.live_ui.tt_slabs_status = "Mencari kategori game...".to_string();
+        self.live_ui.tt_slabs_status = "Searching game categories...".to_string();
         let tx = self.tt_slabs_tx.clone();
         std::thread::spawn(move || {
             let res = search_categories(&tok, &query).map_err(|e| e.to_string());
@@ -740,14 +755,15 @@ impl ScreenXApp {
                     let _ = end_tiktok_stream(&tok, &sid);
                 });
             }
-            if self.live_ui.yt_oauth_logged_in {
+            if self.yt_broadcast_active_api {
+                self.yt_broadcast_active_api = false;
                 let tx = self.yt_oauth_tx.clone();
                 std::thread::spawn(move || {
                     let res = stop_active_broadcasts().map_err(|e| e.to_string());
                     let _ = tx.send(YtOAuthMsg::StopDone(res));
                 });
             }
-            self.toast = Some(("Live stream dihentikan.".into(), Instant::now()));
+            self.toast = Some(("Live stream stopped.".into(), Instant::now()));
             return;
         }
 
@@ -762,7 +778,7 @@ impl ScreenXApp {
             self.save_tt_slabs_state();
             self.live_ui.tt_slabs_busy = true;
             self.live_ui.tt_slabs_error = None;
-            self.live_ui.tt_slabs_status = "Memverifikasi token & membuka room TikTok...".to_string();
+            self.live_ui.tt_slabs_status = "Verifying token & opening TikTok room...".to_string();
             let title = self.live_ui.tt_slabs_title.clone();
             let cat_id = self.live_ui.tt_slabs_game_id.clone();
             let aud = if self.live_ui.tt_slabs_mature { "1" } else { "0" }.to_string();
@@ -834,24 +850,43 @@ impl ScreenXApp {
                     self.start_chat_bridge_if_configured(port);
                 }
 
-                // Auto-create/bind YouTube Live broadcast with enableAutoStart=true so the stream
-                // always appears publicly on YouTube without opening YouTube Studio manually.
-                let yt_enabled = self
+                // Cache manually entered or fetched YouTube stream key locally (0 API calls next launch).
+                if let Some(yt_t) = self
                     .live_ui
                     .targets
                     .iter()
-                    .any(|t| t.platform == StreamPlatform::YouTube && t.enabled);
-                if yt_enabled && self.live_ui.yt_oauth_logged_in {
-                    let title_hint = self.live_ui.tt_slabs_title.clone();
-                    let tx = self.yt_oauth_tx.clone();
-                    std::thread::spawn(move || {
-                        let res = ensure_broadcast_ready(&title_hint).map_err(|e| e.to_string());
-                        let _ = tx.send(YtOAuthMsg::BroadcastReady(res));
-                    });
+                    .find(|t| t.platform == StreamPlatform::YouTube && t.enabled)
+                {
+                    let key = yt_t.stream_key.trim();
+                    let url = yt_t.server_url.trim();
+                    if !key.is_empty() {
+                        let mut cfg = load_yt_oauth_config();
+                        if cfg.cached_stream_key != key || cfg.cached_rtmp_url != url {
+                            cfg.cached_stream_key = key.to_string();
+                            cfg.cached_rtmp_url = url.to_string();
+                            save_yt_oauth_config(&cfg);
+                        }
+                    }
+                    // Opt-in YouTube Data API broadcast automation (~154 units/stream).
+                    // Default OFF = OBS 0-quota mode (pushes straight to persistent YouTube Stream Key).
+                    if self.live_ui.yt_oauth_logged_in && self.live_ui.yt_auto_broadcast {
+                        self.yt_broadcast_active_api = true;
+                        let title_hint = self.live_ui.tt_slabs_title.clone();
+                        let tx = self.yt_oauth_tx.clone();
+                        std::thread::spawn(move || {
+                            let res = ensure_broadcast_ready(&title_hint).map_err(|e| e.to_string());
+                            let _ = tx.send(YtOAuthMsg::BroadcastReady(res));
+                        });
+                    }
                 }
 
+                let dest_lbl = if s.target_count() == 1 {
+                    "target"
+                } else {
+                    "targets"
+                };
                 let msg = format!(
-                    "Live stream dimulai ke {} tujuan ({})",
+                    "Live stream started ({} {dest_lbl}, {})",
                     s.target_count(),
                     s.encoder_name()
                 );
@@ -861,7 +896,7 @@ impl ScreenXApp {
             Err(e) => {
                 let safe = redact_secrets(&e.to_string(), &secrets);
                 self.live_ui.status = StreamStatus::Error(safe.clone());
-                self.toast = Some((format!("Gagal mulai live: {safe}"), Instant::now()));
+                self.toast = Some((format!("Failed to start live stream: {safe}"), Instant::now()));
             }
         }
     }
@@ -911,13 +946,13 @@ impl ScreenXApp {
                 // Reuse the official native Google OAuth 2.0 login (works on fresh PCs).
                 self.trigger_yt_oauth_login();
                 self.live_ui.chat_status_text =
-                    "Menunggu login Google di browser...".to_string();
+                    "Waiting for Google sign-in in browser...".to_string();
             }
             StreamPlatform::TikTok => {
                 // Reuse the native Streamlabs TikTok PKCE OAuth login (works on fresh PCs).
                 self.trigger_tt_slabs_load_web();
                 self.live_ui.chat_status_text =
-                    "Menunggu login TikTok di browser...".to_string();
+                    "Waiting for TikTok sign-in in browser...".to_string();
             }
             StreamPlatform::Custom => {}
         }
@@ -947,7 +982,7 @@ impl ScreenXApp {
             let port = l.port();
             self.start_chat_bridge_if_configured(port);
         }
-        self.toast = Some(("Akun live chat berhasil logout.".into(), Instant::now()));
+        self.toast = Some(("Live chat account signed out.".into(), Instant::now()));
     }
 
     fn stop_yt_chat_poller(&mut self) {
@@ -965,8 +1000,21 @@ impl ScreenXApp {
         self.refresh_chat_auth_status();
         let auth = load_chat_auth_status();
 
-        // Start pure-Rust YouTube Live Chat poller via official YouTube Data API v3 when logged into Google OAuth.
-        let use_native_yt = self.live_ui.yt_oauth_logged_in;
+        // Start pure-Rust zero-quota YouTube InnerTube chat poller (0 API units, 0 Python required).
+        let yt_hint = if self.live_ui.yt_oauth_logged_in {
+            let cid = load_yt_oauth_config().channel_id;
+            let trimmed = cid.trim();
+            if trimmed.starts_with("UC") {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        } else if auth.yt_logged_in && auth.yt_label.trim().starts_with('@') {
+            Some(auth.yt_label.trim().to_string())
+        } else {
+            None
+        };
+        let use_native_yt = self.live_ui.yt_oauth_logged_in || yt_hint.is_some();
         if use_native_yt {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             self.yt_chat_stop = Some(Arc::clone(&stop));
@@ -974,6 +1022,7 @@ impl ScreenXApp {
                 Arc::clone(&self.chat_buffer),
                 Arc::clone(&self.yt_chat_status),
                 stop,
+                yt_hint,
             );
         }
 
@@ -1001,30 +1050,16 @@ impl ScreenXApp {
             });
         }
 
-        let use_legacy_yt = !use_native_yt && auth.yt_logged_in;
         let use_legacy_tt = tt_target.is_empty() && auth.tt_logged_in;
-
-        if tt_target.is_empty() && !use_legacy_yt && !use_legacy_tt {
+        if tt_target.is_empty() && !use_legacy_tt {
             if !use_native_yt {
                 self.live_ui.chat_status_text.clear();
             }
             return;
         }
 
-        tracing::info!("Memulai live chat bridge (port={port}, yt={use_legacy_yt}, tt='{tt_target}')");
-
-        let res = if !tt_target.is_empty() {
-            let yt_arg = if use_legacy_yt {
-                auth.yt_label
-            } else {
-                String::new()
-            };
-            ManagedChatBridge::start(port, &yt_arg, &tt_target)
-        } else {
-            ManagedChatBridge::start_auto(port, use_legacy_yt, use_legacy_tt)
-        };
-
-        match res {
+        tracing::info!("Memulai TikTok live chat bridge (port={port}, tt='{tt_target}', auto_tt={use_legacy_tt})");
+        match ManagedChatBridge::start(port, "", false, &tt_target, use_legacy_tt) {
             Ok(b) => {
                 self.live_ui.chat_status_text = b.status_text();
                 self.chat_bridge = Some(b);
@@ -1173,6 +1208,11 @@ impl ScreenXApp {
             .replay_buffer()
             .set_duration_secs(self.settings.replay_duration_secs);
         self.frames.replay_buffer().set_enabled(enabled);
+        self.audio.set_replay_buffer(if enabled {
+            Some(Arc::clone(self.frames.replay_buffer()))
+        } else {
+            None
+        });
         let t = self.settings.language.strings();
         if enabled {
             self.toast = Some((
@@ -3655,6 +3695,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 let mut yt_oauth_cancel = false;
                 let mut yt_oauth_logout = false;
                 let mut yt_oauth_fetch_key = false;
+                let mut yt_auto_broadcast_toggled: Option<bool> = None;
 
                 self.poll_tt_slabs_msgs();
                 self.poll_yt_oauth_msgs();
@@ -3790,7 +3831,13 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                         ui.set_max_width(max_w);
                         ui.shrink_clip_rect(ui.max_rect());
                         let mut chat_acts = SettingsActions::default();
-                        draw_live_chat_panel(ui, &palette, &mut self.live_ui, &mut chat_acts);
+                        draw_live_chat_panel(
+                            ui,
+                            &palette,
+                            self.settings.language.strings(),
+                            &mut self.live_ui,
+                            &mut chat_acts,
+                        );
                         if chat_acts.toggle_chat_listener {
                             toggle_chat_listener = true;
                         }
@@ -3926,14 +3973,39 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     update_state: &self.update_state,
                                     show_close: true,
                                 };
+                                let mut stream_failed: Option<String> = None;
                                 if let Some(s) = &self.live_streamer {
                                     s.set_rotation(self.settings.rotation);
-                                    self.live_ui.status = s.status();
+                                    let st = s.status();
+                                    self.live_ui.status = st.clone();
                                     self.live_ui.elapsed_secs = s.elapsed().as_secs();
                                     self.live_ui.active_encoder = s.encoder_name().to_string();
                                     self.live_ui.active_target_count = s.active_target_count();
                                     self.live_ui.active_warning = s.last_warning();
-                                    ui.ctx().request_repaint_after(Duration::from_millis(500));
+                                    if let StreamStatus::Error(err) = st {
+                                        stream_failed = Some(err);
+                                    } else {
+                                        ui.ctx().request_repaint_after(Duration::from_millis(500));
+                                    }
+                                }
+                                if let Some(err) = stream_failed {
+                                    if let Some(dead) = self.live_streamer.take() {
+                                        dead.stop();
+                                    }
+                                    self.live_ui.status = StreamStatus::Error(err.clone());
+                                    self.live_ui.elapsed_secs = 0;
+                                    self.live_ui.active_encoder.clear();
+                                    self.live_ui.active_target_count = 0;
+                                    self.live_ui.active_warning = None;
+                                    if let Some(sid) = self.live_ui.tt_slabs_active_stream_id.take()
+                                    {
+                                        let tok = self.live_ui.tt_slabs_token.trim().to_string();
+                                        std::thread::spawn(move || {
+                                            let _ = end_tiktok_stream(&tok, &sid);
+                                        });
+                                    }
+                                    self.toast =
+                                        Some((format!("Live stream failed: {err}"), Instant::now()));
                                 }
                                 self.live_ui.chat_listener_active = self.chat_listener.is_some();
                                 {
@@ -3988,6 +4060,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 yt_oauth_cancel = acts.yt_oauth_cancel;
                                 yt_oauth_logout = acts.yt_oauth_logout;
                                 yt_oauth_fetch_key = acts.yt_oauth_fetch_key;
+                                yt_auto_broadcast_toggled = acts.yt_auto_broadcast_toggled;
                                 run_ocr = acts.run_ocr;
                                 close_drawer = acts.close;
                             }
@@ -4138,6 +4211,11 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 }
                 if yt_oauth_fetch_key {
                     self.trigger_yt_oauth_fetch_key();
+                }
+                if let Some(enabled) = yt_auto_broadcast_toggled {
+                    let mut cfg = load_yt_oauth_config();
+                    cfg.auto_broadcast_api = enabled;
+                    save_yt_oauth_config(&cfg);
                 }
                 if run_ocr {
                     self.trigger_ocr();

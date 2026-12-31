@@ -127,6 +127,38 @@ impl StreamResolution {
     }
 }
 
+/// Computes a standard broadcast canvas matching the current orientation
+/// (`1920×1080` landscape or `1080×1920` portrait) so YouTube and TikTok
+/// recognize true 720p/1080p/1440p instead of downgrading non-standard ultrawide
+/// heights like `1920×886`.
+pub fn stream_canvas_dims(raw_w: usize, raw_h: usize, res: StreamResolution) -> (usize, usize) {
+    let portrait = raw_h > raw_w;
+    match res {
+        StreamResolution::Source => compute_even_record_dims(raw_w, raw_h, usize::MAX),
+        StreamResolution::P720 => {
+            if portrait {
+                (720, 1280)
+            } else {
+                (1280, 720)
+            }
+        }
+        StreamResolution::P1080 => {
+            if portrait {
+                (1080, 1920)
+            } else {
+                (1920, 1080)
+            }
+        }
+        StreamResolution::P1440 => {
+            if portrait {
+                (1440, 2560)
+            } else {
+                (2560, 1440)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamConfig {
     pub targets: Vec<StreamTarget>,
@@ -153,7 +185,7 @@ impl Default for StreamConfig {
             rotation: Rotation::Deg0,
             resolution: StreamResolution::P1080,
             fps: 60,
-            video_bitrate_kbps: 4500,
+            video_bitrate_kbps: 9000,
             audio_bitrate_kbps: 128,
             encoder_mode: RecordEncoderMode::Auto,
         }
@@ -464,30 +496,16 @@ pub struct ManagedChatBridge {
 }
 
 impl ManagedChatBridge {
-    pub fn start_auto(port: u16, use_youtube: bool, use_tiktok: bool) -> Result<Self> {
-        if !use_youtube && !use_tiktok {
-            return Err(anyhow!("Login YouTube atau TikTok dulu di panel Live Chat."));
-        }
-        let script = resolve_chat_bridge_script()?;
-
-        let mut cmd = Command::new("python");
-        cmd.arg(&script)
-            .arg("--port")
-            .arg(port.to_string());
-        if use_youtube {
-            cmd.arg("--auto-youtube");
-        }
-        if use_tiktok {
-            cmd.arg("--auto-tiktok");
-        }
-        Self::spawn_bridge(cmd)
-    }
-
-    #[allow(dead_code)]
-    pub fn start(port: u16, youtube_target: &str, tiktok_target: &str) -> Result<Self> {
+    pub fn start(
+        port: u16,
+        youtube_target: &str,
+        auto_youtube: bool,
+        tiktok_target: &str,
+        auto_tiktok: bool,
+    ) -> Result<Self> {
         let yt = youtube_target.trim();
         let tt = tiktok_target.trim();
-        if yt.is_empty() && tt.is_empty() {
+        if yt.is_empty() && !auto_youtube && tt.is_empty() && !auto_tiktok {
             return Err(anyhow!("Login YouTube atau TikTok dulu di panel Live Chat."));
         }
         let script = resolve_chat_bridge_script()?;
@@ -499,8 +517,14 @@ impl ManagedChatBridge {
         if !yt.is_empty() {
             cmd.args(["--youtube", yt]);
         }
+        if auto_youtube {
+            cmd.arg("--auto-youtube");
+        }
         if !tt.is_empty() {
             cmd.args(["--tiktok", tt]);
+        }
+        if auto_tiktok {
+            cmd.arg("--auto-tiktok");
         }
         Self::spawn_bridge(cmd)
     }
@@ -576,27 +600,51 @@ impl Drop for ManagedChatBridge {
     }
 }
 
-/// Validates and joins `server_url` + `stream_key` into a full RTMP/RTMPS URL.
+/// Validates, normalizes, and joins `server_url` + `stream_key` into a full RTMP/RTMPS URL.
 pub fn build_target_url(server_url: &str, stream_key: &str) -> Result<String> {
-    let base = server_url.trim().trim_end_matches('/');
-    let key = stream_key.trim();
+    let raw_base = server_url.trim().trim_end_matches('/');
+    let key = stream_key.trim().trim_start_matches('/');
 
-    if base.is_empty() {
-        return Err(anyhow!("Server URL belum diisi."));
+    if raw_base.is_empty() {
+        return Err(anyhow!("Server URL is empty."));
     }
     if key.is_empty() {
-        return Err(anyhow!("Stream Key belum diisi."));
+        return Err(anyhow!("Stream Key is empty."));
     }
-    if base.chars().any(|c| c.is_control() || c.is_whitespace())
+    if raw_base.chars().any(|c| c.is_control() || c.is_whitespace())
         || key.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err(anyhow!("Server URL atau Stream Key tidak valid."));
+        return Err(anyhow!("Invalid Server URL or Stream Key."));
     }
-    let lower = base.to_ascii_lowercase();
-    if !lower.starts_with("rtmp://") && !lower.starts_with("rtmps://") {
+    let lower = raw_base.to_ascii_lowercase();
+    let scheme_len = if lower.starts_with("rtmps://") {
+        8
+    } else if lower.starts_with("rtmp://") {
+        7
+    } else {
         return Err(anyhow!(
-            "Protokol tidak didukung. Gunakan URL rtmp:// atau rtmps://."
+            "Unsupported protocol. Use an rtmp:// or rtmps:// URL."
         ));
+    };
+
+    // Fix common ingest pitfalls:
+    // 1. YouTube's TLS cert matches `a.rtmps.youtube.com` / `b.rtmps.youtube.com`, not `a.rtmp.youtube.com`.
+    let mut base = if lower.starts_with("rtmps://a.rtmp.youtube.com") {
+        format!("rtmps://a.rtmps.youtube.com{}", &raw_base["rtmps://a.rtmp.youtube.com".len()..])
+    } else if lower.starts_with("rtmps://b.rtmp.youtube.com") {
+        format!("rtmps://b.rtmps.youtube.com{}", &raw_base["rtmps://b.rtmp.youtube.com".len()..])
+    } else {
+        raw_base.to_string()
+    };
+
+    // 2. Kick / Amazon IVS dashboard URLs sometimes omit `/app` (e.g. `rtmps://<id>.global-contribute.live-video.net:443`).
+    // Without `/app`, FFmpeg treats the stream key as the RTMP app name and sends an empty publish path.
+    let rest = &base[scheme_len..];
+    if !rest.contains('/') {
+        let host = rest.split(':').next().unwrap_or("").to_ascii_lowercase();
+        if host.ends_with(".live-video.net") {
+            base.push_str("/app");
+        }
     }
 
     Ok(format!("{base}/{key}"))
@@ -608,7 +656,7 @@ pub fn build_target_url(server_url: &str, stream_key: &str) -> Result<String> {
 pub fn build_multi_target_output(targets: &[StreamTarget]) -> Result<(bool, String, Vec<String>, String)> {
     let active: Vec<&StreamTarget> = targets.iter().filter(|t| t.enabled).collect();
     if active.is_empty() {
-        return Err(anyhow!("Pilih minimal 1 tujuan live stream."));
+        return Err(anyhow!("Select at least 1 live stream destination."));
     }
 
     let mut urls = Vec::with_capacity(active.len());
@@ -617,7 +665,7 @@ pub fn build_multi_target_output(targets: &[StreamTarget]) -> Result<(bool, Stri
 
     for t in active {
         let url = build_target_url(&t.server_url, &t.stream_key)
-            .with_context(|| format!("{}: URL/Stream Key tidak valid", t.platform.label()))?;
+            .with_context(|| format!("{}: invalid Server URL or Stream Key", t.platform.label()))?;
         urls.push(url);
         secrets.push(t.stream_key.trim().to_string());
         labels.push(format!("{} ({})", t.platform.label(), mask_target_url(&t.server_url)));
@@ -737,7 +785,7 @@ fn spawn_ffmpeg_streamer(
     let gop_str = (fps.clamp(15, 60) * 2).to_string();
     let size_str = format!("{width}x{height}");
     let v_bitrate = format!("{}k", video_bitrate_kbps.clamp(500, 25_000));
-    let buf_size = format!("{}k", video_bitrate_kbps.clamp(500, 25_000) * 2);
+    let buf_size = format!("{}k", video_bitrate_kbps.clamp(500, 25_000));
     let a_bitrate = format!("{}k", audio_bitrate_kbps.clamp(64, 320));
     let v_url = format!("tcp://127.0.0.1:{video_port}");
     let a_url = format!("tcp://127.0.0.1:{audio_port}");
@@ -747,6 +795,14 @@ fn spawn_ffmpeg_streamer(
         .arg("-loglevel")
         .arg("warning")
         .arg("-nostdin")
+        .arg("-threads")
+        .arg("2")
+        .arg("-fflags")
+        .arg("nobuffer")
+        .arg("-probesize")
+        .arg("32")
+        .arg("-analyzeduration")
+        .arg("0")
         .arg("-f")
         .arg("rawvideo")
         .arg("-pix_fmt")
@@ -757,6 +813,10 @@ fn spawn_ffmpeg_streamer(
         .arg(&fps_str)
         .arg("-i")
         .arg(&v_url)
+        .arg("-probesize")
+        .arg("32")
+        .arg("-analyzeduration")
+        .arg("0")
         .arg("-f")
         .arg("s16le")
         .arg("-ar")
@@ -774,22 +834,50 @@ fn spawn_ffmpeg_streamer(
 
     match encoder {
         ResolvedEncoder::Nvenc => {
-            cmd.args(["-preset", "p4", "-tune", "ll", "-rc", "cbr", "-bf", "0"]);
+            cmd.args([
+                "-preset",
+                "p4",
+                "-tune",
+                "ll",
+                "-rc",
+                "cbr",
+                "-profile:v",
+                "high",
+                "-forced-idr",
+                "1",
+                "-bf",
+                "0",
+            ]);
         }
         ResolvedEncoder::Qsv => {
-            cmd.args(["-preset", "veryfast", "-look_ahead", "0"]);
+            cmd.args(["-preset", "veryfast", "-profile:v", "high", "-look_ahead", "0"]);
         }
         ResolvedEncoder::Amf => {
-            cmd.args(["-quality", "speed", "-rc", "cbr"]);
+            cmd.args(["-quality", "speed", "-rc", "cbr", "-profile:v", "high"]);
         }
         ResolvedEncoder::Cpu => {
-            cmd.args(["-preset", "veryfast", "-tune", "zerolatency"]);
+            cmd.args([
+                "-preset",
+                "veryfast",
+                "-tune",
+                "zerolatency",
+                "-profile:v",
+                "high",
+            ]);
         }
     }
 
     cmd.args([
         "-pix_fmt",
         "yuv420p",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
         "-b:v",
         &v_bitrate,
         "-maxrate",
@@ -810,6 +898,8 @@ fn spawn_ffmpeg_streamer(
         "48000",
         "-ac",
         "2",
+        "-max_muxing_queue_size",
+        "256",
     ]);
 
     if is_tee {
@@ -836,7 +926,23 @@ fn spawn_ffmpeg_streamer(
     }
 
     cmd.spawn()
-        .with_context(|| format!("Gagal menjalankan FFmpeg ({})", encoder.ffmpeg_name()))
+        .with_context(|| format!("Failed to start FFmpeg ({})", encoder.ffmpeg_name()))
+}
+
+fn is_fatal_ffmpeg_line(low: &str) -> bool {
+    low.contains("all tee outputs failed")
+        || low.contains("task finished with error")
+        || low.contains("terminating thread with error")
+        || low.contains("error opening input files")
+        || low.contains("error opening output")
+        || low.contains("cannot open connection")
+        || low.contains("certificate's owner does not match")
+        || low.contains("server error:")
+        || low.contains("failed to publish")
+        || low.contains("operation not permitted")
+        || low.contains("connection refused")
+        || low.contains("connection timed out")
+        || low.contains("error parsing options")
 }
 
 pub struct LiveStreamer {
@@ -892,7 +998,7 @@ impl LiveStreamer {
             Rotation::Deg0 | Rotation::Deg180 => (config.width, config.height),
             Rotation::Deg90 | Rotation::Deg270 => (config.height, config.width),
         };
-        let (out_w, out_h) = compute_even_record_dims(raw_w, raw_h, config.resolution.max_long_edge());
+        let (out_w, out_h) = stream_canvas_dims(raw_w, raw_h, config.resolution);
         let fps = config.fps.clamp(15, 60);
         let initial_frame = frames.latest_yuv();
 
@@ -956,8 +1062,11 @@ impl LiveStreamer {
         let status_stderr = Arc::clone(&status);
         let active_stderr = Arc::clone(&active_targets);
         let warn_stderr = Arc::clone(&last_warning);
+        let stop_stderr = Arc::clone(&stop_flag);
         let stderr_pipe = child.stderr.take();
         let stderr_thread = thread::spawn(move || {
+            let mut first_fatal: Option<String> = None;
+            let mut last_diag: Option<String> = None;
             if let Some(stderr) = stderr_pipe {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
@@ -977,18 +1086,31 @@ impl LiveStreamer {
                         {
                             active_stderr.store(n, Ordering::Relaxed);
                         }
-                        *warn_stderr.lock() = Some(format!("1 tujuan putus — lanjut {rest}"));
+                        *warn_stderr.lock() = Some(format!("1 target dropped — continuing {rest}"));
                         continue;
                     }
 
-                    if low.contains("all tee outputs failed")
-                        || low.contains("task finished with error")
-                        || low.contains("terminating thread with error")
-                        || low.contains("error opening input files")
-                        || low.contains("error parsing options")
-                    {
-                        *status_stderr.lock() = StreamStatus::Error(safe);
+                    if !low.contains("guessed channel layout") {
+                        last_diag = Some(safe.clone());
                     }
+
+                    if is_fatal_ffmpeg_line(&low) {
+                        if first_fatal.is_none() {
+                            first_fatal = Some(safe.clone());
+                        }
+                        let msg = first_fatal.clone().unwrap_or(safe);
+                        *status_stderr.lock() = StreamStatus::Error(msg);
+                    }
+                }
+            }
+            // If FFmpeg closed stderr while we did not request stop, the stream process died.
+            if !stop_stderr.load(Ordering::Relaxed) {
+                let mut st = status_stderr.lock();
+                if !matches!(*st, StreamStatus::Error(_) | StreamStatus::Offline) {
+                    let msg = first_fatal
+                        .or(last_diag)
+                        .unwrap_or_else(|| "Stream disconnected (FFmpeg exited).".to_string());
+                    *st = StreamStatus::Error(msg);
                 }
             }
         });
@@ -996,7 +1118,7 @@ impl LiveStreamer {
         let child_arc = Arc::new(Mutex::new(Some(child)));
         // Tight bounded queues keep live-streaming RAM overhead minimal (<= 2 video frames, <= 64 audio packets).
         let (v_tx, v_rx): (_, Receiver<Arc<YuvVideoFrame>>) = bounded(2);
-        let (a_tx, a_rx): (_, Receiver<Vec<i16>>) = bounded(64);
+        let (a_tx, a_rx): (_, Receiver<Vec<i16>>) = bounded(32);
         if let Some(ref first) = initial_frame {
             let _ = v_tx.try_send(Arc::clone(first));
         }
@@ -1015,12 +1137,6 @@ impl LiveStreamer {
             };
             let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
             v_acc.store(true, Ordering::Release);
-            {
-                let mut st = status_v.lock();
-                if matches!(*st, StreamStatus::Connecting) {
-                    *st = StreamStatus::Live;
-                }
-            }
 
             let mut canvas = vec![0u8; out_w * out_h * 3 / 2];
             let init_full = initial_frame.as_ref().is_some_and(|f| f.full_range);
@@ -1108,6 +1224,14 @@ impl LiveStreamer {
                 }
                 total_written += 1;
                 v_sent.store(total_written, Ordering::Relaxed);
+                // Only mark Live once FFmpeg has accepted both inputs, opened the RTMP output,
+                // and started actively draining encoded frames without closing the pipe.
+                if total_written >= 3 {
+                    let mut st = status_v.lock();
+                    if matches!(*st, StreamStatus::Connecting) {
+                        *st = StreamStatus::Live;
+                    }
+                }
                 paced_idx += 1;
                 let next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
                 sleep_until_or_stop(next_due, &stop_v);
@@ -1181,7 +1305,8 @@ impl LiveStreamer {
         });
 
         info!(
-            "Live stream dimulai ({target_count} tujuan): {summary_label} ({out_w}x{out_h} @ {fps}fps) menggunakan {}",
+            "Live stream dimulai ({target_count} tujuan): {summary_label} ({out_w}x{out_h} @ {fps}fps, {}kbps) menggunakan {}",
+            config.video_bitrate_kbps,
             encoder.ffmpeg_name()
         );
 
@@ -1210,7 +1335,19 @@ impl LiveStreamer {
     }
 
     pub fn status(&self) -> StreamStatus {
-        self.status.lock().clone()
+        let current = self.status.lock().clone();
+        if !self.stop_flag.load(Ordering::Relaxed)
+            && !matches!(current, StreamStatus::Error(_) | StreamStatus::Offline)
+            && let Some(c) = self.child.lock().as_mut()
+            && let Ok(Some(exit)) = c.try_wait()
+        {
+            let mut st = self.status.lock();
+            if !matches!(*st, StreamStatus::Error(_) | StreamStatus::Offline) {
+                *st = StreamStatus::Error(format!("Stream disconnected (FFmpeg exited: {exit})."));
+            }
+            return st.clone();
+        }
+        current
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -1300,9 +1437,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_target_url_valid() {
-        let url = build_target_url("rtmps://a.rtmp.youtube.com/live2/", "abcd-1234").unwrap();
-        assert_eq!(url, "rtmps://a.rtmp.youtube.com/live2/abcd-1234");
+    fn test_build_target_url_valid_and_normalized() {
+        let yt = build_target_url("rtmp://a.rtmp.youtube.com/live2/", "abcd-1234").unwrap();
+        assert_eq!(yt, "rtmp://a.rtmp.youtube.com/live2/abcd-1234");
+
+        // Auto-fix mismatched YouTube RTMPS hostname (`a.rtmp.` -> `a.rtmps.`).
+        let yt_tls = build_target_url("rtmps://a.rtmp.youtube.com/live2/", "abcd-1234").unwrap();
+        assert_eq!(yt_tls, "rtmps://a.rtmps.youtube.com/live2/abcd-1234");
+
+        // Auto-append `/app` for Kick / Amazon IVS URLs copied without `/app`, without doubling.
+        let kick_bare = build_target_url(
+            "rtmps://fa723fc1b171.global-contribute.live-video.net:443",
+            "sk_test_123",
+        )
+        .unwrap();
+        assert_eq!(
+            kick_bare,
+            "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_123"
+        );
+        let kick_app = build_target_url(
+            "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/",
+            "sk_test_123",
+        )
+        .unwrap();
+        assert_eq!(
+            kick_app,
+            "rtmps://fa723fc1b171.global-contribute.live-video.net:443/app/sk_test_123"
+        );
+    }
+
+    #[test]
+    fn test_is_fatal_ffmpeg_line_detects_rtmp_output_and_tls_errors() {
+        assert!(is_fatal_ffmpeg_line(
+            "[tls @ 0x1] the certificate's owner does not match hostname a.rtmp.youtube.com"
+        ));
+        assert!(is_fatal_ffmpeg_line(
+            "[out#0/flv @ 0x1] error opening output rtmps://host/app/***: i/o error"
+        ));
+        assert!(is_fatal_ffmpeg_line(
+            "[rtmps @ 0x1] server error: failed to publish stream-test"
+        ));
+        assert!(!is_fatal_ffmpeg_line(
+            "[aist#1:0/pcm_s16le @ 0x1] guessed channel layout: stereo"
+        ));
     }
 
     #[test]
@@ -1375,5 +1552,17 @@ mod tests {
         assert_eq!(tt.text, "mantap");
 
         assert!(parse_chat_json_line(r#"{"platform":"tiktok","username":"a","text":"   "}"#).is_none());
+    }
+
+    #[test]
+    fn test_stream_canvas_dims_landscape_and_portrait() {
+        assert_eq!(stream_canvas_dims(2556, 1179, StreamResolution::P720), (1280, 720));
+        assert_eq!(stream_canvas_dims(2556, 1179, StreamResolution::P1080), (1920, 1080));
+        assert_eq!(stream_canvas_dims(2556, 1179, StreamResolution::P1440), (2560, 1440));
+        assert_eq!(stream_canvas_dims(2556, 1179, StreamResolution::Source), (2556, 1180));
+
+        assert_eq!(stream_canvas_dims(1179, 2556, StreamResolution::P720), (720, 1280));
+        assert_eq!(stream_canvas_dims(1179, 2556, StreamResolution::P1080), (1080, 1920));
+        assert_eq!(stream_canvas_dims(1179, 2556, StreamResolution::P1440), (1440, 2560));
     }
 }

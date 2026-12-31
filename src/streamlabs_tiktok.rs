@@ -513,6 +513,14 @@ pub fn start_tiktok_stream(
     }
     let json: Value =
         serde_json::from_slice(&resp_body).context("Respon start TikTok bukan JSON valid.")?;
+    if let Some(obj) = json.as_object() {
+        let keys: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !matches!(*k, "key" | "rtmp" | "token" | "stream_key"))
+            .collect();
+        tracing::info!("Streamlabs TikTok start response meta keys: {:?}", keys);
+    }
     let rtmp = json
         .get("rtmp")
         .and_then(|v| v.as_str())

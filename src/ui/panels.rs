@@ -60,6 +60,7 @@ pub struct LiveStreamUiState {
     pub yt_oauth_waiting: bool,
     pub yt_oauth_status: String,
     pub yt_oauth_error: Option<String>,
+    pub yt_auto_broadcast: bool,
 }
 
 impl Default for LiveStreamUiState {
@@ -73,7 +74,7 @@ impl Default for LiveStreamUiState {
             ],
             show_key: false,
             resolution: StreamResolution::P1080,
-            video_bitrate_kbps: 4500,
+            video_bitrate_kbps: 9000,
             fps: 60,
             status: StreamStatus::Offline,
             elapsed_secs: 0,
@@ -110,6 +111,7 @@ impl Default for LiveStreamUiState {
             yt_oauth_waiting: false,
             yt_oauth_status: String::new(),
             yt_oauth_error: None,
+            yt_auto_broadcast: false,
         }
     }
 }
@@ -246,6 +248,7 @@ pub struct SettingsActions {
     pub yt_oauth_cancel: bool,
     pub yt_oauth_logout: bool,
     pub yt_oauth_fetch_key: bool,
+    pub yt_auto_broadcast_toggled: Option<bool>,
     pub run_ocr: bool,
     pub close: bool,
 }
@@ -269,13 +272,15 @@ pub struct DisplayDrawerContext<'a> {
 pub fn draw_live_chat_panel(
     ui: &mut Ui,
     palette: &MacPalette,
+    t: &crate::i18n::Strings,
     live_ui: &mut LiveStreamUiState,
     actions: &mut SettingsActions,
 ) {
     ui.spacing_mut().item_spacing = Vec2::new(tokens::space::SM, tokens::space::SM);
 
-    // Header: Live Chat title + close button (aligned to design system type scale)
+    // Header: Live Chat title + vertically centered close button
     ui.horizontal(|ui| {
+        ui.set_min_height(26.0);
         ui.label(semibold(
             "Live Chat",
             tokens::text::TITLE,
@@ -284,14 +289,14 @@ pub fn draw_live_chat_panel(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_sized(
-                    Vec2::new(24.0, 24.0),
+                    Vec2::new(26.0, 26.0),
                     egui::Button::new(semibold("×", tokens::text::SECTION, palette.text_muted))
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(tokens::radius::SM)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text("Tutup panel Live Chat")
+                .on_hover_text(t.lc_close_tip)
                 .clicked()
             {
                 actions.toggle_chat_panel = true;
@@ -303,7 +308,7 @@ pub fn draw_live_chat_panel(
     ui.horizontal(|ui| {
         let gap = tokens::space::SM;
         let row_w = ui.available_width();
-        let clear_w = if row_w < 210.0 { 48.0 } else { 58.0 };
+        let clear_w = if row_w < 210.0 { 54.0 } else { 72.0 };
         let status_w = (row_w - clear_w - gap).max(76.0);
         let compact = status_w < 130.0;
         let (badge_lbl, badge_bg, badge_fg) = if live_ui.chat_listener_active {
@@ -333,11 +338,15 @@ pub fn draw_live_chat_panel(
                 ))
                 .corner_radius(CornerRadius::same(tokens::radius::MD)),
         )
-        .on_hover_text("Otomatis nyala saat Start Live dan mati saat Stop Live");
+        .on_hover_text(t.lc_auto_tip);
         if ui
             .add_sized(
                 Vec2::new(clear_w, 28.0),
-                egui::Button::new(semibold("Clear", tokens::text::CAPTION, palette.text_secondary))
+                egui::Button::new(semibold(
+                    t.lc_clear,
+                    tokens::text::CAPTION,
+                    palette.text_secondary,
+                ))
                     .fill(palette.control_bg)
                     .stroke(Stroke::new(1.0, palette.border))
                     .corner_radius(CornerRadius::same(tokens::radius::MD)),
@@ -379,15 +388,21 @@ pub fn draw_live_chat_panel(
             .find(|seg| seg.trim().starts_with(plat_prefix))
             .unwrap_or("");
         let (dot_col, dot_tip) = if !logged_in {
-            (palette.text_muted, "Belum login")
+            (palette.text_muted, t.lc_not_logged_in)
         } else if !live_ui.chat_listener_active {
-            (palette.text_muted, "Siap (klik Start Chat)")
+            (palette.accent, t.lc_ready_tip)
         } else if plat_segment.contains("terhubung") {
-            (palette.success, "Terhubung")
-        } else if plat_segment.contains("gagal") || plat_segment.contains("error") {
-            (palette.danger, "Gagal terhubung")
+            (palette.success, t.lc_connected_tip)
+        } else if plat_segment.contains("gagal")
+            || plat_segment.contains("error")
+            || plat_segment.contains("quota")
+            || plat_segment.contains("exceeded")
+            || plat_segment.contains("failed")
+            || plat_segment.contains("login ulang")
+        {
+            (palette.danger, t.lc_failed_tip)
         } else {
-            (Color32::from_rgb(245, 158, 11), "Standby / menghubungkan...")
+            (Color32::from_rgb(245, 158, 11), t.lc_connecting_tip)
         };
         ui.horizontal(|ui| {
             paint_platform_logo(ui, plat);
@@ -395,7 +410,7 @@ pub fn draw_live_chat_panel(
             ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
             dot_resp.on_hover_text(dot_tip);
             let status_txt = if is_busy {
-                format!("{name}: Login...")
+                format!("{name}: {}", t.lc_logging_in)
             } else if logged_in {
                 if label.is_empty() {
                     name.to_string()
@@ -403,7 +418,7 @@ pub fn draw_live_chat_panel(
                     label.to_string()
                 }
             } else {
-                format!("{name}: Belum login")
+                format!("{name}: {}", t.lc_not_logged_in)
             };
             let status_col = if logged_in {
                 palette.text_primary
@@ -475,14 +490,14 @@ pub fn draw_live_chat_panel(
     if live_ui.chat_messages.is_empty() {
         let hint = if live_ui.chat_listener_active {
             if live_ui.yt_logged_in || live_ui.tt_logged_in {
-                "Menunggu komentar baru masuk..."
+                t.lc_hint_waiting
             } else {
-                "Login YouTube atau TikTok di atas, lalu klik Start Chat."
+                t.lc_hint_need_login_live
             }
         } else if live_ui.yt_logged_in || live_ui.tt_logged_in {
-            "Akun terhubung. Klik Start Chat untuk mulai baca komentar."
+            t.lc_hint_ready
         } else {
-            "Klik Login pada YouTube atau TikTok untuk menghubungkan live chat otomatis."
+            t.lc_hint_login
         };
         ui.allocate_ui(Vec2::new(ui.available_width(), feed_h), |ui| {
             ui.label(
@@ -723,18 +738,29 @@ pub fn draw_display_drawer(
     let content_w = ui.available_width().max(120.0);
     ui.set_max_width(content_w);
 
-    drawer_header(
-        ui,
-        palette,
-        t.settings_title,
-        "",
-        dctx.show_close,
-        &mut actions.close,
-    );
-
-    // Compact blue pill toggle to switch between single-open accordion and "Show All"
+    // Compact single-row header: Settings title + Show All toggle + close button
     ui.horizontal(|ui| {
+        ui.set_min_height(26.0);
+        ui.label(semibold(
+            t.settings_title,
+            tokens::text::TITLE,
+            palette.text_primary,
+        ));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if dctx.show_close
+                && ui
+                    .add_sized(
+                        Vec2::new(26.0, 26.0),
+                        egui::Button::new(semibold("×", tokens::text::SECTION, palette.text_muted))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                actions.close = true;
+            }
             let (lbl, fill, stroke, fg) = if accordion.show_all {
                 (
                     t.single_section,
@@ -756,7 +782,7 @@ pub fn draw_display_drawer(
                         .fill(fill)
                         .stroke(stroke)
                         .corner_radius(CornerRadius::same(tokens::radius::PILL))
-                        .min_size(Vec2::new(68.0, 21.0)),
+                        .min_size(Vec2::new(66.0, 22.0)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
@@ -765,7 +791,7 @@ pub fn draw_display_drawer(
             }
         });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
     // Smooth damped mouse-wheel scrolling state persisted per session
     let scroll_id = egui::Id::unique("screenx-settings-scroll");
@@ -1530,9 +1556,9 @@ pub fn draw_display_drawer(
                 StreamStatus::Connecting | StreamStatus::Live | StreamStatus::Reconnecting { .. }
             );
             let live_title = if matches!(live_ui.status, StreamStatus::Live) {
-                "LIVE STREAM (ON AIR)"
+                t.ls_section_on_air
             } else {
-                "LIVE STREAM (MULTI RTMP)"
+                t.ls_section_title
             };
             let mut toggle_live = false;
             accordion_section_card(
@@ -1545,29 +1571,30 @@ pub fn draw_display_drawer(
                 |ui| {
                     ui.spacing_mut().item_spacing =
                         Vec2::new(tokens::space::SM, tokens::space::SM);
-                    let short_label_w = 36.0;
-                    let setting_label_w = 64.0;
+                    let short_label_w = 28.0;
+                    let setting_label_w = 60.0;
 
                     ui.horizontal(|ui| {
                         ui.label(semibold(
-                            "Tujuan Multi-Stream",
+                            t.ls_destinations,
                             tokens::text::LABEL,
                             palette.text_primary,
                         ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let eye_lbl = if live_ui.show_key {
-                                "Hide Keys"
+                                t.ls_hide_keys
                             } else {
-                                "Show Keys"
+                                t.ls_show_keys
                             };
                             if ui
                                 .add_sized(
-                                    Vec2::new(72.0, 24.0),
+                                    Vec2::new(82.0, 24.0),
                                     egui::Button::new(semibold(
                                         eye_lbl,
                                         tokens::text::CAPTION,
                                         palette.text_secondary,
                                     ))
+                                    .wrap_mode(egui::TextWrapMode::Extend)
                                     .fill(palette.control_bg)
                                     .stroke(Stroke::new(1.0, palette.border))
                                     .corner_radius(CornerRadius::same(tokens::radius::MD)),
@@ -1591,14 +1618,17 @@ pub fn draw_display_drawer(
                                         short_label_w,
                                         24.0,
                                         "URL",
-                                        palette.text_muted,
+                                        palette.text_secondary,
                                     );
                                     let input_w = (ui.available_width() - gap).max(120.0);
-                                    ui.add_sized(
+                                    let url_resp = ui.add_sized(
                                         Vec2::new(input_w, 24.0),
                                         egui::TextEdit::singleline(&mut target.server_url)
                                             .hint_text("rtmps://..."),
                                     );
+                                    if !target.server_url.is_empty() {
+                                        url_resp.on_hover_text(&target.server_url);
+                                    }
                                 });
                                 ui.horizontal(|ui| {
                                     let gap = tokens::space::SM;
@@ -1607,7 +1637,7 @@ pub fn draw_display_drawer(
                                         short_label_w,
                                         24.0,
                                         "Key",
-                                        palette.text_muted,
+                                        palette.text_secondary,
                                     );
                                     let input_w = (ui.available_width() - gap).max(120.0);
                                     ui.add_sized(
@@ -1639,13 +1669,13 @@ pub fn draw_display_drawer(
                                                 Vec2::new(w, 24.0),
                                                 egui::TextEdit::singleline(&mut live_ui.yt_oauth_client_secret)
                                                     .password(true)
-                                                    .hint_text("Client Secret (opsional)"),
+                                                    .hint_text(t.ls_client_secret_hint),
                                             );
                                         });
                                     }
                                     ui.horizontal(|ui| {
                                         let gap = tokens::space::XS;
-                                        let studio_w = 78.0;
+                                        let studio_w = 64.0;
                                         let btn_w = (ui.available_width() - studio_w - gap).max(90.0);
                                         if live_ui.yt_oauth_logged_in {
                                             let half = ((btn_w - gap) * 0.5).max(50.0);
@@ -1653,7 +1683,7 @@ pub fn draw_display_drawer(
                                                 .add_sized(
                                                     Vec2::new(half, 24.0),
                                                     egui::Button::new(semibold(
-                                                        "Ambil Key",
+                                                        t.ls_fetch_key,
                                                         tokens::text::CAPTION,
                                                         Color32::WHITE,
                                                     ))
@@ -1662,7 +1692,7 @@ pub fn draw_display_drawer(
                                                     .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text("Ambil URL & Stream Key YouTube otomatis")
+                                                .on_hover_text(t.ls_fetch_key_tip)
                                                 .clicked()
                                             {
                                                 actions.yt_oauth_fetch_key = true;
@@ -1689,7 +1719,7 @@ pub fn draw_display_drawer(
                                                 .add_sized(
                                                     Vec2::new(btn_w, 24.0),
                                                     egui::Button::new(semibold(
-                                                        "Batal",
+                                                        t.cancel,
                                                         tokens::text::CAPTION,
                                                         Color32::WHITE,
                                                     ))
@@ -1706,7 +1736,7 @@ pub fn draw_display_drawer(
                                             .add_sized(
                                                 Vec2::new(btn_w, 24.0),
                                                 egui::Button::new(semibold(
-                                                    "Login Google",
+                                                    t.ls_sign_in_google,
                                                     tokens::text::CAPTION,
                                                     Color32::WHITE,
                                                 ))
@@ -1715,7 +1745,7 @@ pub fn draw_display_drawer(
                                                 .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Login Google OAuth resmi untuk auto-stop YouTube Live")
+                                            .on_hover_text(t.ls_sign_in_google_tip)
                                             .clicked()
                                         {
                                             actions.yt_oauth_login = true;
@@ -1724,15 +1754,17 @@ pub fn draw_display_drawer(
                                             .add_sized(
                                                 Vec2::new(studio_w, 24.0),
                                                 egui::Button::new(semibold(
-                                                    "Buka Studio",
+                                                    "Studio",
                                                     tokens::text::CAPTION,
                                                     palette.text_secondary,
                                                 ))
+                                                .wrap_mode(egui::TextWrapMode::Extend)
                                                 .fill(palette.control_bg)
                                                 .stroke(Stroke::new(1.0, palette.border))
                                                 .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(t.ls_open_studio_tip)
                                             .clicked()
                                         {
                                             actions.open_live_chat = Some("https://studio.youtube.com".to_string());
@@ -1744,11 +1776,21 @@ pub fn draw_display_drawer(
                                         } else {
                                             &live_ui.yt_oauth_channel_title
                                         };
-                                        ui.label(
-                                            RichText::new(format!("Auto-stop aktif: {ch}"))
-                                                .size(tokens::text::CAPTION)
-                                                .color(palette.success),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            let cb = ui
+                                                .checkbox(&mut live_ui.yt_auto_broadcast, format!("{} (API)", t.ls_auto_stop_prefix.trim_end_matches(':')))
+                                                .on_hover_text(
+                                                    "OFF = 0 quota (OBS mode via YouTube Studio). ON = auto create/stop via YouTube API (~150 units/stream).",
+                                                );
+                                            if cb.changed() {
+                                                actions.yt_auto_broadcast_toggled = Some(live_ui.yt_auto_broadcast);
+                                            }
+                                            ui.label(
+                                                RichText::new(ch)
+                                                    .size(tokens::text::CAPTION)
+                                                    .color(palette.success),
+                                            );
+                                        });
                                     } else if !live_ui.yt_oauth_status.is_empty() {
                                         ui.label(
                                             RichText::new(&live_ui.yt_oauth_status)
@@ -1816,13 +1858,13 @@ pub fn draw_display_drawer(
                                                 .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Ambil token dari Streamlabs Desktop di PC")
+                                            .on_hover_text(t.ls_tt_load_pc_tip)
                                             .clicked()
                                         {
                                             actions.tt_slabs_load_pc = true;
                                         }
                                         let (web_lbl, web_fill, web_fg) = if live_ui.tt_slabs_oauth_waiting {
-                                            ("Batal", palette.danger, Color32::WHITE)
+                                            (t.cancel, palette.danger, Color32::WHITE)
                                         } else {
                                             ("Load Web", palette.control_bg, palette.text_primary)
                                         };
@@ -1847,9 +1889,9 @@ pub fn draw_display_drawer(
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(if live_ui.tt_slabs_oauth_waiting {
-                                                "Batalkan login browser yang sedang menunggu"
+                                                t.ls_tt_cancel_web_tip
                                             } else {
-                                                "Login Streamlabs TikTok via browser bawaan"
+                                                t.ls_tt_load_web_tip
                                             })
                                             .clicked()
                                         {
@@ -1873,14 +1915,14 @@ pub fn draw_display_drawer(
                                                 .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Verifikasi token & cek status akun TikTok")
+                                            .on_hover_text(t.ls_tt_verify_tip)
                                             .clicked()
                                         {
                                             actions.tt_slabs_verify = true;
                                         }
                                     });
                                     if let Some(acc) = &live_ui.tt_slabs_account {
-                                        let can_live = if acc.can_go_live { "Ya" } else { "Tidak" };
+                                        let can_live = if acc.can_go_live { t.ls_yes } else { t.ls_no };
                                         ui.label(
                                             RichText::new(format!(
                                                 "@{}, Status: {}, Live: {can_live}",
@@ -1911,12 +1953,12 @@ pub fn draw_display_drawer(
                                     }
                                     ui.horizontal(|ui| {
                                         let gap = tokens::space::SM;
-                                        left_field_label(ui, short_label_w, 24.0, "Judul", palette.text_muted);
+                                        left_field_label(ui, short_label_w, 24.0, t.ls_title, palette.text_muted);
                                         let w = (ui.available_width() - gap).max(110.0);
                                         ui.add_sized(
                                             Vec2::new(w, 24.0),
                                             egui::TextEdit::singleline(&mut live_ui.tt_slabs_title)
-                                                .hint_text("Judul live TikTok..."),
+                                                .hint_text(t.ls_title_hint),
                                         );
                                     });
                                     ui.horizontal(|ui| {
@@ -1927,13 +1969,13 @@ pub fn draw_display_drawer(
                                         ui.add_sized(
                                             Vec2::new(w, 24.0),
                                             egui::TextEdit::singleline(&mut live_ui.tt_slabs_game_query)
-                                                .hint_text("Cari game (mis. PUBG)"),
+                                                .hint_text(t.ls_search_game_hint),
                                         );
                                         if ui
                                             .add_enabled(
                                                 !live_ui.tt_slabs_busy && !live_ui.tt_slabs_token.trim().is_empty(),
                                                 egui::Button::new(semibold(
-                                                    "Cari",
+                                                    t.ls_find,
                                                     tokens::text::CAPTION,
                                                     palette.text_primary,
                                                 ))
@@ -1972,7 +2014,7 @@ pub fn draw_display_drawer(
                                             live_ui.tt_slabs_game_suggestions.clear();
                                         }
                                     }
-                                    ui.checkbox(&mut live_ui.tt_slabs_mature, "Konten dewasa (18+)");
+                                    ui.checkbox(&mut live_ui.tt_slabs_mature, t.ls_mature_content);
                                 }
                                 ui.add_space(tokens::space::XS);
                             }
@@ -1989,7 +2031,7 @@ pub fn draw_display_drawer(
                                 ui,
                                 setting_label_w,
                                 24.0,
-                                "Resolusi",
+                                t.ls_resolution,
                                 palette.text_secondary,
                             );
                             let combo_w = (ui.available_width() - gap).max(96.0);
@@ -2008,28 +2050,30 @@ pub fn draw_display_drawer(
                         });
                     });
 
-                    ui.horizontal(|ui| {
-                        let gap = tokens::space::SM;
-                        left_field_label(
-                            ui,
-                            setting_label_w,
-                            24.0,
-                            "Bitrate",
-                            palette.text_secondary,
-                        );
-                        let combo_w = (ui.available_width() - gap).max(96.0);
-                        egui::ComboBox::from_id_salt("live-stream-bitrate")
-                            .selected_text(format!("{} kbps", live_ui.video_bitrate_kbps))
-                            .width(combo_w)
-                            .show_ui(ui, |ui| {
-                                for kbps in [2500u32, 4500, 6000, 8000] {
-                                    ui.selectable_value(
-                                        &mut live_ui.video_bitrate_kbps,
-                                        kbps,
-                                        format!("{kbps} kbps"),
-                                    );
-                                }
-                            });
+                    ui.add_enabled_ui(!is_live, |ui| {
+                        ui.horizontal(|ui| {
+                            let gap = tokens::space::SM;
+                            left_field_label(
+                                ui,
+                                setting_label_w,
+                                24.0,
+                                "Bitrate",
+                                palette.text_secondary,
+                            );
+                            let combo_w = (ui.available_width() - gap).max(96.0);
+                            egui::ComboBox::from_id_salt("live-stream-bitrate")
+                                .selected_text(format!("{} kbps", live_ui.video_bitrate_kbps))
+                                .width(combo_w)
+                                .show_ui(ui, |ui| {
+                                    for kbps in [4500u32, 6000, 8000, 9000, 12000, 15000, 18000] {
+                                        ui.selectable_value(
+                                            &mut live_ui.video_bitrate_kbps,
+                                            kbps,
+                                            format!("{kbps} kbps"),
+                                        );
+                                    }
+                                });
+                        });
                     });
 
                     ui.horizontal(|ui| {
@@ -2082,9 +2126,7 @@ pub fn draw_display_drawer(
                     // Status indicator
                     let (status_text, status_color) = match &live_ui.status {
                         StreamStatus::Offline => ("Offline".to_string(), palette.text_muted),
-                        StreamStatus::Connecting => {
-                            ("Menghubungkan...".to_string(), palette.accent)
-                        }
+                        StreamStatus::Connecting => (t.ls_connecting.to_string(), palette.accent),
                         StreamStatus::Live => {
                             let mins = live_ui.elapsed_secs / 60;
                             let secs = live_ui.elapsed_secs % 60;
@@ -2094,22 +2136,33 @@ pub fn draw_display_drawer(
                                 format!(" • {}", live_ui.active_encoder)
                             };
                             let n = live_ui.active_target_count.max(1);
+                            let dest = if n == 1 {
+                                t.ls_target_singular
+                            } else {
+                                t.ls_target_plural
+                            };
                             (
-                                format!("LIVE {mins:02}:{secs:02} • {n} tujuan{enc}"),
+                                format!("LIVE {mins:02}:{secs:02} • {n} {dest}{enc}"),
                                 palette.danger,
                             )
                         }
                         StreamStatus::Reconnecting { attempt } => (
-                            format!("Menyambung ulang ({attempt}/3)..."),
+                            format!("{} ({attempt}/3)...", t.ls_reconnecting),
                             palette.warning,
                         ),
                         StreamStatus::Error(msg) => (format!("Error: {msg}"), palette.danger),
                     };
-                    ui.label(
-                        RichText::new(status_text)
-                            .size(tokens::text::CAPTION)
-                            .color(status_color),
-                    );
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 14.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, status_color);
+                        ui.label(
+                            RichText::new(status_text)
+                                .size(tokens::text::CAPTION)
+                                .color(status_color),
+                        );
+                    });
                     if let Some(warn_msg) = &live_ui.active_warning {
                         ui.label(
                             RichText::new(warn_msg)
@@ -2122,9 +2175,9 @@ pub fn draw_display_drawer(
 
                     // Primary action: Start / Stop Live (32pt height for clear hierarchy)
                     let (btn_lbl, btn_fill) = if is_live {
-                        ("Stop Live", palette.danger)
+                        (t.ls_stop_live, palette.danger)
                     } else {
-                        ("Start Live", palette.accent)
+                        (t.ls_start_live, palette.accent)
                     };
                     let btn_w = ui.available_width().max(88.0);
                     if ui
@@ -2139,30 +2192,6 @@ pub fn draw_display_drawer(
                         .clicked()
                     {
                         actions.toggle_live_stream = true;
-                    }
-
-                    // Secondary action: toggle dedicated Live Chat side panel
-                    let chat_btn_lbl = if live_ui.chat_panel_open {
-                        "Tutup Panel Live Chat"
-                    } else {
-                        "Buka Panel Live Chat"
-                    };
-                    if ui
-                        .add_sized(
-                            Vec2::new(btn_w, 28.0),
-                            egui::Button::new(semibold(
-                                chat_btn_lbl,
-                                tokens::text::CAPTION,
-                                palette.text_primary,
-                            ))
-                            .fill(palette.control_bg)
-                            .stroke(Stroke::new(1.0, palette.border))
-                            .corner_radius(CornerRadius::same(tokens::radius::MD)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        actions.toggle_chat_panel = true;
                     }
                 },
             );

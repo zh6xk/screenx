@@ -469,7 +469,7 @@ impl FrameStore {
         Arc::new(Self {
             latest: Mutex::new(None),
             latest_yuv: Mutex::new(None),
-            yuv_pacing_queue: Mutex::new(VecDeque::with_capacity(3)),
+            yuv_pacing_queue: Mutex::new(VecDeque::with_capacity(2)),
             pacing_queue_drops: AtomicU64::new(0),
             smooth_vsync_enabled: AtomicBool::new(true),
             image_pool: Mutex::new(Vec::with_capacity(2)),
@@ -718,10 +718,10 @@ impl FrameStore {
         if self.smooth_vsync_enabled.load(Ordering::Relaxed) {
             let now_qpc = qpc_now_ticks();
             let mut q = self.yuv_pacing_queue.lock();
-            // 3-slot micro-jitter pacing buffer: prevents frame overwrites while `screenx-video-stage`
-            // sleeps until hardware VBlank and activates `remaining_in_queue >= 2` catch-up servo.
+            // 2-slot micro-jitter pacing buffer: prevents frame overwrites while `screenx-video-stage`
+            // sleeps until hardware VBlank while bounding worst-case queue lag to 1 extra frame.
             let mut dropped = 0u64;
-            while q.len() >= 3 {
+            while q.len() >= 2 {
                 q.pop_front();
                 dropped += 1;
             }
@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     #[test]
-    fn test_yuv_pacing_queue_buffers_up_to_3_frames_without_overwriting_first() {
+    fn test_yuv_pacing_queue_buffers_up_to_2_frames_without_overwriting_first() {
         let store = FrameStore::new();
         let make_frame = |seq: u64| {
             YuvVideoFrame::from_packed(
@@ -1520,36 +1520,30 @@ mod tests {
             )
         };
 
-        // NativeSmooth mode (default): pushing 3 frames preserves frame #1, #2, #3 in FIFO order.
+        // NativeSmooth mode (default): pushing 2 frames preserves frame #1 and #2 in FIFO order.
         store.set_smooth_vsync_enabled(true);
         store.push_yuv_frame(make_frame(1), "H.264", "USB");
         store.push_yuv_frame(make_frame(2), "H.264", "USB");
-        store.push_yuv_frame(make_frame(3), "H.264", "USB");
-        assert_eq!(store.paced_yuv_len(), 3);
+        assert_eq!(store.paced_yuv_len(), 2);
         assert_eq!(store.take_pacing_queue_drops(), 0);
 
         let (f1, _, rem1) = store.pop_paced_yuv().expect("frame 1");
         assert_eq!(f1.seq, 1);
-        assert_eq!(rem1, 2); // Enables NativeVSyncPacer `remaining_in_queue >= 2` catch-up servo
+        assert_eq!(rem1, 1); // Enables NativeVSyncPacer `remaining_in_queue >= 1` catch-up servo
 
         let (f2, _, rem2) = store.pop_paced_yuv().expect("frame 2");
         assert_eq!(f2.seq, 2);
-        assert_eq!(rem2, 1);
-
-        let (f3, _, rem3) = store.pop_paced_yuv().expect("frame 3");
-        assert_eq!(f3.seq, 3);
-        assert_eq!(rem3, 0);
+        assert_eq!(rem2, 0);
         assert!(store.pop_paced_yuv().is_none());
 
-        // Pushing 4 frames caps queue at 3 by evicting only the oldest (#10), keeping #11..#13.
-        for seq in 10..=13 {
+        // Pushing 3 frames caps queue at 2 by evicting only the oldest (#10), keeping #11..#12.
+        for seq in 10..=12 {
             store.push_yuv_frame(make_frame(seq), "H.264", "USB");
         }
-        assert_eq!(store.paced_yuv_len(), 3);
+        assert_eq!(store.paced_yuv_len(), 2);
         assert_eq!(store.take_pacing_queue_drops(), 1);
         assert_eq!(store.pop_paced_yuv().unwrap().0.seq, 11);
         assert_eq!(store.pop_paced_yuv().unwrap().0.seq, 12);
-        assert_eq!(store.pop_paced_yuv().unwrap().0.seq, 13);
 
         // LowLatency / Off mode (`smooth_vsync_enabled = false`): bypasses pacing queue cleanly.
         store.set_smooth_vsync_enabled(false);

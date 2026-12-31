@@ -31,6 +31,8 @@ pub const DEFAULT_CLIENT_SECRET: &str = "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";
 
 const OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/youtube";
 const MAX_HTTP_BYTES: usize = 1024 * 1024;
+const MAX_YT_HTML_BYTES: usize = 3 * 1024 * 1024;
+const WEB_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct YouTubeOAuthConfig {
@@ -48,6 +50,14 @@ pub struct YouTubeOAuthConfig {
     pub channel_title: String,
     #[serde(default)]
     pub channel_id: String,
+    #[serde(default)]
+    pub cached_rtmp_url: String,
+    #[serde(default)]
+    pub cached_stream_key: String,
+    /// When false (default = OBS 0-quota mode), pushes straight to the persistent YouTube
+    /// stream key without calling `liveBroadcasts` create/bind/transition APIs (~154 units/stream).
+    #[serde(default)]
+    pub auto_broadcast_api: bool,
 }
 
 impl YouTubeOAuthConfig {
@@ -121,6 +131,8 @@ pub fn clear_tokens(cfg: &mut YouTubeOAuthConfig) {
     cfg.expires_at = 0;
     cfg.channel_title.clear();
     cfg.channel_id.clear();
+    cfg.cached_rtmp_url.clear();
+    cfg.cached_stream_key.clear();
     save_config(cfg);
 }
 
@@ -459,23 +471,31 @@ pub fn fetch_stream_ingestion() -> Result<(String, String)> {
         None,
     )?;
     if !(200..300).contains(&status) {
-        return Err(anyhow!("Gagal mengambil stream key YouTube (HTTP {status})."));
+        let body_str = String::from_utf8_lossy(&body);
+        if body_str.contains("quotaExceeded") {
+            return Err(anyhow!(
+                "Daily YouTube API quota exceeded (resets 15:00 WIB). Paste your Stream Key manually from YouTube Studio."
+            ));
+        }
+        return Err(anyhow!("Failed to fetch YouTube stream key (HTTP {status})."));
     }
     let json: Value = serde_json::from_slice(&body)?;
     let items = json
         .get("items")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("Tidak ada live stream ditemukan di akun YouTube ini."))?;
+        .ok_or_else(|| anyhow!("No live stream found on this YouTube account."))?;
 
     for item in items {
         let Some(info) = item.get("cdn").and_then(|c| c.get("ingestionInfo")) else {
             continue;
         };
+        // Prefer standard `rtmp://` (`ingestionAddress`) to match StreamPlatform::YouTube and
+        // avoid FFmpeg Schannel TLS hostname mismatches on `rtmps://a.rtmp.youtube.com`.
         let url = info
-            .get("rtmpsIngestionAddress")
+            .get("ingestionAddress")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .or_else(|| info.get("ingestionAddress").and_then(|v| v.as_str()))
+            .or_else(|| info.get("rtmpsIngestionAddress").and_then(|v| v.as_str()))
             .unwrap_or("")
             .trim()
             .to_string();
@@ -486,6 +506,9 @@ pub fn fetch_stream_ingestion() -> Result<(String, String)> {
             .trim()
             .to_string();
         if !url.is_empty() && !key.is_empty() {
+            cfg.cached_rtmp_url = url.clone();
+            cfg.cached_stream_key = key.clone();
+            save_config(&cfg);
             return Ok((url, key));
         }
     }
@@ -542,7 +565,12 @@ pub fn ensure_broadcast_ready(title_hint: &str) -> Result<String> {
         None,
     )?;
     if !(200..300).contains(&st_s) {
-        return Err(anyhow!("Gagal membaca liveStream YouTube (HTTP {st_s})."));
+        if String::from_utf8_lossy(&body_s).contains("quotaExceeded") {
+            return Err(anyhow!(
+                "Daily YouTube API quota exceeded (resets 15:00 WIB). Paste your Stream Key manually from YouTube Studio."
+            ));
+        }
+        return Err(anyhow!("Failed to read YouTube liveStream (HTTP {st_s})."));
     }
     let js: Value = serde_json::from_slice(&body_s)?;
     let stream_id = js
@@ -604,8 +632,13 @@ pub fn ensure_broadcast_ready(title_hint: &str) -> Result<String> {
     )?;
     if !(200..300).contains(&st_c) {
         let snippet = String::from_utf8_lossy(&body_c);
+        if snippet.contains("quotaExceeded") {
+            return Err(anyhow!(
+                "Daily YouTube API quota exceeded (resets 15:00 WIB). Start your broadcast from YouTube Studio instead."
+            ));
+        }
         return Err(anyhow!(
-            "Gagal membuat siaran YouTube (HTTP {st_c}): {}",
+            "Failed to create YouTube broadcast (HTTP {st_c}): {}",
             snippet.chars().take(120).collect::<String>()
         ));
     }
@@ -635,170 +668,365 @@ pub fn ensure_broadcast_ready(title_hint: &str) -> Result<String> {
     Ok(broadcast_id)
 }
 
-/// Starts a lightweight native Rust background poller that reads real YouTube Live Chat
-/// messages via the official YouTube Data API v3 (`liveChat/messages`) using the user's
-/// Google OAuth token. Zero cookies, zero Python, zero WebView RAM.
+fn extract_json_str_after(haystack: &str, needle: &str) -> Option<String> {
+    let pos = haystack.find(needle)?;
+    let rest = &haystack[pos + needle.len()..];
+    let end = rest.find('"')?;
+    let val = &rest[..end];
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn extract_youtube_video_id_from_html(html: &str) -> Option<String> {
+    for needle in [
+        "\"canonicalUrl\":\"https://www.youtube.com/watch?v=",
+        "<link rel=\"canonical\" href=\"https://www.youtube.com/watch?v=",
+        "\"videoId\":\"",
+    ] {
+        if let Some(val) = extract_json_str_after(html, needle) {
+            let vid: String = val.chars().take(11).collect();
+            if vid.len() == 11
+                && vid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Some(vid);
+            }
+        }
+    }
+    None
+}
+
+fn extract_innertube_chat_params(html: &str) -> (Option<String>, Option<String>) {
+    let api_key = extract_json_str_after(html, "\"INNERTUBE_API_KEY\":\"");
+    let continuation = html
+        .find("\"liveChatRenderer\"")
+        .and_then(|pos| {
+            let end = (pos + 4096).min(html.len());
+            let mut slice_end = end;
+            while slice_end > pos && !html.is_char_boundary(slice_end) {
+                slice_end -= 1;
+            }
+            extract_json_str_after(&html[pos..slice_end], "\"continuation\":\"")
+        })
+        .or_else(|| {
+            if html.contains("liveChatContinuation") || html.contains("live_chat") {
+                extract_json_str_after(html, "\"continuation\":\"")
+            } else {
+                None
+            }
+        });
+    (api_key, continuation)
+}
+
+fn youtube_text_from_runs(runs: &[Value]) -> String {
+    let mut out = String::new();
+    for r in runs {
+        if let Some(t) = r.get("text").and_then(|v| v.as_str()) {
+            out.push_str(t);
+        } else if let Some(emoji) = r.get("emoji") {
+            if let Some(sc) = emoji
+                .get("shortcuts")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+            {
+                out.push_str(sc);
+            } else if let Some(eid) = emoji.get("emojiId").and_then(|v| v.as_str()) {
+                out.push_str(eid);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+struct InnerTubeChatBatch {
+    messages: Vec<crate::streamer::ChatMessage>,
+    next: Option<(String, u64)>,
+}
+
+fn parse_innertube_chat_response(
+    json: &Value,
+    seen_ids: &mut std::collections::HashSet<String>,
+    is_first_page: bool,
+) -> Option<InnerTubeChatBatch> {
+    let lc = json
+        .get("continuationContents")
+        .and_then(|c| c.get("liveChatContinuation"))?;
+
+    let mut msgs = Vec::new();
+    if let Some(actions) = lc.get("actions").and_then(|v| v.as_array()) {
+        let show_backlog = !is_first_page || actions.len() <= 20;
+        for act in actions {
+            let Some(item) = act
+                .get("addChatItemAction")
+                .and_then(|a| a.get("item"))
+                .and_then(|i| i.get("liveChatTextMessageRenderer"))
+            else {
+                continue;
+            };
+            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if !id.is_empty() && !seen_ids.insert(id.to_string()) {
+                continue;
+            }
+            if seen_ids.len() > 2000 {
+                seen_ids.clear();
+                if !id.is_empty() {
+                    seen_ids.insert(id.to_string());
+                }
+            }
+            if !show_backlog {
+                continue;
+            }
+            let runs = item
+                .get("message")
+                .and_then(|m| m.get("runs"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[]);
+            let text = youtube_text_from_runs(runs);
+            if text.is_empty() {
+                continue;
+            }
+            let author_raw = item
+                .get("authorName")
+                .and_then(|a| a.get("simpleText"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("YouTube");
+            msgs.push(crate::streamer::ChatMessage {
+                platform: crate::streamer::StreamPlatform::YouTube,
+                author: crate::streamer::format_handle(author_raw),
+                text: text.chars().take(280).collect(),
+            });
+        }
+    }
+
+    let mut next_cont: Option<(String, u64)> = None;
+    if let Some(conts) = lc.get("continuations").and_then(|v| v.as_array()) {
+        for c in conts {
+            for k in [
+                "invalidationContinuationData",
+                "timedContinuationData",
+                "liveChatReplayContinuationData",
+            ] {
+                if let Some(obj) = c.get(k)
+                    && let Some(tok) = obj
+                        .get("continuation")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                {
+                    let wait_ms = obj
+                        .get("timeoutMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(2000)
+                        .clamp(1500, 5000);
+                    next_cont = Some((tok.to_string(), wait_ms));
+                    break;
+                }
+            }
+            if next_cont.is_some() {
+                break;
+            }
+        }
+    }
+
+    Some(InnerTubeChatBatch {
+        messages: msgs,
+        next: next_cont,
+    })
+}
+
+fn sleep_interruptible(ms: u64, stop_flag: &AtomicBool) -> bool {
+    let ticks = (ms / 100).max(1);
+    for _ in 0..ticks {
+        if stop_flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+/// Starts a pure-Rust zero-quota YouTube Live Chat poller using YouTube's public InnerTube
+/// web endpoint over `winhttp.dll`. Zero YouTube Data API v3 quota, zero Python, zero WebView.
 pub fn spawn_live_chat_poller(
     buffer: Arc<parking_lot::Mutex<crate::streamer::LiveChatBuffer>>,
     status_out: Arc<parking_lot::Mutex<String>>,
     stop_flag: Arc<AtomicBool>,
+    target_hint: Option<String>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         use std::collections::HashSet;
         let mut seen_ids: HashSet<String> = HashSet::new();
-        let mut live_chat_id: Option<String> = None;
-        let mut page_token: Option<String> = None;
-        let mut is_first_page = true;
+        let web_get_hdrs =
+            "Accept: text/html,application/xhtml+xml\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\nCookie: SOCS=CAI\r\n";
+        let web_post_hdrs =
+            "Content-Type: application/json\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nOrigin: https://www.youtube.com\r\n";
 
         *status_out.lock() = "YT: Mencari live aktif...".to_string();
 
         while !stop_flag.load(Ordering::Relaxed) {
-            let mut cfg = load_config();
-            if !cfg.is_logged_in() {
-                *status_out.lock() = "YT: Login dulu".to_string();
-                break;
+            // Resolve channel live path (UC... channel_id or @handle) using 0 API quota.
+            let mut live_path: Option<String> = None;
+            if let Some(ref hint) = target_hint {
+                let h = hint.trim();
+                if h.starts_with("UC") && h.len() == 24 {
+                    live_path = Some(format!("/channel/{h}/live"));
+                } else if h.starts_with('@') {
+                    live_path = Some(format!("/{h}/live"));
+                }
             }
-            let Ok(token) = ensure_valid_access_token(&mut cfg) else {
-                *status_out.lock() = "YT: Token perlu login ulang".to_string();
-                break;
-            };
-            let hdr = format!("Authorization: Bearer {token}\r\nAccept: application/json\r\n");
+            if live_path.is_none() {
+                let mut cfg = load_config();
+                if cfg.channel_id.trim().is_empty()
+                    && cfg.is_logged_in()
+                    && let Ok(tok) = ensure_valid_access_token(&mut cfg)
+                    && let Ok((id, title)) = fetch_channel_info(&tok)
+                    && !id.is_empty()
+                {
+                    cfg.channel_id = id;
+                    if cfg.channel_title.trim().is_empty() {
+                        cfg.channel_title = title;
+                    }
+                    save_config(&cfg);
+                }
+                let cid = cfg.channel_id.trim();
+                if cid.starts_with("UC") {
+                    live_path = Some(format!("/channel/{cid}/live"));
+                }
+            }
 
-            if live_chat_id.is_none() {
-                let mut found: Option<String> = None;
-                for st_filter in ["active", "upcoming"] {
-                    let path = format!(
-                        "/youtube/v3/liveBroadcasts?broadcastStatus={st_filter}&part=snippet"
-                    );
-                    if let Ok((st, body)) = winhttp_request("GET", "www.googleapis.com", &path, &hdr, None)
-                        && (200..300).contains(&st)
-                        && let Ok(json) = serde_json::from_slice::<Value>(&body)
-                        && let Some(items) = json.get("items").and_then(|v| v.as_array())
-                    {
-                        for item in items {
-                            if let Some(cid) = item
-                                .get("snippet")
-                                .and_then(|s| s.get("liveChatId"))
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                            {
-                                found = Some(cid.to_string());
-                                break;
+            let Some(channel_live_path) = live_path else {
+                *status_out.lock() = "YT: Login dulu".to_string();
+                return;
+            };
+
+            let Ok((st, body)) = winhttp_request_with_opts(
+                "GET",
+                "www.youtube.com",
+                &channel_live_path,
+                WEB_USER_AGENT,
+                web_get_hdrs,
+                None,
+                MAX_YT_HTML_BYTES,
+            ) else {
+                *status_out.lock() = "YT: Standby (jaringan)".to_string();
+                if sleep_interruptible(8000, &stop_flag) {
+                    return;
+                }
+                continue;
+            };
+            if !(200..300).contains(&st) {
+                *status_out.lock() = format!("YT: Standby (HTTP {st})");
+                if sleep_interruptible(12_000, &stop_flag) {
+                    return;
+                }
+                continue;
+            }
+
+            let html = String::from_utf8_lossy(&body);
+            let is_live = html.contains("\"isLiveNow\":true")
+                || html.contains("\"isLive\":true")
+                || html.contains("\"liveChatRenderer\"");
+            if !is_live {
+                *status_out.lock() = "YT: Standby (belum live)".to_string();
+                if sleep_interruptible(12_000, &stop_flag) {
+                    return;
+                }
+                continue;
+            }
+
+            let (mut api_key, mut continuation) = extract_innertube_chat_params(&html);
+            if continuation.is_none()
+                && let Some(vid) = extract_youtube_video_id_from_html(&html)
+                && let Ok((cst, cbody)) = winhttp_request_with_opts(
+                    "GET",
+                    "www.youtube.com",
+                    &format!("/live_chat?v={vid}"),
+                    WEB_USER_AGENT,
+                    web_get_hdrs,
+                    None,
+                    MAX_YT_HTML_BYTES,
+                )
+                && (200..300).contains(&cst)
+            {
+                let chtml = String::from_utf8_lossy(&cbody);
+                let (k2, c2) = extract_innertube_chat_params(&chtml);
+                if api_key.is_none() {
+                    api_key = k2;
+                }
+                continuation = c2;
+            }
+
+            let (Some(key), Some(mut cont)) = (api_key, continuation) else {
+                *status_out.lock() = "YT: Chat belum aktif, cek lagi...".to_string();
+                if sleep_interruptible(8000, &stop_flag) {
+                    return;
+                }
+                continue;
+            };
+
+            *status_out.lock() = "YT: Terhubung".to_string();
+            let mut is_first_page = true;
+            let api_path = format!("/youtubei/v1/live_chat/get_live_chat?key={}", url_encode(&key));
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let payload = format!(
+                    r#"{{"context":{{"client":{{"clientName":"WEB","clientVersion":"2.20250101.00.00"}}}},"continuation":{}}}"#,
+                    json_escape(&cont),
+                );
+                match winhttp_request_with_opts(
+                    "POST",
+                    "www.youtube.com",
+                    &api_path,
+                    WEB_USER_AGENT,
+                    web_post_hdrs,
+                    Some(payload.as_bytes()),
+                    MAX_HTTP_BYTES,
+                ) {
+                    Ok((pst, pbody)) if (200..300).contains(&pst) => {
+                        let Ok(json) = serde_json::from_slice::<Value>(&pbody) else {
+                            break;
+                        };
+                        let Some(batch) =
+                            parse_innertube_chat_response(&json, &mut seen_ids, is_first_page)
+                        else {
+                            *status_out.lock() = "YT: Live selesai".to_string();
+                            break;
+                        };
+                        is_first_page = false;
+                        if !batch.messages.is_empty() {
+                            let mut buf = buffer.lock();
+                            for m in batch.messages {
+                                buf.push(m);
                             }
                         }
+                        let Some((next_tok, wait_ms)) = batch.next else {
+                            break;
+                        };
+                        cont = next_tok;
+                        if sleep_interruptible(wait_ms, &stop_flag) {
+                            return;
+                        }
                     }
-                    if found.is_some() {
+                    Ok((pst, _)) => {
+                        *status_out.lock() = format!("YT: Reconnect (HTTP {pst})");
+                        if sleep_interruptible(6000, &stop_flag) {
+                            return;
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        *status_out.lock() = "YT: Standby (jaringan)".to_string();
+                        if sleep_interruptible(6000, &stop_flag) {
+                            return;
+                        }
                         break;
                     }
                 }
-                if let Some(cid) = found {
-                    live_chat_id = Some(cid);
-                    page_token = None;
-                    is_first_page = true;
-                    *status_out.lock() = "YT: Terhubung".to_string();
-                } else {
-                    *status_out.lock() = "YT: Standby (belum live)".to_string();
-                    for _ in 0..50 {
-                        if stop_flag.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    continue;
-                }
-            }
-
-            let Some(ref cid) = live_chat_id else {
-                continue;
-            };
-            let mut path = format!(
-                "/youtube/v3/liveChat/messages?liveChatId={}&part=snippet,authorDetails&maxResults=200",
-                url_encode(cid)
-            );
-            if let Some(ref pt) = page_token {
-                path.push_str(&format!("&pageToken={}", url_encode(pt)));
-            }
-
-            let mut wait_ms: u64 = 1500;
-            match winhttp_request("GET", "www.googleapis.com", &path, &hdr, None) {
-                Ok((st, body)) if (200..300).contains(&st) => {
-                    if let Ok(json) = serde_json::from_slice::<Value>(&body) {
-                        *status_out.lock() = "YT: Terhubung".to_string();
-                        if let Some(ms) = json.get("pollingIntervalMillis").and_then(|v| v.as_u64()) {
-                            wait_ms = ms.clamp(1200, 4000);
-                        }
-                        if let Some(next_pt) = json
-                            .get("nextPageToken")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                        {
-                            page_token = Some(next_pt.to_string());
-                        }
-                        if let Some(items) = json.get("items").and_then(|v| v.as_array()) {
-                            let mut buf = buffer.lock();
-                            for item in items {
-                                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                if !id.is_empty() && !seen_ids.insert(id.to_string()) {
-                                    continue;
-                                }
-                                if seen_ids.len() > 2000 {
-                                    seen_ids.clear();
-                                    if !id.is_empty() {
-                                        seen_ids.insert(id.to_string());
-                                    }
-                                }
-                                // Push existing recent chat messages even on first poll so user sees live messages right away.
-                                let text = item
-                                    .get("snippet")
-                                    .and_then(|s| s.get("displayMessage"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .trim();
-                                if text.is_empty() {
-                                    continue;
-                                }
-                                let author_raw = item
-                                    .get("authorDetails")
-                                    .and_then(|a| a.get("displayName"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("YouTube");
-                                if !is_first_page || items.len() <= 20 {
-                                    buf.push(crate::streamer::ChatMessage {
-                                        platform: crate::streamer::StreamPlatform::YouTube,
-                                        author: crate::streamer::format_handle(author_raw),
-                                        text: text.chars().take(280).collect(),
-                                    });
-                                }
-                            }
-                            if is_first_page {
-                                is_first_page = false;
-                            }
-                        }
-                    }
-                }
-                Ok((403 | 404, _)) => {
-                    // Broadcast ended or chat disabled -> re-scan for next active broadcast calmly.
-                    live_chat_id = None;
-                    page_token = None;
-                    *status_out.lock() = "YT: Standby (menunggu live)".to_string();
-                    wait_ms = 5000;
-                }
-                Ok((st, _)) => {
-                    *status_out.lock() = format!("YT: Standby (HTTP {st})");
-                    wait_ms = 5000;
-                }
-                Err(_) => {
-                    *status_out.lock() = "YT: Standby (jaringan)".to_string();
-                    wait_ms = 5000;
-                }
-            }
-
-            let ticks = (wait_ms / 100).max(1);
-            for _ in 0..ticks {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(100));
             }
         }
     })
@@ -861,6 +1089,27 @@ fn winhttp_request(
     extra_headers: &str,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>)> {
+    winhttp_request_with_opts(
+        method,
+        host,
+        path_and_query,
+        "ScreenX/1.0",
+        extra_headers,
+        body,
+        MAX_HTTP_BYTES,
+    )
+}
+
+#[cfg(windows)]
+fn winhttp_request_with_opts(
+    method: &str,
+    host: &str,
+    path_and_query: &str,
+    user_agent: &str,
+    extra_headers: &str,
+    body: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
     type HInternet = *mut c_void;
     type WinHttpOpenFn =
         unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> HInternet;
@@ -916,7 +1165,7 @@ fn winhttp_request(
         let read_data: libloading::Symbol<WinHttpReadDataFn> = lib.get(b"WinHttpReadData")?;
         let close: libloading::Symbol<WinHttpCloseHandleFn> = lib.get(b"WinHttpCloseHandle")?;
 
-        let ua = wide("ScreenX/1.0");
+        let ua = wide(user_agent);
         let h_session = open(
             ua.as_ptr(),
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -1001,7 +1250,7 @@ fn winhttp_request(
                 break;
             }
             let chunk_len = avail.min(16 * 1024) as usize;
-            if out.len() + chunk_len > MAX_HTTP_BYTES {
+            if out.len() + chunk_len > max_bytes {
                 break;
             }
             let start = out.len();
@@ -1037,4 +1286,83 @@ fn winhttp_request(
     _body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>)> {
     Err(anyhow!("Fitur ini hanya tersedia di Windows."))
+}
+
+#[cfg(not(windows))]
+fn winhttp_request_with_opts(
+    _method: &str,
+    _host: &str,
+    _path_and_query: &str,
+    _user_agent: &str,
+    _extra_headers: &str,
+    _body: Option<&[u8]>,
+    _max_bytes: usize,
+) -> Result<(u16, Vec<u8>)> {
+    Err(anyhow!("Fitur ini hanya tersedia di Windows."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn test_innertube_extract_and_parse_chat() {
+        let html = r#"{"INNERTUBE_API_KEY":"AIzaTestKey123","liveChatRenderer":{"continuations":[{"reloadContinuationData":{"continuation":"CONT_INIT_1"}}]},"videoId":"dQw4w9WgXcQ"}"#;
+        let (key, cont) = extract_innertube_chat_params(html);
+        assert_eq!(key.as_deref(), Some("AIzaTestKey123"));
+        assert_eq!(cont.as_deref(), Some("CONT_INIT_1"));
+        assert_eq!(
+            extract_youtube_video_id_from_html(html).as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+
+        let resp: Value = serde_json::json!({
+            "continuationContents": {
+                "liveChatContinuation": {
+                    "actions": [
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "id": "msg-1",
+                                        "authorName": {"simpleText": "@Ibra"},
+                                        "message": {
+                                            "runs": [
+                                                {"text": "mantap "},
+                                                {"emoji": {"shortcuts": [":fire:"]}}
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    ],
+                    "continuations": [
+                        {"timedContinuationData": {"continuation": "CONT_NEXT_2", "timeoutMs": 2500}}
+                    ]
+                }
+            }
+        });
+        let mut seen = HashSet::new();
+        let batch = parse_innertube_chat_response(&resp, &mut seen, true).unwrap();
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].author, "Ibra");
+        assert_eq!(batch.messages[0].text, "mantap :fire:");
+        assert_eq!(batch.next, Some(("CONT_NEXT_2".to_string(), 2500)));
+
+        // Duplicate ID is ignored on replay
+        let batch2 = parse_innertube_chat_response(&resp, &mut seen, false).unwrap();
+        assert!(batch2.messages.is_empty());
+    }
+
+    #[test]
+    fn test_oauth_config_cache_defaults_backward_compat() {
+        let legacy = r#"{"refresh_token":"rt","channel_id":"UC1234567890123456789012"}"#;
+        let cfg: YouTubeOAuthConfig = serde_json::from_str(legacy).unwrap();
+        assert!(cfg.is_logged_in());
+        assert_eq!(cfg.cached_rtmp_url, "");
+        assert_eq!(cfg.cached_stream_key, "");
+        assert!(!cfg.auto_broadcast_api);
+    }
 }

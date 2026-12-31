@@ -430,8 +430,29 @@ fn download_and_verify_inner(
     Ok(final_path)
 }
 
+/// Formats installer CLI arguments for `ShellExecuteW`, quoting `/DIR=...` or any argument
+/// containing spaces (e.g. `C:\Program Files\ScreenX`).
+fn format_shell_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.contains(' ') || a.contains('\t') {
+                if let Some(dir) = a.strip_prefix("/DIR=") {
+                    format!("/DIR=\"{dir}\"")
+                } else {
+                    format!("\"{a}\"")
+                }
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Launches the verified silent Inno Setup installer detached so it survives ScreenX closing
 /// and automatically relaunches the updated ScreenX binary when finished.
+/// Falls back to UAC elevation (`ShellExecuteW("runas")`) when the installer requires admin
+/// (`ERROR_ELEVATION_REQUIRED` / os error 740).
 pub fn launch_silent_installer(installer_path: &Path) -> Result<(), String> {
     if !installer_path.exists() {
         return Err("Update installer file missing".to_string());
@@ -447,9 +468,44 @@ pub fn launch_silent_installer(installer_path: &Path) -> Result<(), String> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(CREATE_DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed launching updater: {e}"))?;
-    Ok(())
+    match cmd.spawn() {
+        Ok(_) => Ok(()),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(740) => {
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows::core::PCWSTR;
+            let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+            let file: Vec<u16> = installer_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let params_str = format_shell_args(&args);
+            let params: Vec<u16> = params_str
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let rc = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(file.as_ptr()),
+                    PCWSTR(params.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (rc.0 as isize) <= 32 {
+                return Err(format!(
+                    "Failed launching elevated updater (ShellExecute code {})",
+                    rc.0 as isize
+                ));
+            }
+            Ok(())
+        }
+        Err(e) => Err(format!("Failed launching updater: {e}")),
+    }
 }
 
 /// Opens an HTTPS release or installer download URL in the user's default browser.
@@ -973,5 +1029,11 @@ mod tests {
             r"E:\AI\screenX\target\release\screenx.exe",
         )));
         assert!(!dev_args.iter().any(|a| a.starts_with("/DIR=")));
+
+        let pf_args = build_silent_installer_args(Some(Path::new(
+            r"C:\Program Files\ScreenX\screenx.exe",
+        )));
+        let joined = format_shell_args(&pf_args);
+        assert!(joined.contains(r#"/DIR="C:\Program Files\ScreenX""#));
     }
 }

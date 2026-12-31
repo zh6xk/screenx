@@ -16,6 +16,7 @@ const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
 const AV_CODEC_FLAG_LOW_DELAY: c_int = 0x0008_0000;
 const AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX: c_int = 0x01;
 const FF_THREAD_FRAME: i64 = 1;
+const FF_THREAD_SLICE: i64 = 2;
 const AVERROR_EAGAIN: c_int = -11;
 
 #[repr(C)]
@@ -424,28 +425,29 @@ impl RawDecoderCtx {
             if ctx.is_null() {
                 bail!("Gagal mengalokasikan AVCodecContext");
             }
-            // Apple's AVEVideoEncoder encodes Native Retina High 4:4:4 (`1179x2556`, ~30-45 Mbps CABAC)
-            // as a SINGLE slice per frame (`slices = 1`, `bframes = 0`) with full in-loop deblocking.
-            // HEVC Main 4:4:4 RExt is ~48% heavier per frame than H.264 4:4:4 on i7-11800H
-            // (201 vs 298 fps @ threads=3), so grant HEVC 4:4:4 a 4th worker on >=8-thread CPUs
-            // (+1 frame / 16.7 ms pipeline depth) to keep heavy-motion gameplay comfortably >60 fps.
+            // Low-latency CPU threading tuned to Apple's single-slice AVEVideoEncoder (`bframes=0`):
+            // - H.264 & 4:2:0: `AV_CODEC_FLAG_LOW_DELAY` + `FF_THREAD_SLICE` yields 0-frame decoder
+            //   buffering (packet 1 -> frame 1 immediately, ~188 fps on 1179x2556 32 Mbps H.264 4:4:4).
+            // - HEVC 4:4:4: `FF_THREAD_FRAME` capped at 2 workers (1-frame depth vs 3) stays >77 fps
+            //   even on worst-case 45 Mbps single-slice scenes without dipping below 60 fps.
             let logical_cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let threads: i64 = if !is_h264 && is_444_stream && logical_cpus >= 8 {
-                4
-            } else if logical_cpus >= 6 {
-                3
+            let use_zero_delay_slice =
+                (is_h264 || !is_444_stream) && (logical_cpus >= 6 || !is_444_stream);
+            let (threads, thread_type, mode_label) = if use_zero_delay_slice {
+                let flags_ptr = ctx.add(0x40).cast::<c_int>();
+                flags_ptr.write_unaligned(flags_ptr.read_unaligned() | AV_CODEC_FLAG_LOW_DELAY);
+                (
+                    (logical_cpus.min(4) as i64).max(1),
+                    FF_THREAD_SLICE,
+                    "Zero-Delay Slice",
+                )
             } else {
-                2
+                (2i64, FF_THREAD_FRAME, "Low-Depth Frame")
             };
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), threads, 0);
-            let _ = (api.av_opt_set_int)(
-                ctx.cast(),
-                c"thread_type".as_ptr(),
-                FF_THREAD_FRAME,
-                0,
-            );
+            let _ = (api.av_opt_set_int)(ctx.cast(), c"thread_type".as_ptr(), thread_type, 0);
 
             if (api.avcodec_open2)(ctx, codec, ptr::null_mut()) < 0 {
                 let mut ctx_p = ctx;
@@ -472,7 +474,7 @@ impl RawDecoderCtx {
             }
             let codec_label = if is_h264 { "H.264" } else { "HEVC" };
             info!(
-                "In-process Multi-Core Frame CPU Decoder aktif (codec={codec_label}, 444={is_444_stream}, threads={threads}, avcodec-{})",
+                "In-process {mode_label} CPU Decoder aktif (codec={codec_label}, 444={is_444_stream}, threads={threads}, avcodec-{})",
                 api.avcodec_major
             );
             Ok(Self {
@@ -1475,10 +1477,24 @@ mod tests {
 
         let aus = split_aud_frames(&h264_444);
         let total_aus = aus.len();
+        let mut aus_iter = aus.into_iter();
+        let first_au = aus_iter.next().expect("first IDR AU");
+        dec_444.push_nal_nonblocking(first_au, true, &[]).unwrap();
+        let first_wait = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while frames_444.stats().frames_received == 0 && std::time::Instant::now() < first_wait {
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
+        if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) >= 6 {
+            assert_eq!(
+                frames_444.stats().frames_received,
+                1,
+                "H.264 4:4:4 zero-delay slice decoder must emit frame #1 immediately on packet #1!"
+            );
+        }
         let bench_t0 = std::time::Instant::now();
-        for (i, au) in aus.into_iter().enumerate() {
+        for au in aus_iter {
             // Simulate 64-slot non-blocking USB push across full 60-frame 32 Mbps CABAC 1-slice GOP
-            dec_444.push_nal_nonblocking(au, i == 0, &[]).unwrap();
+            dec_444.push_nal_nonblocking(au, false, &[]).unwrap();
         }
         let wait_drain = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while dec_444.in_flight() > 0 && std::time::Instant::now() < wait_drain {
@@ -1486,8 +1502,8 @@ mod tests {
         }
         dec_444.flush(std::time::Duration::from_millis(500));
         let elapsed_s = bench_t0.elapsed().as_secs_f64();
-        let throughput_fps = (total_aus as f64) / elapsed_s.max(0.001);
-        let avg_ms = (elapsed_s * 1000.0) / (total_aus as f64);
+        let throughput_fps = (total_aus.saturating_sub(1) as f64) / elapsed_s.max(0.001);
+        let avg_ms = (elapsed_s * 1000.0) / (total_aus.saturating_sub(1).max(1) as f64);
         let yf = frames_444.latest_yuv().expect("decoded YuvVideoFrame");
         let pool_len = frames_444.yuv_pool_handle().lock().len();
         println!(

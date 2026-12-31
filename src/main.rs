@@ -127,7 +127,9 @@ fn main() -> anyhow::Result<()> {
         .set_enabled(settings.replay_enabled);
 
     let audio = Arc::new(AudioPlayer::new_with_device(&settings.audio_output_device));
-    audio.set_replay_buffer(Some(Arc::clone(frames.replay_buffer())));
+    if settings.replay_enabled {
+        audio.set_replay_buffer(Some(Arc::clone(frames.replay_buffer())));
+    }
 
     let backend = backend::start_backend(
         Arc::clone(&frames),

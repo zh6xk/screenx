@@ -322,15 +322,30 @@ def extract_tiktok_username(raw: str) -> Optional[str]:
     return s or None
 
 
-def auto_detect_youtube_live_id(session: requests.Session) -> Optional[str]:
-    """Find active live video ID for the logged-in YouTube channel."""
-    channel_id, label = refresh_youtube_identity(session)
-
+def auto_detect_youtube_live_id(
+    session: requests.Session, target_hint: str = "", use_saved_identity: bool = True
+) -> Optional[str]:
+    """Find active live video ID for a channel_id, @handle, live URL, or saved login."""
     candidates: list[str] = []
-    if label.startswith("@"):
-        candidates.append(f"https://www.youtube.com/{label}/live")
-    if channel_id.startswith("UC"):
-        candidates.append(f"https://www.youtube.com/channel/{channel_id}/live")
+    hint = (target_hint or "").strip()
+    if hint:
+        if hint.startswith("http://") or hint.startswith("https://"):
+            candidates.append(hint)
+        elif hint.startswith("@"):
+            candidates.append(f"https://www.youtube.com/{hint}/live")
+        elif re.fullmatch(r"UC[A-Za-z0-9_-]{22}", hint):
+            candidates.append(f"https://www.youtube.com/channel/{hint}/live")
+
+    if use_saved_identity:
+        channel_id, label = refresh_youtube_identity(session)
+        if label.startswith("@"):
+            url = f"https://www.youtube.com/{label}/live"
+            if url not in candidates:
+                candidates.append(url)
+        if channel_id.startswith("UC"):
+            url = f"https://www.youtube.com/channel/{channel_id}/live"
+            if url not in candidates:
+                candidates.append(url)
 
     for url in candidates:
         try:
@@ -382,12 +397,15 @@ def run_youtube_worker(
 ) -> None:
     session = load_yt_session()
     seen_ids: set[str] = set()
+    clean_target = (raw_target or "").strip()
 
     while not stop_event.is_set():
-        video_id = extract_youtube_video_id(raw_target) if raw_target else None
-        if not video_id and auto_mode:
+        video_id = extract_youtube_video_id(clean_target) if clean_target else None
+        if not video_id and (auto_mode or clean_target):
             set_status("YT", "YT: Cek live...")
-            video_id = auto_detect_youtube_live_id(session)
+            video_id = auto_detect_youtube_live_id(
+                session, target_hint=clean_target, use_saved_identity=auto_mode
+            )
             if not video_id:
                 set_status("YT", "YT: Standby (belum live)")
                 stop_event.wait(12)

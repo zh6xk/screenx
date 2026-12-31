@@ -114,12 +114,20 @@ impl NativeVSyncPacer {
             let dt = arrival_qpc - self.last_arrival_qpc;
             let min_dt = (4.0 * ticks_per_ms) as i64;
             let max_dt = (50.0 * ticks_per_ms) as i64;
-            if dt >= min_dt && dt <= max_dt {
+            // Ignore 2x drop-eviction gaps while a queue backlog is present so `q_drops`
+            // cannot poison `ema_interval_qpc` upward into a permanent 59 fps lag trap.
+            let is_drop_gap = remaining_in_queue > 0 && (dt as f64) > self.ema_interval_qpc * 1.35;
+            if dt >= min_dt && dt <= max_dt && !is_drop_gap {
                 self.ema_interval_qpc = self.ema_interval_qpc * 0.90 + (dt as f64) * 0.10;
-                // Gentle crystal-rate attraction toward canonical iOS cadences (120 / 60 / 30 Hz)
+                // Crystal-rate attraction toward canonical iOS cadences (120 / 60 / 30 Hz);
+                // wider band when incoming `dt` already matches canon speeds 40->60 fps recovery.
                 for hz in [120.0_f64, 60.0, 30.0] {
                     let canon = (self.qpc_freq as f64) / hz;
-                    if ((self.ema_interval_qpc - canon) / canon).abs() < 0.035 {
+                    let ema_err = ((self.ema_interval_qpc - canon) / canon).abs();
+                    let dt_near = (((dt as f64) - canon) / canon).abs() < 0.08;
+                    if ema_err < 0.035
+                        || (dt_near && (ema_err < 0.25 || self.ema_interval_qpc > canon))
+                    {
                         self.ema_interval_qpc = self.ema_interval_qpc * 0.75 + canon * 0.25;
                         break;
                     }
@@ -129,10 +137,10 @@ impl NativeVSyncPacer {
         self.last_arrival_qpc = arrival_qpc;
 
         let interval = self.ema_interval_qpc.max(4.0 * ticks_per_ms);
-        // Cushion = half a monitor refresh (max round-down shift) + 5.0 ms USB/decode jitter & GPU upload margin.
-        // At 144 Hz: ~8.5 ms (~0.5 frame); at 120 Hz: ~9.2 ms; at 60 Hz: ~13.3 ms (< 1 frame).
-        let cushion = (0.5 * (refresh as f64) + 5.0 * ticks_per_ms)
-            .clamp(7.0 * ticks_per_ms, 13.5 * ticks_per_ms);
+        // Cushion = half a monitor refresh (max round-down shift) + 3.2 ms USB/decode jitter margin.
+        // At 144 Hz: ~6.7 ms; at 120 Hz: ~7.4 ms; at 60 Hz: ~11.5 ms (< 1 frame).
+        let cushion = (0.5 * (refresh as f64) + 3.2 * ticks_per_ms)
+            .clamp(5.0 * ticks_per_ms, 11.5 * ticks_per_ms);
         let max_gap = (2.5 * interval) as i64;
 
         let is_discontinuity = self.next_target_qpc == 0
@@ -162,8 +170,8 @@ impl NativeVSyncPacer {
         // USB arrival jitter from leaking into the VBlank cadence.
         let ideal_from_arrival = arrival_qpc.saturating_add(cushion.round() as i64);
         let err = ideal_from_arrival.saturating_sub(self.next_target_qpc);
-        if remaining_in_queue >= 2 {
-            let catchup = (err as f64 * 0.35).round() as i64;
+        if remaining_in_queue >= 1 {
+            let catchup = (err as f64 * 0.45).round() as i64;
             self.next_target_qpc = self.next_target_qpc.saturating_add(catchup).min(now_qpc);
         } else {
             let max_nudge = 0.35 * ticks_per_ms;
@@ -196,9 +204,9 @@ impl NativeVSyncPacer {
         }
         self.last_scheduled_vblank = target_vblank;
 
-        // Wake 2.8 ms before target hardware VBlank so 9 MB YUV upload + HLSL draw completes
-        // reliably on Intel UHD iGPU before scanout and Present(1) flips cleanly on `target_vblank`.
-        let lead = (2.8 * ticks_per_ms) as i64;
+        // Wake 3.5 ms before target hardware VBlank (clamped to <=65% of refresh) so 9 MB YUV upload
+        // + HLSL draw finishes reliably on Intel UHD iGPU before scanout and Present(1) hits `target_vblank`.
+        let lead = (3.5 * ticks_per_ms).min(0.65 * (refresh as f64)) as i64;
         let wake_qpc = target_vblank
             .saturating_sub(lead)
             .max(now_qpc)
@@ -4837,6 +4845,54 @@ mod tests {
                 "Static screen resume must present immediately with 0 ms pacer wait!"
             );
         }
+    }
+
+    #[test]
+    fn test_native_vsync_pacer_recovers_from_drop_gap_and_40_to_60fps_ramp() {
+        let qpc_freq: i64 = 10_000_000;
+        let refresh_144 = ((qpc_freq as f64) / 144.0).round() as i64;
+        let period_60 = ((qpc_freq as f64) / 60.0).round() as i64;
+        let period_40 = ((qpc_freq as f64) / 40.0).round() as i64;
+        let mut pacer = NativeVSyncPacer::new(qpc_freq);
+        let mut t = 1_000_000i64;
+        let make_vb = |now: i64| VBlankClock {
+            qpc_vblank: now - (now % refresh_144),
+            qpc_refresh: refresh_144,
+        };
+
+        // Ramp from 40 fps (iOS unlocking/loading) into steady 60 fps + one dropped-frame 33.3 ms gap.
+        for _ in 0..15 {
+            t += period_40;
+            let _ = pacer.schedule_frame(t, t, 0, make_vb(t));
+        }
+        // Dropped-frame gap while a newer frame is already waiting in queue must NOT poison EMA.
+        t += period_60 * 2;
+        let (wake_catchup, _) = pacer.schedule_frame(t, t + 50_000, 1, make_vb(t + 50_000));
+        assert_eq!(
+            wake_catchup,
+            t + 50_000,
+            "Backlogged frame with remaining_in_queue=1 must wake immediately without sleeping"
+        );
+        // Steady 60 fps frames must re-lock onto 60 Hz cadence (2-3 VBlanks @ 144 Hz, never stuck at 59 fps).
+        let mut prev_vb = 0i64;
+        let mut deltas = Vec::new();
+        for i in 0..60 {
+            t += period_60;
+            let (_, vb) = pacer.schedule_frame(t, t, 0, make_vb(t));
+            if i >= 30 {
+                deltas.push(((vb - prev_vb) as f64 / refresh_144 as f64).round() as i64);
+            }
+            prev_vb = vb;
+        }
+        assert!(
+            deltas.iter().all(|&d| (2..=3).contains(&d)),
+            "Expected clean 2-3 VBlank cadence @ 144Hz after recovery, got {deltas:?}"
+        );
+        let avg_fps = 144.0 / (deltas.iter().sum::<i64>() as f64 / deltas.len() as f64);
+        assert!(
+            (59.5..=60.5).contains(&avg_fps),
+            "Pacer failed to re-lock 60 fps after 40->60 ramp + drop gap: avg_fps={avg_fps:.2}, deltas={deltas:?}"
+        );
     }
 
     #[test]

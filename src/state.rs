@@ -478,7 +478,7 @@ impl FrameStore {
             native_stage_active: AtomicBool::new(false),
             hw_decoder_mode: AtomicU8::new(HwDecoderMode::Auto as u8),
             color_space_mode: AtomicU8::new(VideoColorSpace::Bt601 as u8),
-            prefer_hevc_444: AtomicBool::new(true),
+            prefer_hevc_444: AtomicBool::new(false),
             stats: Mutex::new(StreamStats::default()),
             repaint_cb: Mutex::new(None),
             vcam_tap: Mutex::new(None),
@@ -1314,7 +1314,7 @@ pub struct DisplaySettings {
     pub vsync_mode: VSyncMode,
     #[serde(default = "default_true")]
     pub anti_aliasing: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub prefer_hevc_444: bool,
     #[serde(default)]
     pub show_stream_info: bool,
@@ -1354,7 +1354,7 @@ impl Default for DisplaySettings {
             color_space: VideoColorSpace::Bt601,
             vsync_mode: VSyncMode::NativeSmooth,
             anti_aliasing: true,
-            prefer_hevc_444: true,
+            prefer_hevc_444: false,
             show_stream_info: false,
             language: crate::i18n::AppLanguage::English,
         }
@@ -1488,7 +1488,7 @@ mod tests {
         assert!(!s.minimize_to_tray);
         assert!(s.auto_popup_on_usb);
         assert!(s.auto_check_updates);
-        assert!(s.prefer_hevc_444);
+        assert!(!s.prefer_hevc_444);
     }
 
     #[test]

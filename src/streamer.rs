@@ -903,14 +903,39 @@ fn spawn_ffmpeg_streamer(
     ]);
 
     if is_tee {
-        // Global header is required by FFmpeg's tee muxer when fanning out FLV streams.
-        cmd.args(["-flags", "+global_header", "-f", "tee", output_spec]);
+        // Async per-target FIFO inside tee: isolates slow cellular/tethering targets and drops
+        // overflow packets cleanly instead of stalling NVENC or freezing all platforms together.
+        cmd.args([
+            "-flags",
+            "+global_header",
+            "-f",
+            "tee",
+            "-use_fifo",
+            "1",
+            "-fifo_options",
+            "queue_size=180:drop_pkts_on_overflow=1:attempt_recovery=1:max_recovery_attempts=3:recovery_wait_time=2:restart_with_keyframe=1",
+            output_spec,
+        ]);
     } else {
         cmd.args([
-            "-flvflags",
-            "no_duration_filesize",
             "-f",
+            "fifo",
+            "-fifo_format",
             "flv",
+            "-format_opts",
+            "flvflags=no_duration_filesize",
+            "-queue_size",
+            "180",
+            "-drop_pkts_on_overflow",
+            "1",
+            "-attempt_recovery",
+            "1",
+            "-max_recovery_attempts",
+            "3",
+            "-recovery_wait_time",
+            "2",
+            "-restart_with_keyframe",
+            "1",
             output_spec,
         ]);
     }
@@ -933,8 +958,10 @@ fn is_fatal_ffmpeg_line(low: &str) -> bool {
     low.contains("all tee outputs failed")
         || low.contains("task finished with error")
         || low.contains("terminating thread with error")
+        || low.contains("maximal number of recovery attempts")
         || low.contains("error opening input files")
         || low.contains("error opening output")
+        || low.contains("error opening rtmp")
         || low.contains("cannot open connection")
         || low.contains("certificate's owner does not match")
         || low.contains("server error:")
@@ -1090,6 +1117,12 @@ impl LiveStreamer {
                         continue;
                     }
 
+                    if low.contains("dropping packets") || low.contains("fifo queue overflow") {
+                        *warn_stderr.lock() =
+                            Some("Slow upload — lower Bitrate (e.g. 2500–4500 kbps)".to_string());
+                        continue;
+                    }
+
                     if !low.contains("guessed channel layout") {
                         last_diag = Some(safe.clone());
                     }
@@ -1132,9 +1165,17 @@ impl LiveStreamer {
         let v_sent = Arc::clone(&video_frames_sent);
         let status_v = Arc::clone(&status);
         let v_thread = thread::spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             let Some(mut sock) = accept_with_stop(&v_listener, &stop_v) else {
                 return;
             };
+            let _ = sock.set_nodelay(true);
             let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
             v_acc.store(true, Ordering::Release);
 
@@ -1187,7 +1228,7 @@ impl LiveStreamer {
                 }
             }
 
-            let pace_origin = Instant::now();
+            let mut pace_origin = Instant::now();
             let mut paced_idx: u64 = 0;
             let frame_ns = 1_000_000_000u64 / fps as u64;
 
@@ -1234,7 +1275,14 @@ impl LiveStreamer {
                 }
                 paced_idx += 1;
                 let next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
-                sleep_until_or_stop(next_due, &stop_v);
+                let now = Instant::now();
+                // Resync clock after any pipe stall instead of blasting burst duplicates at 1000 fps.
+                if now > next_due + Duration::from_nanos(frame_ns * 2) {
+                    pace_origin = now;
+                    paced_idx = 0;
+                } else {
+                    sleep_until_or_stop(next_due, &stop_v);
+                }
             }
             let _ = sock.flush();
             let _ = sock.shutdown(Shutdown::Write);
@@ -1244,9 +1292,17 @@ impl LiveStreamer {
         let a_acc = Arc::clone(&a_accepted);
         let a_sent = Arc::clone(&audio_chunks_sent);
         let a_thread = thread::spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             let Some(mut sock) = accept_with_stop(&a_listener, &stop_a) else {
                 return;
             };
+            let _ = sock.set_nodelay(true);
             let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
             a_acc.store(true, Ordering::Release);
 
@@ -1258,7 +1314,7 @@ impl LiveStreamer {
             let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
             let mut prerolled = false;
-            let pace_origin = Instant::now();
+            let mut pace_origin = Instant::now();
             let mut chunk_idx: u64 = 0;
 
             // Lockstep 20 ms audio pacer with 40 ms preroll so bursty USB packets never chop or stutter.
@@ -1298,7 +1354,13 @@ impl LiveStreamer {
                 chunk_idx += 1;
                 a_sent.store(chunk_idx, Ordering::Relaxed);
                 let next_due = pace_origin + Duration::from_millis(chunk_idx * 20);
-                sleep_until_or_stop(next_due, &stop_a);
+                let now = Instant::now();
+                if now > next_due + Duration::from_millis(60) {
+                    pace_origin = now;
+                    chunk_idx = 0;
+                } else {
+                    sleep_until_or_stop(next_due, &stop_a);
+                }
             }
             let _ = sock.flush();
             let _ = sock.shutdown(Shutdown::Write);
@@ -1476,6 +1538,12 @@ mod tests {
         ));
         assert!(is_fatal_ffmpeg_line(
             "[rtmps @ 0x1] server error: failed to publish stream-test"
+        ));
+        assert!(is_fatal_ffmpeg_line(
+            "[fifo @ 0x1] error opening rtmp://127.0.0.1:1/live/bad: error number -138 occurred"
+        ));
+        assert!(is_fatal_ffmpeg_line(
+            "[fifo @ 0x1] maximal number of recovery attempts 3 reached"
         ));
         assert!(!is_fatal_ffmpeg_line(
             "[aist#1:0/pcm_s16le @ 0x1] guessed channel layout: stereo"

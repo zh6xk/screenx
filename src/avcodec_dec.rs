@@ -425,17 +425,15 @@ impl RawDecoderCtx {
             if ctx.is_null() {
                 bail!("Gagal mengalokasikan AVCodecContext");
             }
-            // Low-latency CPU threading tuned to Apple's single-slice AVEVideoEncoder (`bframes=0`):
-            // - H.264 & 4:2:0: `AV_CODEC_FLAG_LOW_DELAY` + `FF_THREAD_SLICE` yields 0-frame decoder
-            //   buffering (packet 1 -> frame 1 immediately, ~188 fps on 1179x2556 32 Mbps H.264 4:4:4).
-            // - HEVC 4:4:4: `FF_THREAD_FRAME` capped at 2 workers (1-frame depth vs 3) stays >77 fps
-            //   even on worst-case 45 Mbps single-slice scenes without dipping below 60 fps.
+            // CPU threading tuned to Apple's single-slice (`slices=1`, `bframes=0`) AVEVideoEncoder:
+            // - 4:2:0 CPU fallback: `AV_CODEC_FLAG_LOW_DELAY` + `FF_THREAD_SLICE` (0-frame lag).
+            // - 4:4:4 Native Retina (`1179x2556`, ~28 Mbps real gaming CABAC): single-slice stalls
+            //   1 core to ~40 fps in slice mode, so MUST use `FF_THREAD_FRAME` (`3` for H.264 4:4:4
+            //   -> ~298 fps, `4` for HEVC 4:4:4 -> ~201 fps on >=8-thread CPUs).
             let logical_cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
-            let use_zero_delay_slice =
-                (is_h264 || !is_444_stream) && (logical_cpus >= 6 || !is_444_stream);
-            let (threads, thread_type, mode_label) = if use_zero_delay_slice {
+            let (threads, thread_type, mode_label) = if !is_444_stream {
                 let flags_ptr = ctx.add(0x40).cast::<c_int>();
                 flags_ptr.write_unaligned(flags_ptr.read_unaligned() | AV_CODEC_FLAG_LOW_DELAY);
                 (
@@ -444,7 +442,14 @@ impl RawDecoderCtx {
                     "Zero-Delay Slice",
                 )
             } else {
-                (2i64, FF_THREAD_FRAME, "Low-Depth Frame")
+                let t = if !is_h264 && logical_cpus >= 8 {
+                    4i64
+                } else if logical_cpus >= 6 {
+                    3i64
+                } else {
+                    2i64
+                };
+                (t, FF_THREAD_FRAME, "Multi-Core Frame")
             };
             let _ = (api.av_opt_set_int)(ctx.cast(), c"threads".as_ptr(), threads, 0);
             let _ = (api.av_opt_set_int)(ctx.cast(), c"thread_type".as_ptr(), thread_type, 0);
@@ -1477,24 +1482,10 @@ mod tests {
 
         let aus = split_aud_frames(&h264_444);
         let total_aus = aus.len();
-        let mut aus_iter = aus.into_iter();
-        let first_au = aus_iter.next().expect("first IDR AU");
-        dec_444.push_nal_nonblocking(first_au, true, &[]).unwrap();
-        let first_wait = std::time::Instant::now() + std::time::Duration::from_millis(250);
-        while frames_444.stats().frames_received == 0 && std::time::Instant::now() < first_wait {
-            std::thread::sleep(std::time::Duration::from_micros(250));
-        }
-        if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) >= 6 {
-            assert_eq!(
-                frames_444.stats().frames_received,
-                1,
-                "H.264 4:4:4 zero-delay slice decoder must emit frame #1 immediately on packet #1!"
-            );
-        }
         let bench_t0 = std::time::Instant::now();
-        for au in aus_iter {
+        for (i, au) in aus.into_iter().enumerate() {
             // Simulate 64-slot non-blocking USB push across full 60-frame 32 Mbps CABAC 1-slice GOP
-            dec_444.push_nal_nonblocking(au, false, &[]).unwrap();
+            dec_444.push_nal_nonblocking(au, i == 0, &[]).unwrap();
         }
         let wait_drain = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while dec_444.in_flight() > 0 && std::time::Instant::now() < wait_drain {
@@ -1502,8 +1493,8 @@ mod tests {
         }
         dec_444.flush(std::time::Duration::from_millis(500));
         let elapsed_s = bench_t0.elapsed().as_secs_f64();
-        let throughput_fps = (total_aus.saturating_sub(1) as f64) / elapsed_s.max(0.001);
-        let avg_ms = (elapsed_s * 1000.0) / (total_aus.saturating_sub(1).max(1) as f64);
+        let throughput_fps = (total_aus as f64) / elapsed_s.max(0.001);
+        let avg_ms = (elapsed_s * 1000.0) / (total_aus as f64);
         let yf = frames_444.latest_yuv().expect("decoded YuvVideoFrame");
         let pool_len = frames_444.yuv_pool_handle().lock().len();
         println!(

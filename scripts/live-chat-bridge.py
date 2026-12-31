@@ -629,7 +629,7 @@ async def run_tiktok_async(
                 is_connected = False
                 set_status("TT", "TT: Terputus")
 
-            task = asyncio.create_task(client.start())
+            task = asyncio.create_task(client.connect())
             while not stop_event.is_set() and not task.done():
                 await asyncio.sleep(0.5)
             if not task.done():

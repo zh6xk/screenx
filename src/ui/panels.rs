@@ -2065,7 +2065,7 @@ pub fn draw_display_drawer(
                                 .selected_text(format!("{} kbps", live_ui.video_bitrate_kbps))
                                 .width(combo_w)
                                 .show_ui(ui, |ui| {
-                                    for kbps in [4500u32, 6000, 8000, 9000, 12000, 15000, 18000] {
+                                    for kbps in [2500u32, 3500, 4500, 6000, 8000, 9000, 12000, 15000, 18000] {
                                         ui.selectable_value(
                                             &mut live_ui.video_bitrate_kbps,
                                             kbps,

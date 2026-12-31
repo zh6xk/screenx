@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ScreenX — Native Wired Screen Mirroring &amp; Live Streaming for Windows</title>
+  <meta name="description" content="ScreenX is a lightweight, open-source native Windows desktop app for wired USB screen mirroring, recording, and multi-platform live streaming from iPhone, iPad, and Android.">
+  <link rel="icon" type="image/png" href="logo.png">
+  <style>
+    :root { --bg: #0b1120; --card: #111827; --border: #1f2937; --text: #f1f5f9; --muted: #94a3b8; --accent: #258cff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.65; }
+    .wrap { max-width: 820px; margin: 0 auto; padding: 48px 20px 64px; }
+    header { display: flex; align-items: center; gap: 18px; margin-bottom: 32px; }
+    header img { width: 64px; height: 64px; border-radius: 14px; }
+    h1 { margin: 0; font-size: 2rem; letter-spacing: -0.02em; }
+    .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 1rem; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 24px; margin-bottom: 20px; }
+    h2 { margin-top: 0; font-size: 1.2rem; color: #fff; }
+    ul { padding-left: 20px; margin: 10px 0 0; color: #cbd5e1; }
+    li { margin-bottom: 8px; }
+    a { color: #60a5fa; text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 20px; }
+    .btn { display: inline-block; padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.95rem; background: var(--accent); color: #fff; }
+    .btn.secondary { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    footer { margin-top: 36px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 18px; font-size: 0.9rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <header>
+      <img src="logo.png" alt="ScreenX Logo">
+      <div>
+        <h1>ScreenX</h1>
+        <p class="subtitle">Lightweight native wired USB screen mirroring, recording &amp; live streaming for Windows</p>
+      </div>
+    </header>
+
+    <section class="card">
+      <h2>About ScreenX</h2>
+      <p>
+        <strong>ScreenX</strong> is a free, open-source native Rust &amp; Direct3D 11 desktop application for Windows 10/11
+        that mirrors iPhone, iPad, and Android screens over USB with ultra-low latency and minimal memory footprint.
+      </p>
+      <ul>
+        <li><strong>Wired USB Mirroring:</strong> Native Retina 60 FPS video and 48 kHz stereo PCM audio over USB without wireless compression lag.</li>
+        <li><strong>Recording &amp; Audio Mixer:</strong> Hardware-accelerated MP4 recording (NVENC / QSV / AMF / x264), Instant Replay buffer, and real-time Phone Audio + PC Mic mixer with Noise Gate.</li>
+        <li><strong>Multi-Platform Live Streaming:</strong> Optional RTMP/RTMPS streaming to YouTube Live, TikTok Live, or Custom RTMP with a unified local Live Chat viewer.</li>
+      </ul>
+      <div class="actions">
+        <a class="btn" href="https://github.com/zh6xk/screenx/releases/latest">Download Latest Release</a>
+        <a class="btn secondary" href="https://github.com/zh6xk/screenx">View Source on GitHub</a>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Optional Google &amp; YouTube Integration</h2>
+      <p>
+        Signing in with your Google account inside ScreenX is completely optional. When you choose to connect your YouTube account via OAuth 2.0, ScreenX uses YouTube API access strictly on your local Windows PC to:
+      </p>
+      <ul>
+        <li>Identify your YouTube channel name and ID for live streaming setup.</li>
+        <li>Retrieve your YouTube Live RTMP ingest URL and stream key on request.</li>
+        <li>Optionally prepare or end your active YouTube Live broadcast and display live chat messages while you stream.</li>
+      </ul>
+      <p>
+        ScreenX has no backend server collecting your personal data. All credentials and OAuth tokens are stored exclusively on your local PC and can be removed at any time.
+        Please review our <a href="privacy.html">Privacy Policy</a> and <a href="terms.html">Terms of Service</a> for full details.
+      </p>
+    </section>
+
+    <footer>
+      <a href="privacy.html">Privacy Policy</a>
+      <a href="terms.html">Terms of Service</a>
+      <a href="https://github.com/zh6xk/screenx">GitHub Repository</a>
+      <a href="https://github.com/zh6xk/screenx/issues">Support &amp; Issues</a>
+    </footer>
+  </main>
+</body>
+</html>

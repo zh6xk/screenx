@@ -623,7 +623,7 @@ fn spawn_and_verify_session(
     let (a_tx, a_rx) = bounded::<Vec<i16>>(32);
     audio.set_recorder_tap(Some(a_tx));
 
-    // 1. Audio Mixer + 10ms Lockstep Pacer Thread
+    // 1. Audio Mixer + Master-Slave Lockstep Thread (locked 1:1 to video_frames_written)
     let audio_thread = spawn_audio_writer_thread(
         audio_listener,
         a_rx,
@@ -631,6 +631,7 @@ fn spawn_and_verify_session(
         frames.audio_mixer(),
         Arc::clone(&stop),
         Arc::clone(&a_accepted),
+        Arc::clone(&video_frames_written),
         Arc::clone(&audio_chunks_written),
     )?;
 
@@ -766,6 +767,7 @@ fn spawn_and_verify_session(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_audio_writer_thread(
     audio_listener: TcpListener,
     a_rx: Receiver<Vec<i16>>,
@@ -773,6 +775,7 @@ fn spawn_audio_writer_thread(
     mixer: Arc<AudioMixerParams>,
     a_stop: Arc<AtomicBool>,
     a_accepted: Arc<AtomicBool>,
+    video_frames_written: Arc<AtomicU64>,
     audio_chunks_written: Arc<AtomicU64>,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -789,11 +792,11 @@ fn spawn_audio_writer_thread(
 
             const CHUNK_STEREO_SAMPLES: usize = 480 * 2; // 10.0 ms @ 48 kHz stereo
             const MAX_RING_SAMPLES: usize = (48_000 * 2 * 60) / 1000; // 60 ms cap
+            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 25) / 1000; // 25 ms fresh target
 
             let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(9_600);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
             let mut mic_gate = MicNoiseGate::default();
-            let pace_origin = Instant::now();
             let mut chunk_idx: u64 = 0;
 
             while !a_stop.load(Ordering::Acquire) {
@@ -803,8 +806,24 @@ fn spawn_audio_writer_thread(
                     }
                 }
                 if phone_ring.len() > MAX_RING_SAMPLES {
-                    let excess = (phone_ring.len() - (MAX_RING_SAMPLES / 2)) & !1;
+                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
                     phone_ring.drain(..excess);
+                }
+
+                // Master-slave timeline lockstep: never let audio race ahead of MP4 video frames
+                // during encoder startup or brief disk/GPU stalls (keeps MP4 A/V sync within 10 ms).
+                let v_frames = video_frames_written.load(Ordering::Acquire);
+                if crate::streamer::audio_should_wait_for_video(v_frames, 60, chunk_idx, 10, 24, 5)
+                {
+                    if let Some(ref m_ring) = mic_ring {
+                        let mut m_buf = m_ring.lock();
+                        if m_buf.len() > MAX_RING_SAMPLES {
+                            let excess = (m_buf.len() - TRIM_TARGET_SAMPLES) & !1;
+                            m_buf.drain(..excess);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
                 }
 
                 mix_phone_and_mic_chunk(
@@ -825,8 +844,6 @@ fn spawn_audio_writer_thread(
 
                 chunk_idx += 1;
                 audio_chunks_written.store(chunk_idx, Ordering::Relaxed);
-                let next_due = pace_origin + Duration::from_millis(chunk_idx * 10);
-                sleep_until_or_stop(next_due, &a_stop);
             }
             let _ = tcp_stream.flush();
             let _ = tcp_stream.shutdown(Shutdown::Write);
@@ -916,16 +933,14 @@ fn spawn_yuv_video_writer_thread(
                 }
             }
 
-            let pace_origin = Instant::now();
+            let mut pace_origin = Instant::now();
             let mut paced_idx: u64 = 0;
-            // Bounded FIFO (cap 4): smooths USB burst jitter so a frame arriving 1 ms late followed
-            // by one arriving 1 ms early stays a clean 1-frame-per-tick cadence instead of
-            // duplicating one frame and overwriting the next (33.3 ms visual stutter in MP4s).
-            let mut pending: VecDeque<Arc<YuvVideoFrame>> = VecDeque::with_capacity(4);
+            // Tight 2-slot FIFO smooths USB jitter without adding 67 ms of video lag behind audio.
+            let mut pending: VecDeque<Arc<YuvVideoFrame>> = VecDeque::with_capacity(2);
 
             while !v_stop.load(Ordering::Acquire) {
                 while let Ok(f) = v_rx.try_recv() {
-                    while pending.len() >= 4 {
+                    while pending.len() >= 2 {
                         pending.pop_front();
                     }
                     pending.push_back(f);
@@ -951,16 +966,49 @@ fn spawn_yuv_video_writer_thread(
                     cached_rot = Some(rot);
                 }
 
+                let write_t0 = Instant::now();
                 if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
                     break;
                 }
+                let write_elapsed = write_t0.elapsed();
 
                 total_written += 1;
                 paced_idx += 1;
-                video_frames_written.store(total_written, Ordering::Relaxed);
+                video_frames_written.store(total_written, Ordering::Release);
 
-                let next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
-                sleep_until_or_stop(next_due, &v_stop);
+                let mut next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
+                let now = Instant::now();
+                if write_elapsed >= Duration::from_millis(80) {
+                    pace_origin = now;
+                    paced_idx = 0;
+                } else if now > next_due {
+                    let mut dup_written = 0u32;
+                    while Instant::now() > next_due
+                        && dup_written < 8
+                        && !v_stop.load(Ordering::Acquire)
+                    {
+                        let dup_t0 = Instant::now();
+                        if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                            break;
+                        }
+                        total_written += 1;
+                        paced_idx += 1;
+                        dup_written += 1;
+                        video_frames_written.store(total_written, Ordering::Release);
+                        next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
+                        if dup_t0.elapsed() >= Duration::from_millis(80) {
+                            pace_origin = Instant::now();
+                            paced_idx = 0;
+                            break;
+                        }
+                    }
+                    if Instant::now() > next_due + Duration::from_millis(200) {
+                        pace_origin = Instant::now();
+                        paced_idx = 0;
+                    }
+                } else {
+                    sleep_until_or_stop(next_due, &v_stop);
+                }
             }
 
             let _ = video_stream.flush();
@@ -1047,7 +1095,7 @@ fn spawn_video_writer_thread(
                 }
             }
 
-            let pace_origin = Instant::now();
+            let mut pace_origin = Instant::now();
             let mut paced_idx: u64 = 0;
 
             while !v_stop.load(Ordering::Acquire) {
@@ -1071,16 +1119,49 @@ fn spawn_video_writer_thread(
                     cached_rot = Some(rot);
                 }
 
+                let write_t0 = Instant::now();
                 if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
                     break;
                 }
+                let write_elapsed = write_t0.elapsed();
 
                 total_written += 1;
                 paced_idx += 1;
-                video_frames_written.store(total_written, Ordering::Relaxed);
+                video_frames_written.store(total_written, Ordering::Release);
 
-                let next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
-                sleep_until_or_stop(next_due, &v_stop);
+                let mut next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
+                let now = Instant::now();
+                if write_elapsed >= Duration::from_millis(80) {
+                    pace_origin = now;
+                    paced_idx = 0;
+                } else if now > next_due {
+                    let mut dup_written = 0u32;
+                    while Instant::now() > next_due
+                        && dup_written < 8
+                        && !v_stop.load(Ordering::Acquire)
+                    {
+                        let dup_t0 = Instant::now();
+                        if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                            break;
+                        }
+                        total_written += 1;
+                        paced_idx += 1;
+                        dup_written += 1;
+                        video_frames_written.store(total_written, Ordering::Release);
+                        next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
+                        if dup_t0.elapsed() >= Duration::from_millis(80) {
+                            pace_origin = Instant::now();
+                            paced_idx = 0;
+                            break;
+                        }
+                    }
+                    if Instant::now() > next_due + Duration::from_millis(200) {
+                        pace_origin = Instant::now();
+                        paced_idx = 0;
+                    }
+                } else {
+                    sleep_until_or_stop(next_due, &v_stop);
+                }
             }
 
             let _ = video_stream.flush();
@@ -1964,9 +2045,8 @@ fn spawn_ffmpeg_recorder(
     //    not buffer 5 MB (~26s) of PCM audio before reading frame #1.
     // 2. Do NOT pass `-thread_queue_size` before `-i`: FFmpeg 9+ changed `-thread_queue_size` to
     //    a muxer-only output option and aborts with `Invalid argument` if placed on an input URL!
-    // 3. `-use_wallclock_as_timestamps 1` on rawvideo + `-vf setpts=PTS-STARTPTS` + output `-r 60`
-    //    locks video duration 1:1 to real wall-clock time & audio duration even if CPU/GPU load
-    //    briefly dips below 60fps (never produces fast-forward A/V desync!).
+    // 3. Exact CFR `-r 60` rawvideo paired with master-slave `video_frames_written` audio lockstep
+    //    guarantees 1:1 identical start time and zero cumulative A/V drift even across GPU/disk stalls.
     // 4. Feeding `yuv420p` directly skips CPU YUV->RGBA & FFmpeg swscale RGBA->YUV, cutting
     //    TCP bandwidth 2.67x (271 MB/s vs 723 MB/s) so live mirroring stays 0 ms delay!
     cmd.args([
@@ -1978,14 +2058,14 @@ fn spawn_ffmpeg_recorder(
         "32",
         "-analyzeduration",
         "0",
-        "-use_wallclock_as_timestamps",
-        "1",
         "-f",
         "rawvideo",
         "-pix_fmt",
         in_pix_fmt,
         "-s",
         &size_arg,
+        "-r",
+        "60",
     ]);
     if input_yuv {
         cmd.args(["-color_range", range_name, "-colorspace", cs_name]);
@@ -2009,10 +2089,6 @@ fn spawn_ffmpeg_recorder(
         "0:v:0",
         "-map",
         "1:a:0",
-        "-vf",
-        "setpts=PTS-STARTPTS",
-        "-r",
-        "60",
     ]);
 
     cmd.args(encoder_video_args(encoder, quality));
@@ -3276,8 +3352,8 @@ mod tests {
                 "expected both video ({v_dur:.2}s) and audio ({a_dur:.2}s) >= 0.45s"
             );
             assert!(
-                (v_dur - a_dur).abs() <= 0.45,
-                "video ({v_dur:.2}s) and audio ({a_dur:.2}s) durations drifted apart"
+                (v_dur - a_dur).abs() <= 0.06,
+                "video ({v_dur:.3}s) and audio ({a_dur:.3}s) durations drifted apart"
             );
         }
     }
@@ -3524,7 +3600,7 @@ mod tests {
         let mut phase = 0u64;
         let run_start = Instant::now();
         let mut seq = 2u64;
-        while run_start.elapsed() < Duration::from_millis(650) {
+        while run_start.elapsed() < Duration::from_millis(1000) {
             if seq.is_multiple_of(2) {
                 frames.push_yuv_frame(make_i444(seq), "H.264", "USB Dock Connector");
             }

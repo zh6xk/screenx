@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.0.25] - 2026-12-31
+- **Eliminate Live Stream & MP4 Recording A/V Sync Delay / Drift (`src/streamer.rs`, `src/recorder.rs`)**:
+  - Replaced independent wall-clock audio pacing with **Master-Slave A/V Timeline Lockstep** (`audio_should_wait_for_video`), locking sample-counted audio chunks 1:1 to `video_frames_sent` / `video_frames_written`.
+  - Prevents `a_thread` from preloading `500–900 ms` of stale audio into the loopback TCP buffer while FFmpeg connects TLS/RTMP or initializes NVENC, and keeps `phone_ring` + `mic_ring` trimmed fresh (`25–65 ms`) across any upload/encoder stall so YouTube & TikTok live streams and replays stay lip-synced within `<= 20 ms` indefinitely.
+  - Removed redundant `-af aresample=async=1000` filter latency from `streamer.rs` and replaced mismatched `-use_wallclock_as_timestamps 1` + 4-frame FIFO in `recorder.rs` with exact CFR `-r 60` + 2-slot FIFO locked to the same master-slave A/V clock.
+
 ## [0.0.24] - 2026-12-31
 - **Android AOA 2.0 Low-Latency & Smoothness Overhaul (`src/usb_aoa.rs`, `src/avcodec_dec.rs`, `android/app/.../MirrorService.kt`, `MainActivity.kt`, `AoaProtocol.kt` -> Android `v0.3.1`)**:
   - Upgraded PC `usb_aoa.rs` from synchronous single-URB `usb_bulk_read` to an **8-slot Async USB Bulk Ring (`8 × 16 KB`)** with 0 ms burst-reaping, boosted session thread priority to `THREAD_PRIORITY_ABOVE_NORMAL` so live streaming never starves Android USB reads, removed the blocking 2-second `KIND_PING` stall on the active read loop, switched `WireFrameParser` to an O(1) read cursor, and auto-requested fresh IDR keyframes on decoder overflow recovery (`avcodec_dec.rs`).

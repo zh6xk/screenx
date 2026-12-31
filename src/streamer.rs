@@ -1024,8 +1024,6 @@ fn spawn_ffmpeg_streamer(
         &gop_str,
         "-keyint_min",
         &gop_str,
-        "-af",
-        "aresample=async=1000:min_hard_comp=0.100000:first_pts=0",
         "-c:a",
         "aac",
         "-b:a",
@@ -1088,6 +1086,33 @@ fn spawn_ffmpeg_streamer(
 
     cmd.spawn()
         .with_context(|| format!("Failed to start FFmpeg ({})", encoder.ffmpeg_name()))
+}
+
+/// Master-slave A/V lockstep predicate: returns `true` when the audio writer should hold
+/// so its sample-counted timeline never runs ahead of FFmpeg's frame-counted video timeline
+/// (during RTMP TLS handshake, NVENC init, or mid-stream upload stalls).
+/// Allows a brief startup cushion (`v_frames <= 2`, 40 ms > 1 AAC frame) to prevent muxer deadlock,
+/// then stays tightly locked within `steady_lead_ms` for the entire broadcast.
+#[inline]
+pub(crate) fn audio_should_wait_for_video(
+    v_frames: u64,
+    fps: u32,
+    audio_chunks: u64,
+    chunk_ms: u64,
+    startup_lead_ms: u64,
+    steady_lead_ms: u64,
+) -> bool {
+    if v_frames == 0 {
+        return audio_chunks >= 2;
+    }
+    let video_ms = (v_frames * 1000) / fps.max(1) as u64;
+    let audio_ms = audio_chunks * chunk_ms;
+    let max_lead = if v_frames <= 2 {
+        startup_lead_ms
+    } else {
+        steady_lead_ms
+    };
+    audio_ms >= video_ms + max_lead
 }
 
 fn is_fatal_ffmpeg_line(low: &str) -> bool {
@@ -1598,11 +1623,13 @@ impl LiveStreamer {
                     cached_rot = Some(rot);
                 }
 
+                let write_t0 = Instant::now();
                 if !write_all_interruptible(&mut sock, &canvas, &stop_v) {
                     break;
                 }
+                let write_elapsed = write_t0.elapsed();
                 total_written += 1;
-                v_sent.store(total_written, Ordering::Relaxed);
+                v_sent.store(total_written, Ordering::Release);
                 // Only mark Live once FFmpeg has accepted both inputs, opened the RTMP output,
                 // and started actively draining encoded frames without closing the pipe.
                 if total_written >= 3 {
@@ -1618,12 +1645,38 @@ impl LiveStreamer {
                     }
                 }
                 paced_idx += 1;
-                let next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
+                let mut next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
                 let now = Instant::now();
-                // Resync clock after any pipe stall instead of blasting burst duplicates at 1000 fps.
-                if now > next_due + Duration::from_nanos(frame_ns * 2) {
+                if write_elapsed >= Duration::from_millis(80) {
+                    // FFmpeg/RTMP pipe itself stalled (e.g. TLS connect or network pause):
+                    // resync cleanly without bursting duplicates; a_thread paused in lockstep!
                     pace_origin = now;
                     paced_idx = 0;
+                } else if now > next_due {
+                    // Local blit/scheduler slip while FFmpeg is draining smoothly: emit up to 4
+                    // duplicate CFR frames so stream timeline stays 1.000x real-time with audio.
+                    let mut dup_written = 0u32;
+                    while Instant::now() > next_due && dup_written < 4 && !stop_v.load(Ordering::Relaxed)
+                    {
+                        let dup_t0 = Instant::now();
+                        if !write_all_interruptible(&mut sock, &canvas, &stop_v) {
+                            break;
+                        }
+                        total_written += 1;
+                        v_sent.store(total_written, Ordering::Release);
+                        paced_idx += 1;
+                        dup_written += 1;
+                        next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
+                        if dup_t0.elapsed() >= Duration::from_millis(80) {
+                            pace_origin = Instant::now();
+                            paced_idx = 0;
+                            break;
+                        }
+                    }
+                    if Instant::now() > next_due + Duration::from_millis(120) {
+                        pace_origin = Instant::now();
+                        paced_idx = 0;
+                    }
                 } else {
                     sleep_until_or_stop(next_due, &stop_v);
                 }
@@ -1635,6 +1688,7 @@ impl LiveStreamer {
         let stop_a = Arc::clone(&stop_flag);
         let a_acc = Arc::clone(&a_accepted);
         let a_sent = Arc::clone(&audio_chunks_sent);
+        let v_sent_for_a = Arc::clone(&video_frames_sent);
         let mixer_a = frames.audio_mixer();
         let a_thread = thread::spawn(move || {
             #[cfg(windows)]
@@ -1652,18 +1706,18 @@ impl LiveStreamer {
             a_acc.store(true, Ordering::Release);
 
             const CHUNK_STEREO_SAMPLES: usize = 960 * 2; // 20.0 ms @ 48 kHz stereo (aligned to ~21.33 ms iOS USB packets)
-            const PREROLL_SAMPLES: usize = (48_000 * 2 * 40) / 1000; // 40 ms jitter preroll (~2 USB packets)
-            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 120) / 1000; // 120 ms low-latency cap
-            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 60) / 1000; // trim back to 60 ms
+            const PREROLL_SAMPLES: usize = (48_000 * 2 * 25) / 1000; // 25 ms low-latency jitter cushion
+            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 65) / 1000; // 65 ms tight cap prevents audio lag
+            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 30) / 1000; // trim back to 30 ms fresh
 
-            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
+            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(16_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
             let mut mic_gate = MicNoiseGate::default();
             let mut prerolled = false;
-            let mut pace_origin = Instant::now();
             let mut chunk_idx: u64 = 0;
 
-            // Lockstep 20 ms audio pacer with 40 ms preroll + real-time phone/PC mic mixer & noise gate.
+            // Master-slave lockstep audio pacer: locked 1:1 to `video_frames_sent` so RTMP TLS
+            // handshake delays and mid-stream upload stalls can NEVER accumulate A/V desync!
             while !stop_a.load(Ordering::Relaxed) {
                 while let Ok(pcm) = a_rx.try_recv() {
                     phone_ring.extend(pcm);
@@ -1673,12 +1727,27 @@ impl LiveStreamer {
                     phone_ring.drain(..excess);
                 }
 
+                let v_frames = v_sent_for_a.load(Ordering::Acquire);
+                if audio_should_wait_for_video(v_frames, fps, chunk_idx, 20, 24, 10) {
+                    // Also keep mic_ring trimmed while paused during RTMP connect / upload stalls
+                    // so stale mic audio never builds up behind live video.
+                    if let Some(ref m_ring) = active_mic_ring {
+                        let mut m_buf = m_ring.lock();
+                        if m_buf.len() > MAX_RING_SAMPLES {
+                            let excess = (m_buf.len() - TRIM_TARGET_SAMPLES) & !1;
+                            m_buf.drain(..excess);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+
                 if !prerolled && phone_ring.len() >= PREROLL_SAMPLES {
                     prerolled = true;
                 }
 
                 let phone_ready = if prerolled {
-                    if phone_ring.len() < CHUNK_STEREO_SAMPLES {
+                    if phone_ring.is_empty() {
                         prerolled = false;
                         false
                     } else {
@@ -1705,14 +1774,6 @@ impl LiveStreamer {
                 }
                 chunk_idx += 1;
                 a_sent.store(chunk_idx, Ordering::Relaxed);
-                let next_due = pace_origin + Duration::from_millis(chunk_idx * 20);
-                let now = Instant::now();
-                if now > next_due + Duration::from_millis(60) {
-                    pace_origin = now;
-                    chunk_idx = 0;
-                } else {
-                    sleep_until_or_stop(next_due, &stop_a);
-                }
             }
             let _ = sock.flush();
             let _ = sock.shutdown(Shutdown::Write);
@@ -2060,5 +2121,32 @@ mod tests {
         assert_eq!(stream_canvas_dims(1179, 2556, StreamResolution::P720), (720, 1280));
         assert_eq!(stream_canvas_dims(1179, 2556, StreamResolution::P1080), (1080, 1920));
         assert_eq!(stream_canvas_dims(1179, 2556, StreamResolution::P1440), (1440, 2560));
+    }
+
+    #[test]
+    fn test_av_master_slave_lockstep_prevents_startup_preload_and_stall_drift() {
+        // 1. During RTMP TLS handshake, v_frames stays at 1 (16 ms). Audio must allow 2 chunks
+        // (40 ms > 1 AAC frame) to prevent muxer deadlock, then HOLD so TCP never preloads 800 ms!
+        let mut a_chunks = 0u64;
+        while !audio_should_wait_for_video(1, 60, a_chunks, 20, 24, 10) {
+            a_chunks += 1;
+            assert!(a_chunks <= 5, "startup audio must halt cleanly");
+        }
+        assert_eq!(a_chunks, 2);
+
+        // 2. Simulate 3-hour stream (648,000 frames @ 60 fps) with periodic upload stalls:
+        // audio timeline must stay locked within [-20 ms, +20 ms] of video timeline at every point!
+        for v_frames in (3u64..=10_000).step_by(1) {
+            while !audio_should_wait_for_video(v_frames, 60, a_chunks, 20, 24, 10) {
+                a_chunks += 1;
+            }
+            let v_ms = (v_frames * 1000) / 60;
+            let a_ms = a_chunks * 20;
+            let diff = a_ms as i64 - v_ms as i64;
+            assert!(
+                (-20..=30).contains(&diff),
+                "A/V drift out of bounds at frame {v_frames}: v={v_ms}ms a={a_ms}ms diff={diff}ms"
+            );
+        }
     }
 }

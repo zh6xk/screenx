@@ -896,6 +896,10 @@ impl InProcessVideoDecoder {
         self.in_flight.load(Ordering::Acquire)
     }
 
+    pub fn is_awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
     pub fn configured_hw_mode(&self) -> HwDecoderMode {
         self.configured_hw_mode
     }

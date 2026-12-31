@@ -34,6 +34,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Surface
@@ -620,37 +621,74 @@ class MirrorService : Service() {
         fps: Int,
         bitrateBps: Int
     ): MediaFormat {
-        val fullFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
-            val encCaps = caps?.encoderCapabilities
+        val encCaps = caps?.encoderCapabilities
+        val applyBitrateMode: MediaFormat.() -> Unit = {
             if (encCaps != null) {
+                // Prefer VBR over CBR: hardware CBR on MediaTek/Qualcomm frequently skips frames
+                // under heavy gaming motion to enforce strict 1-second bit windows.
                 when {
-                    encCaps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) ->
-                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                     encCaps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR) ->
                         setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                    encCaps.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) ->
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
                 }
             }
         }
-        return try {
-            enc.configure(fullFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            fullFormat
+
+        // Tier 1: Zero-reorder, low-latency realtime encoder config (eliminates 60-150ms B-frame/lookahead lag).
+        val lowLatencyFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            setInteger(MediaFormat.KEY_LATENCY, 1)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            applyBitrateMode()
+        }
+        try {
+            enc.configure(lowLatencyFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return lowLatencyFormat
         } catch (firstErr: Throwable) {
             CrashLog.record(
                 this,
                 "WARN",
-                "Retrying $mime ${width}x${height}@${fps} with minimal MediaFormat: ${firstErr.message}"
+                "Low-latency MediaFormat rejected for $mime ${width}x${height}@${fps} (${firstErr.message}); trying standard zero-B format"
+            )
+            runCatching { enc.reset() }
+        }
+
+        // Tier 2: Standard zero-B-frame realtime format (omits vendor-picky KEY_LOW_LATENCY / KEY_OPERATING_RATE).
+        val standardFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 33_333)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
+            applyBitrateMode()
+        }
+        return try {
+            enc.configure(standardFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            standardFormat
+        } catch (secondErr: Throwable) {
+            CrashLog.record(
+                this,
+                "WARN",
+                "Retrying $mime ${width}x${height}@${fps} with minimal MediaFormat: ${secondErr.message}"
             )
             runCatching { enc.reset() }
             val minFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
             }
             enc.configure(minFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             minFormat
@@ -810,6 +848,7 @@ class MirrorService : Service() {
         val codecByte = session.codecByte
 
         return Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             if (sendHello) {
                 val hello = JSONObject().apply {
                     put("name", Build.MODEL)
@@ -839,7 +878,7 @@ class MirrorService : Service() {
             var frameCount = 0L
             while (running.get() && session.active.get()) {
                 val idx = try {
-                    enc.dequeueOutputBuffer(info, 15_000)
+                    enc.dequeueOutputBuffer(info, 10_000)
                 } catch (t: Throwable) {
                     if (running.get() && session.active.get()) {
                         CrashLog.record(this, "ERROR", "dequeueOutputBuffer failed", t)
@@ -847,6 +886,11 @@ class MirrorService : Service() {
                     break
                 }
                 if (idx >= 0) {
+                    var released = false
+                    var pktSize = 0
+                    var isConfig = false
+                    var isKey = false
+                    var ptsUs = 0
                     try {
                         val buf = enc.getOutputBuffer(idx)
                         if (buf != null && info.size > 0 && session.active.get()) {
@@ -856,8 +900,21 @@ class MirrorService : Service() {
                             buf.position(info.offset)
                             buf.limit(info.offset + info.size)
                             buf.get(frameBuf, 0, info.size)
-                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            pktSize = info.size
+                            isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                            ptsUs = (info.presentationTimeUs and 0xFFFF_FFFFL).toInt()
+                        }
+                    } finally {
+                        if (!released) {
+                            runCatching { enc.releaseOutputBuffer(idx, false) }
+                            released = true
+                        }
+                    }
+                    // Release MediaCodec output buffer BEFORE blocking USB write so hardware encoding
+                    // of the next frame runs in parallel with USB bulk transfer.
+                    if (pktSize > 0 && session.active.get()) {
+                        try {
                             val kind = if (isConfig) AoaProtocol.KIND_VIDEO_CONFIG else AoaProtocol.KIND_VIDEO_FRAME
                             val flags = if (isKey) AoaProtocol.FLAG_KEYFRAME else 0
                             AoaProtocol.writeFrame(
@@ -865,27 +922,25 @@ class MirrorService : Service() {
                                 kind,
                                 flags.toByte(),
                                 codecByte,
-                                (info.presentationTimeUs and 0xFFFF_FFFFL).toInt(),
+                                ptsUs,
                                 frameBuf,
-                                info.size
+                                pktSize
                             )
                             frameCount++
                             if (frameCount == 1L) {
                                 CrashLog.record(
                                     this,
                                     "INFO",
-                                    "First encoded packet sent for ${session.width}x${session.height} (${info.size}B, config=$isConfig, key=$isKey)"
+                                    "First encoded packet sent for ${session.width}x${session.height} (${pktSize}B, config=$isConfig, key=$isKey)"
                                 )
                             }
+                        } catch (t: Throwable) {
+                            if (running.get() && session.active.get()) {
+                                CrashLog.record(this, "ERROR", "Video USB send failed", t)
+                                mainHandler.post { failAndStop("Koneksi video USB terputus", t) }
+                            }
+                            break
                         }
-                    } catch (t: Throwable) {
-                        if (running.get() && session.active.get()) {
-                            CrashLog.record(this, "ERROR", "Video USB send failed", t)
-                            mainHandler.post { failAndStop("Koneksi video USB terputus", t) }
-                        }
-                        break
-                    } finally {
-                        runCatching { enc.releaseOutputBuffer(idx, false) }
                     }
                 }
             }
@@ -936,7 +991,8 @@ class MirrorService : Service() {
                         audioRecord = rec
                         CrashLog.record(this, "INFO", "Internal audio capture started (48 kHz stereo PCM)")
                         audioThread = Thread({
-                            val chunk = ByteArray(1920 * 2) // ~10 ms @ 48 kHz stereo i16
+                            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+                            val chunk = ByteArray(1920 * 2) // 20 ms @ 48 kHz stereo s16le (3840 B)
                             while (running.get()) {
                                 val n = rec.read(chunk, 0, chunk.size)
                                 if (n > 0) {

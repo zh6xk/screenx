@@ -11,7 +11,7 @@
 //!    Annex-B H.264/HEVC video (decoded via ScreenX's in-process `avcodec` with GPU `D3D11VA`)
 //!    and 48 kHz stereo `s16le` PCM game/system audio (played via native WASAPI).
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_uint};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -161,9 +161,10 @@ pub fn encode_wire_frame(kind: u8, flags: u8, codec: u8, pts_us: u32, payload: &
 }
 
 /// Streaming byte parser that reassembles `SXAM` frames across arbitrary USB bulk chunks
-/// and resynchronizes cleanly on `SXAM` magic if any partial packet is lost on the bus.
+/// with an O(1) read cursor and magic resynchronization if any partial packet is lost on the bus.
 pub struct WireFrameParser {
     buf: Vec<u8>,
+    pos: usize,
 }
 
 impl Default for WireFrameParser {
@@ -176,6 +177,26 @@ impl WireFrameParser {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(64 * 1024),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn compact_if_needed(&mut self) {
+        if self.pos == 0 {
+            return;
+        }
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            if self.buf.capacity() > 1024 * 1024 {
+                self.buf.shrink_to(128 * 1024);
+            }
+        } else if self.pos >= 32 * 1024 {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
         }
     }
 
@@ -183,12 +204,20 @@ impl WireFrameParser {
         if bytes.is_empty() {
             return;
         }
+        if self.pos > 0 && self.buf.len().saturating_add(bytes.len()) > WIRE_MAX_PAYLOAD {
+            let rem = self.buf.len().saturating_sub(self.pos);
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
         // Hard cap prevents unbounded RAM growth on garbage or stalled oversized headers.
         const MAX_BUF: usize = WIRE_MAX_PAYLOAD * 2;
         if self.buf.len().saturating_add(bytes.len()) > MAX_BUF {
-            let keep = self.buf.len().min(3);
-            let drop_n = self.buf.len() - keep;
-            self.buf.drain(..drop_n);
+            let keep = (self.buf.len() - self.pos).min(3);
+            let keep_start = self.buf.len() - keep;
+            self.buf.copy_within(keep_start.., 0);
+            self.buf.truncate(keep);
+            self.pos = 0;
             if bytes.len() > MAX_BUF {
                 let tail = &bytes[bytes.len() - 3..];
                 self.buf.extend_from_slice(tail);
@@ -200,49 +229,51 @@ impl WireFrameParser {
 
     pub fn next_frame(&mut self) -> Option<WireFrame> {
         loop {
-            if self.buf.len() < WIRE_HEADER_LEN {
+            let avail = self.buf.len().saturating_sub(self.pos);
+            if avail < WIRE_HEADER_LEN {
+                self.compact_if_needed();
                 return None;
             }
+            let slice = &self.buf[self.pos..];
             // Resync onto `SXAM` magic if needed
-            if self.buf[..4] != WIRE_MAGIC {
-                if let Some(pos) = self.buf.windows(4).position(|w| w == WIRE_MAGIC) {
-                    self.buf.drain(..pos);
-                    if self.buf.len() < WIRE_HEADER_LEN {
+            if slice[..4] != WIRE_MAGIC {
+                if let Some(rel) = slice.windows(4).position(|w| w == WIRE_MAGIC) {
+                    self.pos += rel;
+                    if self.buf.len() - self.pos < WIRE_HEADER_LEN {
+                        self.compact_if_needed();
                         return None;
                     }
                 } else {
                     // Retain up to 3 trailing bytes in case magic spans chunk boundary
-                    let keep = self.buf.len().min(3);
-                    let drop_n = self.buf.len() - keep;
-                    self.buf.drain(..drop_n);
+                    let keep = avail.min(3);
+                    self.pos = self.buf.len() - keep;
+                    self.compact_if_needed();
                     return None;
                 }
             }
 
-            let kind = self.buf[4];
-            let flags = self.buf[5];
-            let codec = self.buf[6];
-            let payload_len =
-                u32::from_le_bytes([self.buf[8], self.buf[9], self.buf[10], self.buf[11]]) as usize;
-            let pts_us =
-                u32::from_le_bytes([self.buf[12], self.buf[13], self.buf[14], self.buf[15]]);
+            let hdr = &self.buf[self.pos..];
+            let kind = hdr[4];
+            let flags = hdr[5];
+            let codec = hdr[6];
+            let payload_len = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            let pts_us = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
 
             if payload_len > WIRE_MAX_PAYLOAD {
                 // Corrupt header: advance past magic and resync
-                self.buf.drain(..4);
+                self.pos += 4;
                 continue;
             }
 
             let total_len = WIRE_HEADER_LEN + payload_len;
-            if self.buf.len() < total_len {
+            if self.buf.len() - self.pos < total_len {
+                self.compact_if_needed();
                 return None;
             }
 
-            let payload = self.buf[WIRE_HEADER_LEN..total_len].to_vec();
-            self.buf.drain(..total_len);
-            if self.buf.is_empty() && self.buf.capacity() > 1024 * 1024 {
-                self.buf.shrink_to(128 * 1024);
-            }
+            let payload = self.buf[self.pos + WIRE_HEADER_LEN..self.pos + total_len].to_vec();
+            self.pos += total_len;
+            self.compact_if_needed();
             return Some(WireFrame {
                 kind,
                 flags,
@@ -646,6 +677,14 @@ pub fn run_android_aoa_session(
     input_rx: Receiver<InputCommand>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+
     let api = libusb0()?;
     let _ = event_tx.send(BackendEvent::StatusMessage(
         "Connecting Android USB (AOA 2.0, no debugging)...".to_string(),
@@ -707,6 +746,8 @@ pub fn run_android_aoa_session(
                         let claim_rc =
                             (api.usb_claim_interface)(h, eps.interface_number as c_int);
                         if claim_rc == 0 {
+                            let _ = (api.usb_clear_halt)(h, eps.ep_in as c_uint);
+                            let _ = (api.usb_clear_halt)(h, eps.ep_out as c_uint);
                             info!(
                                 "Android AOA accessory terbuka (PID=0x{pid:04X}, iface={}, ep_in=0x{:02X}, ep_out=0x{:02X})",
                                 eps.interface_number, eps.ep_in, eps.ep_out
@@ -787,9 +828,10 @@ pub fn run_android_aoa_session(
     let mut decoder_is_h264: Option<bool> = None;
     let mut cached_params: Vec<u8> = Vec::new();
     let mut parser = WireFrameParser::new();
-    let mut read_buf = vec![0u8; 64 * 1024];
     let mut consecutive_errors: u32 = 0;
-    let mut last_ping = Instant::now();
+    let mut last_rx = Instant::now();
+    let mut last_recovery_ping = Instant::now();
+    let mut last_kf_req = Instant::now() - Duration::from_secs(5);
     let mut stat_start = Instant::now();
     let mut stat_bytes: u64 = 0;
     let mut stat_frames: u64 = 0;
@@ -798,24 +840,259 @@ pub fn run_android_aoa_session(
         "Waiting for ScreenX Android app on phone (Allow USB Accessory)...".to_string(),
     ));
 
-    while !stop.load(Ordering::Acquire) {
-        while let Ok(_cmd) = input_rx.try_recv() {
-            // Drain Dock-specific input commands cleanly during Android sessions.
+    let send_ctrl = |kind: u8| {
+        let pkt = encode_wire_frame(kind, 0, 0, 0, &[]);
+        unsafe {
+            let _ = (guard.api.usb_bulk_write)(
+                guard.handle,
+                guard.ep_out as c_int,
+                pkt.as_ptr() as *mut u8,
+                pkt.len() as c_int,
+                80,
+            );
         }
+    };
 
-        if last_ping.elapsed() >= Duration::from_secs(2) {
-            let p = encode_wire_frame(KIND_PING, 0, 0, 0, &[]);
-            unsafe {
-                let _ = (guard.api.usb_bulk_write)(
-                    guard.handle,
-                    guard.ep_out as c_int,
-                    p.as_ptr() as *mut u8,
-                    p.len() as c_int,
-                    100,
-                );
-            }
-            last_ping = Instant::now();
+    let drain_parser = |parser: &mut WireFrameParser,
+                            device_name: &mut String,
+                            connected_sent: &mut bool,
+                            decoder: &mut Option<InProcessVideoDecoder>,
+                            decoder_is_h264: &mut Option<bool>,
+                            cached_params: &mut Vec<u8>,
+                            stat_frames: &mut u64,
+                            last_kf_req: &mut Instant| {
+        let was_awaiting_kf = decoder.as_ref().is_some_and(|d| d.is_awaiting_keyframe());
+        while let Some(frame) = parser.next_frame() {
+            process_wire_frame(
+                frame,
+                &frames,
+                &audio,
+                &event_tx,
+                device_name,
+                connected_sent,
+                decoder,
+                decoder_is_h264,
+                cached_params,
+                stat_frames,
+            );
         }
+        let now_awaiting_kf = decoder.as_ref().is_some_and(|d| d.is_awaiting_keyframe());
+        if now_awaiting_kf
+            && !was_awaiting_kf
+            && last_kf_req.elapsed() >= Duration::from_millis(500)
+        {
+            *last_kf_req = Instant::now();
+            send_ctrl(KIND_REQUEST_KEYFRAME);
+        }
+    };
+
+    // Prefer an 8-slot Async USB Bulk Ring (8 × 16 KB, matching Android f_accessory's 16 KB
+    // transfers) so Windows xHCI always keeps IN URBs queued and Android out.write() never stalls.
+    if let (Some(setup_fn), Some(submit_fn), Some(reap_fn), Some(cancel_fn), Some(free_fn)) = (
+        guard.api.usb_bulk_setup_async,
+        guard.api.usb_submit_async,
+        guard.api.usb_reap_async_nocancel,
+        guard.api.usb_cancel_async,
+        guard.api.usb_free_async,
+    ) {
+        const URB_COUNT: usize = 8;
+        const URB_BUF_SIZE: usize = 16 * 1024;
+        let mut contexts: [*mut std::ffi::c_void; URB_COUNT] = [std::ptr::null_mut(); URB_COUNT];
+        let mut buffers: Vec<Vec<u8>> = (0..URB_COUNT).map(|_| vec![0u8; URB_BUF_SIZE]).collect();
+        let mut slot_submitted = [false; URB_COUNT];
+        let mut setup_ok = true;
+        unsafe {
+            for ctx in &mut contexts {
+                if setup_fn(guard.handle, ctx, eps.ep_in) < 0 || ctx.is_null() {
+                    setup_ok = false;
+                    break;
+                }
+            }
+        }
+        if setup_ok {
+            info!("Menggunakan 8-slot Async USB Bulk Ring (8x16KB) untuk Android AOA");
+            unsafe {
+                for i in 0..URB_COUNT {
+                    if submit_fn(contexts[i], buffers[i].as_mut_ptr(), URB_BUF_SIZE as c_int) >= 0 {
+                        slot_submitted[i] = true;
+                    }
+                }
+            }
+            let mut slot = 0usize;
+            while !stop.load(Ordering::Acquire) {
+                while let Ok(_cmd) = input_rx.try_recv() {}
+
+                if !slot_submitted[slot] {
+                    let s_rc = unsafe {
+                        submit_fn(
+                            contexts[slot],
+                            buffers[slot].as_mut_ptr(),
+                            URB_BUF_SIZE as c_int,
+                        )
+                    };
+                    slot_submitted[slot] = s_rc >= 0;
+                    if !slot_submitted[slot] {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                }
+
+                let n = unsafe { reap_fn(contexts[slot], 60) };
+                if n > 0 {
+                    slot_submitted[slot] = false;
+                    consecutive_errors = 0;
+                    last_rx = Instant::now();
+                    stat_bytes += n as u64;
+                    parser.push(&buffers[slot][..n as usize]);
+                    let s_rc = unsafe {
+                        submit_fn(
+                            contexts[slot],
+                            buffers[slot].as_mut_ptr(),
+                            URB_BUF_SIZE as c_int,
+                        )
+                    };
+                    slot_submitted[slot] = s_rc >= 0;
+                    slot = (slot + 1) % URB_COUNT;
+
+                    // Burst-reap any additional already-completed URBs (0ms poll) so large IDR
+                    // keyframes spanning multiple 16 KB chunks assemble instantaneously in one pass.
+                    for _ in 1..URB_COUNT {
+                        if !slot_submitted[slot] {
+                            break;
+                        }
+                        let n_more = unsafe { reap_fn(contexts[slot], 0) };
+                        if n_more > 0 {
+                            slot_submitted[slot] = false;
+                            stat_bytes += n_more as u64;
+                            parser.push(&buffers[slot][..n_more as usize]);
+                            let s_rc = unsafe {
+                                submit_fn(
+                                    contexts[slot],
+                                    buffers[slot].as_mut_ptr(),
+                                    URB_BUF_SIZE as c_int,
+                                )
+                            };
+                            slot_submitted[slot] = s_rc >= 0;
+                            slot = (slot + 1) % URB_COUNT;
+                        } else if n_more == 0 {
+                            slot_submitted[slot] = false;
+                            let s_rc = unsafe {
+                                submit_fn(
+                                    contexts[slot],
+                                    buffers[slot].as_mut_ptr(),
+                                    URB_BUF_SIZE as c_int,
+                                )
+                            };
+                            slot_submitted[slot] = s_rc >= 0;
+                            slot = (slot + 1) % URB_COUNT;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    drain_parser(
+                        &mut parser,
+                        &mut device_name,
+                        &mut connected_sent,
+                        &mut decoder,
+                        &mut decoder_is_h264,
+                        &mut cached_params,
+                        &mut stat_frames,
+                        &mut last_kf_req,
+                    );
+                } else if n == 0 {
+                    slot_submitted[slot] = false;
+                    let s_rc = unsafe {
+                        submit_fn(
+                            contexts[slot],
+                            buffers[slot].as_mut_ptr(),
+                            URB_BUF_SIZE as c_int,
+                        )
+                    };
+                    slot_submitted[slot] = s_rc >= 0;
+                    slot = (slot + 1) % URB_COUNT;
+                } else if n == LIBUSB0_ETIMEDOUT {
+                    // Only send recovery PING + KEYFRAME when USB IN is genuinely silent (>= 4s),
+                    // never blocking the active streaming loop with periodic 2s writes!
+                    if last_rx.elapsed() >= Duration::from_secs(4)
+                        && last_recovery_ping.elapsed() >= Duration::from_secs(3)
+                    {
+                        last_recovery_ping = Instant::now();
+                        send_ctrl(KIND_PING);
+                        send_ctrl(KIND_REQUEST_KEYFRAME);
+                    }
+                    continue;
+                } else {
+                    slot_submitted[slot] = false;
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= 6 {
+                        warn!("Android AOA async bulk read error ({n}): {}", usb_err(guard.api));
+                        break;
+                    }
+                    unsafe {
+                        for i in 0..URB_COUNT {
+                            if !contexts[i].is_null() {
+                                let _ = cancel_fn(contexts[i]);
+                            }
+                            slot_submitted[i] = false;
+                        }
+                        let _ = (guard.api.usb_clear_halt)(guard.handle, eps.ep_in as c_uint);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    unsafe {
+                        for i in 0..URB_COUNT {
+                            if submit_fn(
+                                contexts[i],
+                                buffers[i].as_mut_ptr(),
+                                URB_BUF_SIZE as c_int,
+                            ) >= 0
+                            {
+                                slot_submitted[i] = true;
+                            }
+                        }
+                    }
+                    slot = 0;
+                    continue;
+                }
+
+                if stat_start.elapsed() >= Duration::from_secs(15) {
+                    let secs = stat_start.elapsed().as_secs_f64().max(0.001);
+                    let mbps = (stat_bytes as f64 * 8.0) / (secs * 1_000_000.0);
+                    let fps = stat_frames as f64 / secs;
+                    info!("Android AOA stats: {mbps:.2} Mbps, {fps:.1} fps, device={device_name}");
+                    stat_start = Instant::now();
+                    stat_bytes = 0;
+                    stat_frames = 0;
+                }
+            }
+            unsafe {
+                for ctx in &mut contexts {
+                    if !ctx.is_null() {
+                        let _ = cancel_fn(*ctx);
+                        let _ = free_fn(ctx);
+                    }
+                }
+            }
+            if let Some(mut dec) = decoder.take() {
+                dec.stop_and_join();
+            }
+            audio.flush();
+            return Ok(());
+        } else {
+            unsafe {
+                for ctx in &mut contexts {
+                    if !ctx.is_null() {
+                        let _ = free_fn(ctx);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback synchronous loop when libusb0 async symbols are unavailable
+    let mut read_buf = vec![0u8; 16 * 1024];
+    while !stop.load(Ordering::Acquire) {
+        while let Ok(_cmd) = input_rx.try_recv() {}
 
         let n = unsafe {
             (guard.api.usb_bulk_read)(
@@ -823,10 +1100,17 @@ pub fn run_android_aoa_session(
                 eps.ep_in as c_int,
                 read_buf.as_mut_ptr(),
                 read_buf.len() as c_int,
-                150,
+                60,
             )
         };
         if n == LIBUSB0_ETIMEDOUT {
+            if last_rx.elapsed() >= Duration::from_secs(4)
+                && last_recovery_ping.elapsed() >= Duration::from_secs(3)
+            {
+                last_recovery_ping = Instant::now();
+                send_ctrl(KIND_PING);
+                send_ctrl(KIND_REQUEST_KEYFRAME);
+            }
             continue;
         }
         if n < 0 {
@@ -843,23 +1127,19 @@ pub fn run_android_aoa_session(
             continue;
         }
 
+        last_rx = Instant::now();
         stat_bytes += n as u64;
         parser.push(&read_buf[..n as usize]);
-
-        while let Some(frame) = parser.next_frame() {
-            process_wire_frame(
-                frame,
-                &frames,
-                &audio,
-                &event_tx,
-                &mut device_name,
-                &mut connected_sent,
-                &mut decoder,
-                &mut decoder_is_h264,
-                &mut cached_params,
-                &mut stat_frames,
-            );
-        }
+        drain_parser(
+            &mut parser,
+            &mut device_name,
+            &mut connected_sent,
+            &mut decoder,
+            &mut decoder_is_h264,
+            &mut cached_params,
+            &mut stat_frames,
+            &mut last_kf_req,
+        );
 
         if stat_start.elapsed() >= Duration::from_secs(15) {
             let secs = stat_start.elapsed().as_secs_f64().max(0.001);
@@ -1065,5 +1345,33 @@ mod tests {
         let f = parser.next_frame().expect("recovers after cap");
         assert_eq!(f.kind, KIND_KEEPALIVE);
         assert_eq!(f.pts_us, 99);
+    }
+
+    #[test]
+    fn test_aoa_parser_cursor_compaction_many_frames() {
+        let mut parser = WireFrameParser::new();
+        let payload = vec![0x5Au8; 1024];
+        let mut batch = Vec::new();
+        for i in 0u32..120 {
+            batch.extend_from_slice(&encode_wire_frame(
+                KIND_VIDEO_FRAME,
+                if i == 0 { FLAG_KEYFRAME } else { 0 },
+                CODEC_H264,
+                i,
+                &payload,
+            ));
+        }
+        let mut parsed_count = 0u32;
+        for chunk in batch.chunks(16 * 1024) {
+            parser.push(chunk);
+            while let Some(f) = parser.next_frame() {
+                assert_eq!(f.pts_us, parsed_count);
+                assert_eq!(f.payload.len(), 1024);
+                parsed_count += 1;
+            }
+        }
+        assert_eq!(parsed_count, 120);
+        assert_eq!(parser.pos, 0);
+        assert!(parser.buf.is_empty());
     }
 }

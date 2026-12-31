@@ -617,7 +617,7 @@ class MainActivity : Activity() {
             putExtra(MirrorService.EXTRA_DATA, data)
             putExtra(MirrorService.EXTRA_USE_HEVC, false)
             putExtra(MirrorService.EXTRA_CAPTURE_AUDIO, wantsAudio)
-            putExtra(MirrorService.EXTRA_BITRATE_MBPS, 20)
+            putExtra(MirrorService.EXTRA_BITRATE_MBPS, 16)
             putExtra(MirrorService.EXTRA_WIDTH, w)
             putExtra(MirrorService.EXTRA_HEIGHT, h)
             putExtra(MirrorService.EXTRA_DPI, dpi)

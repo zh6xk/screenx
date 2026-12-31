@@ -89,7 +89,6 @@ object AoaProtocol {
                     offset += chunk
                 }
             }
-            out.flush()
         }
     }
 

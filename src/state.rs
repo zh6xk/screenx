@@ -445,7 +445,7 @@ impl AudioMixerParams {
         );
         self.phone_muted.store(phone_muted, Ordering::Relaxed);
         self.mic_gain_x100.store(
-            (mic_vol.clamp(0.0, 2.0) * 100.0).round() as u16,
+            (mic_vol.clamp(0.0, 6.0) * 100.0).round() as u16,
             Ordering::Relaxed,
         );
         self.mic_muted.store(mic_muted, Ordering::Relaxed);

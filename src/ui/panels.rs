@@ -1438,7 +1438,7 @@ pub fn draw_display_drawer(
                     tactile_pill_slider(
                         ui,
                         &mut settings.mic_volume,
-                        0.0..=2.0,
+                        0.0..=6.0,
                         !settings.mic_muted,
                         palette,
                     );

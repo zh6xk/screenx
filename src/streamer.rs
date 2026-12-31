@@ -883,22 +883,43 @@ fn sleep_until_or_stop(deadline: Instant, stop: &AtomicBool) {
     }
 }
 
-fn write_all_interruptible(sock: &mut std::net::TcpStream, mut data: &[u8], stop: &AtomicBool) -> bool {
-    while !data.is_empty() && !stop.load(Ordering::Relaxed) {
-        match sock.write(data) {
+fn write_all_interruptible(sock: &mut std::net::TcpStream, data: &[u8], stop: &AtomicBool) -> bool {
+    // Non-blocking 256 KB writes + WSAPoll avoid Windows SO_SNDTIMEO byte duplication.
+    // Once byte 0 of a frame is sent, finish the frame (with a 500 ms cap on stop) so FFmpeg
+    // never receives a truncated rawvideo frame (`Invalid buffer size`).
+    const CHUNK: usize = 262_144;
+    let mut offset = 0usize;
+    let mut stop_stall: Option<Instant> = None;
+    while offset < data.len() {
+        if offset == 0 && stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let end = (offset + CHUNK).min(data.len());
+        match sock.write(&data[offset..end]) {
             Ok(0) => return false,
-            Ok(n) => data = &data[n..],
+            Ok(n) => {
+                offset += n;
+                stop_stall = None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
             {
-                continue;
+                if stop.load(Ordering::Relaxed) {
+                    let start = *stop_stall.get_or_insert_with(Instant::now);
+                    if start.elapsed() >= Duration::from_millis(500) {
+                        return false;
+                    }
+                }
+                if !crate::recorder::wait_socket_writable(sock, 100) {
+                    return false;
+                }
             }
             Err(_) => return false,
         }
     }
-    data.is_empty()
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1088,11 +1109,12 @@ fn spawn_ffmpeg_streamer(
         .with_context(|| format!("Failed to start FFmpeg ({})", encoder.ffmpeg_name()))
 }
 
-/// Master-slave A/V lockstep predicate: returns `true` when the audio writer should hold
-/// so its sample-counted timeline never runs ahead of FFmpeg's frame-counted video timeline
-/// (during RTMP TLS handshake, NVENC init, or mid-stream upload stalls).
-/// Allows a brief startup cushion (`v_frames <= 2`, 40 ms > 1 AAC frame) to prevent muxer deadlock,
-/// then stays tightly locked within `steady_lead_ms` for the entire broadcast.
+/// Master-slave A/V lockstep ceiling: returns `true` when the audio writer must hold so its
+/// sample-counted timeline never runs far ahead of FFmpeg's frame-counted video timeline during
+/// RTMP TLS handshake, NVENC init, or mid-stream upload stalls.
+/// Note: `startup_lead_ms` / `steady_lead_ms` must stay above FFmpeg's `s16le` demuxer read block
+/// (`16,000 B` = `83.33 ms` @ 48 kHz stereo) so FFmpeg never deadlocks waiting to finish an audio
+/// packet while `v_thread` blocks on a large (e.g. `2360x1640` / `1440p`) rawvideo frame.
 #[inline]
 pub(crate) fn audio_should_wait_for_video(
     v_frames: u64,
@@ -1102,9 +1124,6 @@ pub(crate) fn audio_should_wait_for_video(
     startup_lead_ms: u64,
     steady_lead_ms: u64,
 ) -> bool {
-    if v_frames == 0 {
-        return audio_chunks >= 2;
-    }
     let video_ms = (v_frames * 1000) / fps.max(1) as u64;
     let audio_ms = audio_chunks * chunk_ms;
     let max_lead = if v_frames <= 2 {
@@ -1358,6 +1377,7 @@ impl LiveStreamer {
         let rotation_code = Arc::new(AtomicU8::new(rotation_to_u8(config.rotation)));
         let v_accepted = Arc::new(AtomicBool::new(false));
         let a_accepted = Arc::new(AtomicBool::new(false));
+        let v_writing = Arc::new(AtomicBool::new(false));
         let video_frames_sent = Arc::new(AtomicU64::new(0));
         let audio_chunks_sent = Arc::new(AtomicU64::new(0));
         let active_targets = Arc::new(AtomicU64::new(target_count as u64));
@@ -1524,22 +1544,16 @@ impl LiveStreamer {
         let v_rot = Arc::clone(&rotation_code);
         let v_acc = Arc::clone(&v_accepted);
         let a_acc_for_v = Arc::clone(&a_accepted);
+        let v_writing_v = Arc::clone(&v_writing);
         let v_sent = Arc::clone(&video_frames_sent);
         let status_v = Arc::clone(&status);
         let th_v = Arc::clone(&target_health);
         let v_thread = thread::spawn(move || {
-            #[cfg(windows)]
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
             let Some(mut sock) = accept_with_stop(&v_listener, &stop_v) else {
                 return;
             };
             let _ = sock.set_nodelay(true);
-            let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = sock.set_nonblocking(true);
             v_acc.store(true, Ordering::Release);
 
             let mut canvas = vec![0u8; out_w * out_h * 3 / 2];
@@ -1564,12 +1578,15 @@ impl LiveStreamer {
             }
 
             // Send initial frame so FFmpeg finishes probing video format right away.
-            if !write_all_interruptible(&mut sock, &canvas, &stop_v) {
+            v_writing_v.store(true, Ordering::Release);
+            let ok = write_all_interruptible(&mut sock, &canvas, &stop_v);
+            v_writing_v.store(false, Ordering::Release);
+            if !ok {
                 let _ = sock.shutdown(Shutdown::Write);
                 return;
             }
             let mut total_written: u64 = 1;
-            v_sent.store(total_written, Ordering::Relaxed);
+            v_sent.store(total_written, Ordering::Release);
 
             // Wait briefly for the audio TCP socket so video & audio lockstep clocks align.
             let audio_wait_deadline = Instant::now() + Duration::from_secs(4);
@@ -1579,12 +1596,15 @@ impl LiveStreamer {
                     break;
                 }
                 if last_probe_push.elapsed() >= Duration::from_millis(200) {
-                    if !write_all_interruptible(&mut sock, &canvas, &stop_v) {
+                    v_writing_v.store(true, Ordering::Release);
+                    let ok = write_all_interruptible(&mut sock, &canvas, &stop_v);
+                    v_writing_v.store(false, Ordering::Release);
+                    if !ok {
                         let _ = sock.shutdown(Shutdown::Write);
                         return;
                     }
                     total_written += 1;
-                    v_sent.store(total_written, Ordering::Relaxed);
+                    v_sent.store(total_written, Ordering::Release);
                     last_probe_push = Instant::now();
                 } else {
                     thread::sleep(Duration::from_millis(5));
@@ -1624,7 +1644,10 @@ impl LiveStreamer {
                 }
 
                 let write_t0 = Instant::now();
-                if !write_all_interruptible(&mut sock, &canvas, &stop_v) {
+                v_writing_v.store(true, Ordering::Release);
+                let ok = write_all_interruptible(&mut sock, &canvas, &stop_v);
+                v_writing_v.store(false, Ordering::Release);
+                if !ok {
                     break;
                 }
                 let write_elapsed = write_t0.elapsed();
@@ -1653,13 +1676,33 @@ impl LiveStreamer {
                     pace_origin = now;
                     paced_idx = 0;
                 } else if now > next_due {
-                    // Local blit/scheduler slip while FFmpeg is draining smoothly: emit up to 4
-                    // duplicate CFR frames so stream timeline stays 1.000x real-time with audio.
+                    // Local blit/scheduler slip while FFmpeg is draining smoothly: emit up to 3
+                    // CFR catch-up frames (pulling fresher frames if available so video stays smooth).
                     let mut dup_written = 0u32;
-                    while Instant::now() > next_due && dup_written < 4 && !stop_v.load(Ordering::Relaxed)
+                    while Instant::now() > next_due && dup_written < 3 && !stop_v.load(Ordering::Relaxed)
                     {
+                        let mut fresher: Option<Arc<YuvVideoFrame>> = None;
+                        while let Ok(f) = v_rx.try_recv() {
+                            fresher = Some(f);
+                        }
+                        if let Some(f) = fresher {
+                            let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
+                            cached_box = Some(blit_yuv_to_i420_canvas(
+                                &f,
+                                rot,
+                                out_w,
+                                out_h,
+                                &mut canvas,
+                                cached_box,
+                            ));
+                            cached_rot = Some(rot);
+                            latest_cached = Some(f);
+                        }
                         let dup_t0 = Instant::now();
-                        if !write_all_interruptible(&mut sock, &canvas, &stop_v) {
+                        v_writing_v.store(true, Ordering::Release);
+                        let ok = write_all_interruptible(&mut sock, &canvas, &stop_v);
+                        v_writing_v.store(false, Ordering::Release);
+                        if !ok {
                             break;
                         }
                         total_written += 1;
@@ -1689,35 +1732,34 @@ impl LiveStreamer {
         let a_acc = Arc::clone(&a_accepted);
         let a_sent = Arc::clone(&audio_chunks_sent);
         let v_sent_for_a = Arc::clone(&video_frames_sent);
+        let v_writing_a = Arc::clone(&v_writing);
         let mixer_a = frames.audio_mixer();
         let a_thread = thread::spawn(move || {
-            #[cfg(windows)]
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
             let Some(mut sock) = accept_with_stop(&a_listener, &stop_a) else {
                 return;
             };
             let _ = sock.set_nodelay(true);
-            let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = sock.set_nonblocking(true);
             a_acc.store(true, Ordering::Release);
 
-            const CHUNK_STEREO_SAMPLES: usize = 960 * 2; // 20.0 ms @ 48 kHz stereo (aligned to ~21.33 ms iOS USB packets)
-            const PREROLL_SAMPLES: usize = (48_000 * 2 * 25) / 1000; // 25 ms low-latency jitter cushion
-            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 65) / 1000; // 65 ms tight cap prevents audio lag
-            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 30) / 1000; // trim back to 30 ms fresh
+            const CHUNK_STEREO_SAMPLES: usize = 960 * 2; // 20.0 ms @ 48 kHz stereo
+            const PREROLL_SAMPLES: usize = (48_000 * 2 * 45) / 1000; // 45 ms USB/WASAPI jitter cushion
+            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 150) / 1000; // 150 ms cap prevents lag
+            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 55) / 1000; // trim back to 55 ms fresh
 
-            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(16_000);
+            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
             let mut mic_gate = MicNoiseGate::default();
             let mut prerolled = false;
             let mut chunk_idx: u64 = 0;
+            let mut audio_pace_origin: Option<Instant> = None;
+            let mut audio_paced_idx: u64 = 0;
+            let mut lockstep_hold_since: Option<Instant> = None;
+            let mut last_v_frames: u64 = 0;
+            let mut last_v_progress = Instant::now();
 
-            // Master-slave lockstep audio pacer: locked 1:1 to `video_frames_sent` so RTMP TLS
-            // handshake delays and mid-stream upload stalls can NEVER accumulate A/V desync!
+            // Master-slave timeline ceiling + smooth 20 ms wall-clock pacer: prevents startup
+            // preload & long stall drift while never burst-draining phone_ring/mic_ring dry!
             while !stop_a.load(Ordering::Relaxed) {
                 while let Ok(pcm) = a_rx.try_recv() {
                     phone_ring.extend(pcm);
@@ -1728,7 +1770,14 @@ impl LiveStreamer {
                 }
 
                 let v_frames = v_sent_for_a.load(Ordering::Acquire);
-                if audio_should_wait_for_video(v_frames, fps, chunk_idx, 20, 24, 10) {
+                if v_frames > last_v_frames {
+                    last_v_frames = v_frames;
+                    last_v_progress = Instant::now();
+                }
+                let v_stalled = v_writing_a.load(Ordering::Acquire)
+                    && last_v_progress.elapsed() >= Duration::from_millis(60);
+                let lead_ms = if v_stalled { 110 } else { 25 };
+                if audio_should_wait_for_video(v_frames, fps, chunk_idx, 20, lead_ms.max(40), lead_ms) {
                     // Also keep mic_ring trimmed while paused during RTMP connect / upload stalls
                     // so stale mic audio never builds up behind live video.
                     if let Some(ref m_ring) = active_mic_ring {
@@ -1738,28 +1787,42 @@ impl LiveStreamer {
                             m_buf.drain(..excess);
                         }
                     }
+                    let held = *lockstep_hold_since.get_or_insert_with(Instant::now);
+                    if held.elapsed() >= Duration::from_millis(40) {
+                        audio_pace_origin = None;
+                        audio_paced_idx = 0;
+                    }
                     thread::sleep(Duration::from_millis(2));
                     continue;
                 }
+                lockstep_hold_since = None;
 
+                let origin = *audio_pace_origin.get_or_insert_with(Instant::now);
+                let target_due = origin + Duration::from_millis(audio_paced_idx * 20);
+                let now = Instant::now();
+                if now < target_due {
+                    sleep_until_or_stop(target_due, &stop_a);
+                    if stop_a.load(Ordering::Relaxed) {
+                        break;
+                    }
+                } else if now > target_due + Duration::from_millis(60) {
+                    audio_pace_origin = Some(now);
+                    audio_paced_idx = 0;
+                }
+                while let Ok(pcm) = a_rx.try_recv() {
+                    phone_ring.extend(pcm);
+                }
+                if phone_ring.len() > MAX_RING_SAMPLES {
+                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
+                    phone_ring.drain(..excess);
+                }
                 if !prerolled && phone_ring.len() >= PREROLL_SAMPLES {
                     prerolled = true;
                 }
 
-                let phone_ready = if prerolled {
-                    if phone_ring.is_empty() {
-                        prerolled = false;
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                };
-
                 mix_phone_and_mic_chunk(
                     &mut phone_ring,
-                    phone_ready,
+                    prerolled,
                     active_mic_ring.as_ref(),
                     &mixer_a,
                     &mut mic_gate,
@@ -1773,6 +1836,7 @@ impl LiveStreamer {
                     break;
                 }
                 chunk_idx += 1;
+                audio_paced_idx += 1;
                 a_sent.store(chunk_idx, Ordering::Relaxed);
             }
             let _ = sock.flush();
@@ -2125,28 +2189,65 @@ mod tests {
 
     #[test]
     fn test_av_master_slave_lockstep_prevents_startup_preload_and_stall_drift() {
-        // 1. During RTMP TLS handshake, v_frames stays at 1 (16 ms). Audio must allow 2 chunks
-        // (40 ms > 1 AAC frame) to prevent muxer deadlock, then HOLD so TCP never preloads 800 ms!
+        // 1. During RTMP TLS handshake, v_frames stays at 1 (16 ms). Audio must allow >= 16,000 B
+        // (> 83.33 ms = 1 FFmpeg s16le demuxer packet) so FFmpeg never deadlocks on large frames,
+        // then HOLD cleanly (<= 140 ms) so TCP never preloads 800 ms of stale audio!
         let mut a_chunks = 0u64;
-        while !audio_should_wait_for_video(1, 60, a_chunks, 20, 24, 10) {
+        while !audio_should_wait_for_video(1, 60, a_chunks, 20, 120, 120) {
             a_chunks += 1;
-            assert!(a_chunks <= 5, "startup audio must halt cleanly");
+            assert!(a_chunks <= 10, "startup audio must halt cleanly");
         }
-        assert_eq!(a_chunks, 2);
+        let startup_bytes = a_chunks * 960 * 2 * 2;
+        assert!(
+            startup_bytes >= 16_000,
+            "startup audio ({startup_bytes} B) must cover one 16,000 B FFmpeg s16le packet"
+        );
+        assert_eq!(a_chunks, 7); // 140 ms >= 16 + 120 ms
 
-        // 2. Simulate 3-hour stream (648,000 frames @ 60 fps) with periodic upload stalls:
-        // audio timeline must stay locked within [-20 ms, +20 ms] of video timeline at every point!
-        for v_frames in (3u64..=10_000).step_by(1) {
-            while !audio_should_wait_for_video(v_frames, 60, a_chunks, 20, 24, 10) {
+        // 2. Simulate 10,000 frames @ 60 fps: audio ceiling stays tightly bounded (no drift).
+        for v_frames in 3u64..=10_000 {
+            while !audio_should_wait_for_video(v_frames, 60, a_chunks, 20, 120, 120) {
                 a_chunks += 1;
             }
             let v_ms = (v_frames * 1000) / 60;
             let a_ms = a_chunks * 20;
             let diff = a_ms as i64 - v_ms as i64;
             assert!(
-                (-20..=30).contains(&diff),
-                "A/V drift out of bounds at frame {v_frames}: v={v_ms}ms a={a_ms}ms diff={diff}ms"
+                (0..=140).contains(&diff),
+                "A/V ceiling out of bounds at frame {v_frames}: v={v_ms}ms a={a_ms}ms diff={diff}ms"
             );
         }
+    }
+
+    #[test]
+    fn test_nonblocking_write_all_transfers_ipad_frame_without_duplication() {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        const IPAD_FRAME_BYTES: usize = 2360 * 1640 * 3 / 2; // 5,805,600 B
+        let reader = thread::spawn(move || {
+            let mut client = std::net::TcpStream::connect(addr).unwrap();
+            let mut buf = vec![0u8; 65_536];
+            let mut total = 0usize;
+            // Pause briefly mid-frame to trigger WouldBlock backpressure
+            while let Ok(n) = client.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+                if total == 65_536 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            total
+        });
+        let (mut srv, _) = listener.accept().unwrap();
+        srv.set_nodelay(true).unwrap();
+        srv.set_nonblocking(true).unwrap();
+        let frame = vec![0x5Au8; IPAD_FRAME_BYTES];
+        let stop = AtomicBool::new(false);
+        assert!(write_all_interruptible(&mut srv, &frame, &stop));
+        let _ = srv.shutdown(Shutdown::Write);
+        assert_eq!(reader.join().unwrap(), IPAD_FRAME_BYTES);
     }
 }

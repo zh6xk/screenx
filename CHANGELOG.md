@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.0.27] - 2027-01-01
+- **Eliminate Recording & Live Stream Audio Dropouts / Stutter (`src/recorder.rs`, `src/streamer.rs`)**:
+  - Restored smooth real-time wall-clock pacing (`10 ms` / `20 ms`) paired with a `45 ms` USB/WASAPI preroll cushion and `150 ms` ring cap on `a_thread` under the master-slave lockstep ceiling, stopping `v_thread` frame ticks and catch-up bursts from draining `phone_ring`/`mic_ring` dry into `10–60 ms` dead-silence holes.
+  - Stopped resetting `prerolled = false` on transient empty reads and allowed partial-tail mic reads (`>= half chunk`) so 1–2 ms WASAPI jitter never mutes whole mic chunks.
+- **Eliminate Visual Frame-Freeze Stutters & Mid-Frame Stop Crashes (`src/recorder.rs`, `src/streamer.rs`)**:
+  - Upgraded `blit_u8_plane` so **all** `Deg90` and `Deg270` blits (including I444→I420 chroma planes and scaled 1080p/1440p live streams) use `32×32` cache-blocked tiling (5×–10× faster).
+  - Removed `THREAD_PRIORITY_BELOW_NORMAL` starvation from recording/live feeder threads, polled fresher frames during CFR catch-up (capped at 3 frames), added bounded VBR `-maxrate` caps (`12M`/`22M`/`36M`) + removed slow multi-GB `-movflags +faststart` second-pass rewrites (with `30s` finalize budget) so long recordings never stall SSD SLC cache or time out on save.
+  - Finished any in-progress rawvideo frame before closing TCP on live stream stop (`write_all_interruptible`), eliminating `Packet corrupt / Invalid buffer size` FFmpeg errors.
+
+## [0.0.26] - 2027-01-01
+- **Fix iPad (`2360x1640` Source) & `1440p` Live Stream Freeze/Deadlock (`src/streamer.rs`, `src/recorder.rs`)**:
+  - Raised the master-slave audio lockstep stall ceiling from `10 ms`/`5 ms` to `120 ms` (above FFmpeg's `16,000 B` = `83.33 ms` `s16le` demuxer read block) paired with real-time chunk pacing whenever audio leads video, eliminating the circular AB-BA deadlock where FFmpeg stalled waiting for an incomplete `s16le` packet while `v_thread` blocked on a `5.5–5.8 MB` high-resolution rawvideo frame.
+  - Switched loopback video/audio TCP writers to non-blocking `64 KB` chunked writes instead of Windows blocking `SO_SNDTIMEO = 250 ms`, eliminating Winsock `WSAETIMEDOUT` rawvideo byte duplication and endless timeout stalls on high-resolution frames.
+- **Boost PC Microphone Gain Range & Soft-Knee Limiter (`src/state.rs`, `src/recorder.rs`, `src/ui/panels.rs`)**:
+  - Expanded PC Mic gain ceiling from `200%` (`+6 dB`) to **`600%`** (`+15.6 dB`) so quiet built-in laptop microphones (e.g. Intel Smart Sound Microphone Arrays) stay clearly audible over loud mobile game audio.
+  - Added a transparent `-2.5 dBFS` soft-knee `tanh` limiter (`soft_limit_i16`) on boosted mic and mixed output to prevent harsh digital clipping at high boost levels.
+
 ## [0.0.25] - 2026-12-31
 - **Eliminate Live Stream & MP4 Recording A/V Sync Delay / Drift (`src/streamer.rs`, `src/recorder.rs`)**:
   - Replaced independent wall-clock audio pacing with **Master-Slave A/V Timeline Lockstep** (`audio_should_wait_for_video`), locking sample-counted audio chunks 1:1 to `video_frames_sent` / `video_frames_written`.

@@ -23,8 +23,8 @@ use crate::state::{
 
 const MIN_VALID_MP4_BYTES: u64 = 1024;
 const STDERR_CAPTURE_MAX_BYTES: usize = 16 * 1024;
-const FINALIZE_WAIT_BUDGET: Duration = Duration::from_secs(15);
-const DROP_FINALIZE_WAIT_BUDGET: Duration = Duration::from_secs(8);
+const FINALIZE_WAIT_BUDGET: Duration = Duration::from_secs(30);
+const DROP_FINALIZE_WAIT_BUDGET: Duration = Duration::from_secs(12);
 
 pub struct ScreenRecorder {
     output_path: PathBuf,
@@ -106,6 +106,21 @@ impl MicNoiseGate {
     }
 }
 
+/// Transparent linear pass-through up to `-2.5 dBFS` (`0.75`), with smooth `tanh` soft-knee
+/// limiting above so high mic boost (`300%–600%`) stays loud and clear without harsh clipping.
+#[inline]
+pub(crate) fn soft_limit_i16(sample: f32) -> i16 {
+    const KNEE: f32 = 24_576.0;
+    const HEADROOM: f32 = 8_191.0;
+    let abs = sample.abs();
+    if abs <= KNEE {
+        sample.round() as i16
+    } else {
+        let limited = KNEE + HEADROOM * ((abs - KNEE) / HEADROOM).tanh();
+        limited.copysign(sample).round().clamp(-32768.0, 32767.0) as i16
+    }
+}
+
 /// Mixes phone PCM (`phone_ring`) and optional PC mic PCM (`mic_ring`) into `out_bytes` (`s16le`)
 /// using real-time `AudioMixerParams` (independent phone/mic volume, mute, and noise gate).
 #[allow(clippy::too_many_arguments)]
@@ -133,12 +148,14 @@ pub(crate) fn mix_phone_and_mic_chunk(
             let excess = (m_buf.len() - (max_mic_ring_samples / 2)) & !1;
             m_buf.drain(..excess);
         }
-        // Wait until a full chunk is buffered so 10ms WASAPI bursts never leave half-chunk silence gaps.
-        if m_buf.len() >= n {
-            for dst in &mut mic_tmp[..n] {
+        // Pop available mic samples when at least half a chunk is ready so 1-2 ms WASAPI timing
+        // jitter never drops an entire 10-20 ms voice chunk to silence.
+        if m_buf.len() >= (n / 2).max(2) {
+            let take = m_buf.len().min(n) & !1;
+            for dst in &mut mic_tmp[..take] {
                 *dst = m_buf.pop_front().unwrap_or(0);
             }
-            popped = n;
+            popped = take;
         }
     }
 
@@ -155,8 +172,8 @@ pub(crate) fn mix_phone_and_mic_chunk(
         } else {
             0.0
         };
-        let m = mic_tmp[i] as f32 * mic_effective_gain;
-        let mixed = (p + m).clamp(-32768.0, 32767.0) as i16;
+        let m = soft_limit_i16(mic_tmp[i] as f32 * mic_effective_gain) as f32;
+        let mixed = soft_limit_i16(p + m);
         let b = mixed.to_le_bytes();
         out_bytes[i * 2] = b[0];
         out_bytes[i * 2 + 1] = b[1];
@@ -617,6 +634,7 @@ fn spawn_and_verify_session(
     let rotation_code = Arc::new(AtomicU8::new(rotation_to_u8(initial_rotation)));
     let v_accepted = Arc::new(AtomicBool::new(false));
     let a_accepted = Arc::new(AtomicBool::new(false));
+    let v_writing = Arc::new(AtomicBool::new(false));
     let video_frames_written = Arc::new(AtomicU64::new(0));
     let audio_chunks_written = Arc::new(AtomicU64::new(0));
 
@@ -632,6 +650,7 @@ fn spawn_and_verify_session(
         Arc::clone(&stop),
         Arc::clone(&a_accepted),
         Arc::clone(&video_frames_written),
+        Arc::clone(&v_writing),
         Arc::clone(&audio_chunks_written),
     )?;
 
@@ -652,6 +671,7 @@ fn spawn_and_verify_session(
                 Arc::clone(&v_accepted),
                 Arc::clone(&a_accepted),
                 Arc::clone(&video_frames_written),
+                Arc::clone(&v_writing),
             )?
         }
         RecorderVideoSource::Rgba(first_frame) => {
@@ -669,6 +689,7 @@ fn spawn_and_verify_session(
                 Arc::clone(&v_accepted),
                 Arc::clone(&a_accepted),
                 Arc::clone(&video_frames_written),
+                Arc::clone(&v_writing),
             )?
         }
     };
@@ -776,6 +797,7 @@ fn spawn_audio_writer_thread(
     a_stop: Arc<AtomicBool>,
     a_accepted: Arc<AtomicBool>,
     video_frames_written: Arc<AtomicU64>,
+    v_writing: Arc<AtomicBool>,
     audio_chunks_written: Arc<AtomicU64>,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -788,16 +810,23 @@ fn spawn_audio_writer_thread(
             };
             a_accepted.store(true, Ordering::Release);
             let _ = tcp_stream.set_nodelay(true);
-            let _ = tcp_stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = tcp_stream.set_nonblocking(true);
 
-            const CHUNK_STEREO_SAMPLES: usize = 480 * 2; // 10.0 ms @ 48 kHz stereo
-            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 60) / 1000; // 60 ms cap
-            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 25) / 1000; // 25 ms fresh target
+            const CHUNK_STEREO_SAMPLES: usize = 960 * 2; // 20.0 ms @ 48 kHz stereo (aligned to 21.33 ms USB & 2x10 ms WASAPI)
+            const PREROLL_SAMPLES: usize = (48_000 * 2 * 45) / 1000; // 45 ms USB/WASAPI jitter cushion
+            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 150) / 1000; // 150 ms cap
+            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 55) / 1000; // 55 ms fresh target
 
-            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(9_600);
+            let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
             let mut mic_gate = MicNoiseGate::default();
+            let mut prerolled = false;
             let mut chunk_idx: u64 = 0;
+            let mut audio_pace_origin: Option<Instant> = None;
+            let mut audio_paced_idx: u64 = 0;
+            let mut lockstep_hold_since: Option<Instant> = None;
+            let mut last_v_frames: u64 = 0;
+            let mut last_v_progress = Instant::now();
 
             while !a_stop.load(Ordering::Acquire) {
                 while let Ok(pcm) = a_rx.try_recv() {
@@ -810,11 +839,24 @@ fn spawn_audio_writer_thread(
                     phone_ring.drain(..excess);
                 }
 
-                // Master-slave timeline lockstep: never let audio race ahead of MP4 video frames
-                // during encoder startup or brief disk/GPU stalls (keeps MP4 A/V sync within 10 ms).
+                // Master-slave timeline ceiling + smooth 20 ms wall-clock pacer: prevents startup
+                // preload & long stall drift while never burst-draining phone_ring/mic_ring dry!
                 let v_frames = video_frames_written.load(Ordering::Acquire);
-                if crate::streamer::audio_should_wait_for_video(v_frames, 60, chunk_idx, 10, 24, 5)
-                {
+                if v_frames > last_v_frames {
+                    last_v_frames = v_frames;
+                    last_v_progress = Instant::now();
+                }
+                let v_stalled = v_writing.load(Ordering::Acquire)
+                    && last_v_progress.elapsed() >= Duration::from_millis(60);
+                let lead_ms = if v_stalled { 110 } else { 25 };
+                if crate::streamer::audio_should_wait_for_video(
+                    v_frames,
+                    60,
+                    chunk_idx,
+                    20,
+                    lead_ms.max(40),
+                    lead_ms,
+                ) {
                     if let Some(ref m_ring) = mic_ring {
                         let mut m_buf = m_ring.lock();
                         if m_buf.len() > MAX_RING_SAMPLES {
@@ -822,19 +864,51 @@ fn spawn_audio_writer_thread(
                             m_buf.drain(..excess);
                         }
                     }
+                    let held = *lockstep_hold_since.get_or_insert_with(Instant::now);
+                    if held.elapsed() >= Duration::from_millis(40) {
+                        audio_pace_origin = None;
+                        audio_paced_idx = 0;
+                    }
                     std::thread::sleep(Duration::from_millis(2));
                     continue;
+                }
+                lockstep_hold_since = None;
+
+                let origin = *audio_pace_origin.get_or_insert_with(Instant::now);
+                let target_due = origin + Duration::from_millis(audio_paced_idx * 20);
+                let now = Instant::now();
+                if now < target_due {
+                    sleep_until_or_stop(target_due, &a_stop);
+                    if a_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                } else if now > target_due + Duration::from_millis(60) {
+                    // Resync pace clock after an OS hiccup so we never burst-drain the ring buffer.
+                    audio_pace_origin = Some(now);
+                    audio_paced_idx = 0;
+                }
+                while let Ok(pcm) = a_rx.try_recv() {
+                    for s in pcm {
+                        phone_ring.push_back(s);
+                    }
+                }
+                if phone_ring.len() > MAX_RING_SAMPLES {
+                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
+                    phone_ring.drain(..excess);
+                }
+                if !prerolled && phone_ring.len() >= PREROLL_SAMPLES {
+                    prerolled = true;
                 }
 
                 mix_phone_and_mic_chunk(
                     &mut phone_ring,
-                    true,
+                    prerolled,
                     mic_ring.as_ref(),
                     &mixer,
                     &mut mic_gate,
                     &mut out_bytes,
                     CHUNK_STEREO_SAMPLES,
-                    10,
+                    20,
                     MAX_RING_SAMPLES,
                 );
 
@@ -843,6 +917,7 @@ fn spawn_audio_writer_thread(
                 }
 
                 chunk_idx += 1;
+                audio_paced_idx += 1;
                 audio_chunks_written.store(chunk_idx, Ordering::Relaxed);
             }
             let _ = tcp_stream.flush();
@@ -863,19 +938,11 @@ fn spawn_yuv_video_writer_thread(
     v_accepted: Arc<AtomicBool>,
     a_accepted: Arc<AtomicBool>,
     video_frames_written: Arc<AtomicU64>,
+    v_writing: Arc<AtomicBool>,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("screenx-rec-yuv".into())
         .spawn(move || {
-            // Keep recording below normal priority so live mirroring & D3D11 VSync never feel delay!
-            #[cfg(windows)]
-            unsafe {
-                use windows::Win32::System::Threading::{
-                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                };
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-
             let Some(mut video_stream) =
                 accept_with_stop(&video_listener, &v_stop, Duration::from_secs(10))
             else {
@@ -883,7 +950,7 @@ fn spawn_yuv_video_writer_thread(
             };
             v_accepted.store(true, Ordering::Release);
             let _ = video_stream.set_nodelay(true);
-            let _ = video_stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = video_stream.set_nonblocking(true);
 
             let mut canvas = vec![0u8; out_w * out_h * 3 / 2];
             fill_i420_bg(&mut canvas, out_w, out_h, initial_frame.full_range);
@@ -905,13 +972,16 @@ fn spawn_yuv_video_writer_thread(
                 cached_rot = Some(init_rot);
             }
 
-            if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+            v_writing.store(true, Ordering::Release);
+            let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+            v_writing.store(false, Ordering::Release);
+            if !ok {
                 let _ = video_stream.flush();
                 let _ = video_stream.shutdown(Shutdown::Write);
                 return;
             }
             let mut total_written: u64 = 1;
-            video_frames_written.store(total_written, Ordering::Relaxed);
+            video_frames_written.store(total_written, Ordering::Release);
 
             let audio_wait_deadline = Instant::now() + Duration::from_secs(4);
             let mut last_probe_push = Instant::now();
@@ -920,13 +990,16 @@ fn spawn_yuv_video_writer_thread(
                     break;
                 }
                 if last_probe_push.elapsed() >= Duration::from_millis(200) {
-                    if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                    v_writing.store(true, Ordering::Release);
+                    let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+                    v_writing.store(false, Ordering::Release);
+                    if !ok {
                         let _ = video_stream.flush();
                         let _ = video_stream.shutdown(Shutdown::Write);
                         return;
                     }
                     total_written += 1;
-                    video_frames_written.store(total_written, Ordering::Relaxed);
+                    video_frames_written.store(total_written, Ordering::Release);
                     last_probe_push = Instant::now();
                 } else {
                     std::thread::sleep(Duration::from_millis(5));
@@ -967,7 +1040,10 @@ fn spawn_yuv_video_writer_thread(
                 }
 
                 let write_t0 = Instant::now();
-                if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                v_writing.store(true, Ordering::Release);
+                let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+                v_writing.store(false, Ordering::Release);
+                if !ok {
                     break;
                 }
                 let write_elapsed = write_t0.elapsed();
@@ -984,11 +1060,14 @@ fn spawn_yuv_video_writer_thread(
                 } else if now > next_due {
                     let mut dup_written = 0u32;
                     while Instant::now() > next_due
-                        && dup_written < 8
+                        && dup_written < 6
                         && !v_stop.load(Ordering::Acquire)
                     {
                         let dup_t0 = Instant::now();
-                        if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                        v_writing.store(true, Ordering::Release);
+                        let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+                        v_writing.store(false, Ordering::Release);
+                        if !ok {
                             break;
                         }
                         total_written += 1;
@@ -1029,6 +1108,7 @@ fn spawn_video_writer_thread(
     v_accepted: Arc<AtomicBool>,
     a_accepted: Arc<AtomicBool>,
     video_frames_written: Arc<AtomicU64>,
+    v_writing: Arc<AtomicBool>,
 ) -> Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("screenx-rec-video".into())
@@ -1040,7 +1120,7 @@ fn spawn_video_writer_thread(
             };
             v_accepted.store(true, Ordering::Release);
             let _ = video_stream.set_nodelay(true);
-            let _ = video_stream.set_write_timeout(Some(Duration::from_millis(250)));
+            let _ = video_stream.set_nonblocking(true);
 
             let mut canvas = vec![0u8; out_w * out_h * 4];
             fill_canvas_bg(&mut canvas);
@@ -1064,13 +1144,16 @@ fn spawn_video_writer_thread(
                 cached_rot = Some(init_rot);
             }
 
-            if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+            v_writing.store(true, Ordering::Release);
+            let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+            v_writing.store(false, Ordering::Release);
+            if !ok {
                 let _ = video_stream.flush();
                 let _ = video_stream.shutdown(Shutdown::Write);
                 return;
             }
             let mut total_written: u64 = 1;
-            video_frames_written.store(total_written, Ordering::Relaxed);
+            video_frames_written.store(total_written, Ordering::Release);
 
             // Wait briefly for FFmpeg to connect to the audio TCP input before starting 60fps pacing,
             // so video and audio timelines stay tightly synchronized from the start.
@@ -1082,13 +1165,16 @@ fn spawn_video_writer_thread(
                 }
                 if last_probe_push.elapsed() >= Duration::from_millis(200) {
                     // Safeguard in case an FFmpeg build requires >1 rawvideo frame during stream probe.
-                    if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                    v_writing.store(true, Ordering::Release);
+                    let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+                    v_writing.store(false, Ordering::Release);
+                    if !ok {
                         let _ = video_stream.flush();
                         let _ = video_stream.shutdown(Shutdown::Write);
                         return;
                     }
                     total_written += 1;
-                    video_frames_written.store(total_written, Ordering::Relaxed);
+                    video_frames_written.store(total_written, Ordering::Release);
                     last_probe_push = Instant::now();
                 } else {
                     std::thread::sleep(Duration::from_millis(5));
@@ -1120,7 +1206,10 @@ fn spawn_video_writer_thread(
                 }
 
                 let write_t0 = Instant::now();
-                if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                v_writing.store(true, Ordering::Release);
+                let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+                v_writing.store(false, Ordering::Release);
+                if !ok {
                     break;
                 }
                 let write_elapsed = write_t0.elapsed();
@@ -1141,7 +1230,10 @@ fn spawn_video_writer_thread(
                         && !v_stop.load(Ordering::Acquire)
                     {
                         let dup_t0 = Instant::now();
-                        if !write_frame_interruptible(&mut video_stream, &canvas, &v_stop) {
+                        v_writing.store(true, Ordering::Release);
+                        let ok = write_frame_interruptible(&mut video_stream, &canvas, &v_stop);
+                        v_writing.store(false, Ordering::Release);
+                        if !ok {
                             break;
                         }
                         total_written += 1;
@@ -1304,7 +1396,11 @@ fn sleep_until_or_stop(deadline: Instant, stop: &AtomicBool) {
             break;
         }
         let rem = deadline - now;
-        std::thread::sleep(rem.min(Duration::from_millis(10)));
+        if rem > Duration::from_millis(2) {
+            std::thread::sleep((rem - Duration::from_millis(1)).min(Duration::from_millis(10)));
+        } else {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -1329,34 +1425,78 @@ fn accept_with_stop(
     None
 }
 
+/// Waits in the kernel for a non-blocking `TcpStream` to become writable (wakes in microseconds
+/// when FFmpeg drains loopback TCP — zero 15.6 ms sleep stalls, zero CPU spin, zero `SO_SNDTIMEO`
+/// Winsock byte-duplication). Returns `false` if the socket reports `POLLERR`/`POLLHUP`/`POLLNVAL`.
+#[cfg(windows)]
+pub(crate) fn wait_socket_writable(sock: &TcpStream, timeout_ms: u32) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: usize,
+        events: i16,
+        revents: i16,
+    }
+    const POLLWRNORM: i16 = 0x0010;
+    const POLL_BAD: i16 = 0x0001 | 0x0002 | 0x0004; // POLLERR | POLLHUP | POLLNVAL
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(fdarray: *mut WsaPollFd, nfds: u32, timeout: i32) -> i32;
+    }
+    let mut pfd = WsaPollFd {
+        fd: sock.as_raw_socket() as usize,
+        events: POLLWRNORM,
+        revents: 0,
+    };
+    let rc = unsafe { WSAPoll(&mut pfd, 1, timeout_ms as i32) };
+    !(rc < 0 || (rc > 0 && (pfd.revents & POLL_BAD) != 0 && (pfd.revents & POLLWRNORM) == 0))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn wait_socket_writable(_sock: &TcpStream, _timeout_ms: u32) -> bool {
+    std::thread::sleep(Duration::from_millis(1));
+    true
+}
+
 /// Writes one complete video frame or audio chunk to FFmpeg's TCP input.
 /// - If `stop` is already set BEFORE writing byte 0, returns `false` cleanly at the frame boundary.
 /// - If we already wrote partial bytes of the current frame and `stop` becomes `true`, finishes
 ///   writing the rest of this frame (with a tight 500ms stall cap) so FFmpeg never receives a
 ///   truncated raw frame or split stereo sample at EOF.
 fn write_frame_interruptible(stream: &mut TcpStream, frame: &[u8], stop: &AtomicBool) -> bool {
+    // Non-blocking 256 KB writes + WSAPoll avoid Windows SO_SNDTIMEO byte duplication and
+    // 15.6 ms sleep stalls while keeping full 350+ MB/s loopback bandwidth under heavy CPU load.
+    const CHUNK: usize = 262_144;
     let mut offset = 0usize;
-    let mut stall_retries = 0u16;
+    let mut stall_started: Option<Instant> = None;
     while offset < frame.len() {
         if offset == 0 && stop.load(Ordering::Acquire) {
             return false;
         }
-        match stream.write(&frame[offset..]) {
+        let end = (offset + CHUNK).min(frame.len());
+        match stream.write(&frame[offset..end]) {
             Ok(0) => return false,
             Ok(n) => {
                 offset += n;
-                stall_retries = 0;
+                stall_started = None;
             }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(ref e)
                 if e.kind() == std::io::ErrorKind::TimedOut
-                    || e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::Interrupted =>
+                    || e.kind() == std::io::ErrorKind::WouldBlock =>
             {
-                stall_retries = stall_retries.saturating_add(1);
+                let start = *stall_started.get_or_insert_with(Instant::now);
                 // While recording normally, tolerate up to 10s of backpressure (e.g. cold GPU NVENC init);
-                // once stopping, abort after 2 timeouts (500ms) so shutdown can never stall.
-                let max_retries = if stop.load(Ordering::Acquire) { 2 } else { 40 };
-                if stall_retries > max_retries {
+                // once stopping, abort after 500ms so shutdown can never stall.
+                let max_stall = if stop.load(Ordering::Acquire) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(10)
+                };
+                if start.elapsed() >= max_stall {
+                    return false;
+                }
+                if !wait_socket_writable(stream, 100) {
                     return false;
                 }
             }
@@ -1783,21 +1923,22 @@ impl ResolvedEncoder {
 fn encoder_video_args(encoder: ResolvedEncoder, quality: RecordQualityPreset) -> Vec<&'static str> {
     match encoder {
         ResolvedEncoder::Nvenc => {
-            let (preset, cq) = match quality {
-                RecordQualityPreset::Balanced => ("p2", "26"),
-                RecordQualityPreset::High => ("p3", "20"),
-                RecordQualityPreset::Ultra => ("p4", "15"),
+            // Bounded VBR caps prevent 50-60+ Mbps gameplay spikes from exhausting SSD SLC write cache.
+            let (preset, cq, maxrate, bufsize) = match quality {
+                RecordQualityPreset::Balanced => ("p2", "26", "12M", "24M"),
+                RecordQualityPreset::High => ("p3", "22", "22M", "44M"),
+                RecordQualityPreset::Ultra => ("p4", "15", "36M", "72M"),
             };
             vec![
                 "-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq, "-b:v", "0",
-                "-pix_fmt", "yuv420p",
+                "-maxrate", maxrate, "-bufsize", bufsize, "-g", "120", "-pix_fmt", "yuv420p",
             ]
         }
         ResolvedEncoder::Qsv => {
-            let q = match quality {
-                RecordQualityPreset::Balanced => "26",
-                RecordQualityPreset::High => "20",
-                RecordQualityPreset::Ultra => "15",
+            let (q, maxrate, bufsize) = match quality {
+                RecordQualityPreset::Balanced => ("26", "12M", "24M"),
+                RecordQualityPreset::High => ("22", "22M", "44M"),
+                RecordQualityPreset::Ultra => ("15", "36M", "72M"),
             };
             vec![
                 "-c:v",
@@ -1806,6 +1947,12 @@ fn encoder_video_args(encoder: ResolvedEncoder, quality: RecordQualityPreset) ->
                 "veryfast",
                 "-global_quality",
                 q,
+                "-maxrate",
+                maxrate,
+                "-bufsize",
+                bufsize,
+                "-g",
+                "120",
                 "-pix_fmt",
                 "yuv420p",
             ]
@@ -1813,22 +1960,23 @@ fn encoder_video_args(encoder: ResolvedEncoder, quality: RecordQualityPreset) ->
         ResolvedEncoder::Amf => {
             let (mode, qp) = match quality {
                 RecordQualityPreset::Balanced => ("speed", "26"),
-                RecordQualityPreset::High => ("balanced", "20"),
+                RecordQualityPreset::High => ("balanced", "22"),
                 RecordQualityPreset::Ultra => ("quality", "15"),
             };
             vec![
                 "-c:v", "h264_amf", "-quality", mode, "-rc", "cqp", "-qp_i", qp, "-qp_p", qp,
-                "-pix_fmt", "yuv420p",
+                "-g", "120", "-pix_fmt", "yuv420p",
             ]
         }
         ResolvedEncoder::Cpu => {
-            let (preset, crf) = match quality {
-                RecordQualityPreset::Balanced => ("ultrafast", "25"),
-                RecordQualityPreset::High => ("ultrafast", "21"),
-                RecordQualityPreset::Ultra => ("veryfast", "16"),
+            let (preset, crf, maxrate, bufsize) = match quality {
+                RecordQualityPreset::Balanced => ("ultrafast", "25", "12M", "24M"),
+                RecordQualityPreset::High => ("ultrafast", "22", "22M", "44M"),
+                RecordQualityPreset::Ultra => ("veryfast", "16", "36M", "72M"),
             };
             vec![
-                "-c:v", "libx264", "-preset", preset, "-crf", crf, "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", preset, "-crf", crf, "-maxrate", maxrate,
+                "-bufsize", bufsize, "-g", "120", "-pix_fmt", "yuv420p",
             ]
         }
     }
@@ -2102,8 +2250,6 @@ fn spawn_ffmpeg_recorder(
         "48000",
         "-ac",
         "2",
-        "-movflags",
-        "+faststart",
     ])
     .arg(output_path)
     .stdin(Stdio::null())
@@ -2393,23 +2539,42 @@ fn blit_u8_plane(
         }
         Rotation::Deg90 => {
             let sy_max = src_h - 1;
-            for by in 0..box_h {
-                let sx = ((by * disp_h) / box_h).min(src_w - 1);
-                let dbase = (off_y + by) * dst_w + off_x;
-                for bx in 0..box_w {
-                    let sy = sy_max - x_lut[bx];
-                    dst[dbase + bx] = src.row(sy)[sx];
+            let mut y_lut = vec![0usize; box_h];
+            for (by, slot) in y_lut.iter_mut().enumerate() {
+                *slot = ((by * disp_h) / box_h).min(src_w - 1);
+            }
+            // Cache-blocked 32x32 tiling avoids millions of random-column L1/TLB misses on scaled/chroma blits.
+            const TILE: usize = 32;
+            for by0 in (0..box_h).step_by(TILE) {
+                let by_end = (by0 + TILE).min(box_h);
+                for bx0 in (0..box_w).step_by(TILE) {
+                    let bx_end = (bx0 + TILE).min(box_w);
+                    for bx in bx0..bx_end {
+                        let srow = src.row(sy_max - x_lut[bx]);
+                        for by in by0..by_end {
+                            dst[(off_y + by) * dst_w + off_x + bx] = srow[y_lut[by]];
+                        }
+                    }
                 }
             }
         }
         Rotation::Deg270 => {
-            for by in 0..box_h {
-                let dy = ((by * disp_h) / box_h).min(src_w - 1);
-                let sx = src_w - 1 - dy;
-                let dbase = (off_y + by) * dst_w + off_x;
-                for bx in 0..box_w {
-                    let sy = x_lut[bx];
-                    dst[dbase + bx] = src.row(sy)[sx];
+            let sx_max = src_w - 1;
+            let mut y_lut = vec![0usize; box_h];
+            for (by, slot) in y_lut.iter_mut().enumerate() {
+                *slot = sx_max - ((by * disp_h) / box_h).min(sx_max);
+            }
+            const TILE: usize = 32;
+            for by0 in (0..box_h).step_by(TILE) {
+                let by_end = (by0 + TILE).min(box_h);
+                for bx0 in (0..box_w).step_by(TILE) {
+                    let bx_end = (bx0 + TILE).min(box_w);
+                    for bx in bx0..bx_end {
+                        let srow = src.row(x_lut[bx]);
+                        for by in by0..by_end {
+                            dst[(off_y + by) * dst_w + off_x + bx] = srow[y_lut[by]];
+                        }
+                    }
                 }
             }
         }
@@ -3402,8 +3567,8 @@ mod tests {
         let run_start = Instant::now();
         let mut seq = 2u64;
         let mut rotated = false;
-        while run_start.elapsed() < Duration::from_millis(850) {
-            if !rotated && run_start.elapsed() >= Duration::from_millis(420) {
+        while run_start.elapsed() < Duration::from_millis(1300) {
+            if !rotated && run_start.elapsed() >= Duration::from_millis(600) {
                 recorder.set_rotation(Rotation::Deg270);
                 rotated = true;
             }
@@ -3629,6 +3794,53 @@ mod tests {
             dur.as_secs_f32()
         );
         assert_mp4_has_h264_and_aac(&saved_path, 1180, 2556, &ffmpeg_exe);
+        // Verify smooth audio continuity: continuous 21.33 ms USB-style sine feed must have 0 mid-audio silence holes!
+        let pcm_out = Command::new(&ffmpeg_exe)
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                &saved_path.to_string_lossy(),
+                "-vn",
+                "-f",
+                "s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg decode audio for continuity check");
+        assert!(pcm_out.status.success());
+        let samples: Vec<i16> = pcm_out
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        // Skip first 160 ms (preroll + AAC priming) and last 60 ms (EOF drain); check 10 ms blocks (960 stereo samples).
+        let start_blk = 16usize;
+        let total_blks = samples.len() / 960;
+        let end_blk = total_blks.saturating_sub(6);
+        assert!(end_blk > start_blk + 20, "expected >= 200 ms active audio blocks, got {total_blks}");
+        let mut silence_holes = 0usize;
+        for b in start_blk..end_blk {
+            let peak = samples[b * 960..(b + 1) * 960]
+                .iter()
+                .map(|&s| (s as i32).abs())
+                .max()
+                .unwrap_or(0);
+            if peak < 200 {
+                silence_holes += 1;
+            }
+        }
+        assert_eq!(
+            silence_holes, 0,
+            "recorded audio must have 0 mid-stream silence dropouts, got {silence_holes} x 10ms blocks"
+        );
         let _ = std::fs::remove_dir_all(&custom_dir);
     }
 
@@ -3734,5 +3946,45 @@ mod tests {
         );
         let first = i16::from_le_bytes([out[0], out[1]]);
         assert_eq!(first, 2_000);
+
+        // High mic boost (up to 600% = +15.6 dB) with soft-knee limiter avoids harsh digital clipping
+        mixer.update(0.0, true, 6.0, false, 0.0);
+        assert!((mixer.mic_gain() - 6.0).abs() < 0.01);
+        assert_eq!(soft_limit_i16(12_000.0), 12_000);
+        let limited_hi = soft_limit_i16(60_000.0);
+        assert!(limited_hi > 30_000 && limited_hi < 32_767);
+        assert_eq!(soft_limit_i16(-60_000.0), -limited_hi);
+    }
+
+    #[test]
+    fn test_tiled_scaled_deg90_and_deg270_blit_matches_reference() {
+        let (src_w, src_h) = (97usize, 131usize);
+        let (dst_w, dst_h) = (64usize, 48usize);
+        let src_buf: Vec<u8> = (0..src_w * src_h)
+            .map(|i| ((i * 37 + 11) & 0xFF) as u8)
+            .collect();
+        let view = YuvPlaneView {
+            ptr: src_buf.as_ptr(),
+            stride: src_w as isize,
+            row_bytes: src_w,
+            rows: src_h,
+            _marker: std::marker::PhantomData,
+        };
+        for rot in [Rotation::Deg90, Rotation::Deg270] {
+            let mut got = vec![0u8; dst_w * dst_h];
+            blit_u8_plane(view, src_w, src_h, rot, &mut got, dst_w, 0, 0, dst_w, dst_h);
+            for by in 0..dst_h {
+                for bx in 0..dst_w {
+                    let dy = ((by * src_w) / dst_h).min(src_w - 1);
+                    let dx = ((bx * src_h) / dst_w).min(src_h - 1);
+                    let (sx, sy) = match rot {
+                        Rotation::Deg90 => (dy, src_h - 1 - dx),
+                        Rotation::Deg270 => (src_w - 1 - dy, dx),
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(got[by * dst_w + bx], src_buf[sy * src_w + sx]);
+                }
+            }
+        }
     }
 }

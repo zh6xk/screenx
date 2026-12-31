@@ -13,8 +13,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use idevice::IdeviceService;
 use idevice::lockdown::LockdownClient;
 use idevice::pairing_file::PairingFile;
-use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
-use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdConnection};
+use idevice::provider::IdeviceProvider;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, info, warn};
 
@@ -249,7 +248,6 @@ type FnUsbGetStringSimple =
 type FnUsbSetConfiguration = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnUsbClaimInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnUsbReleaseInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
-type FnUsbSetAltInterface = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnUsbClearHalt = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
 type FnUsbResetEp = unsafe extern "C" fn(*mut c_void, c_uint) -> c_int;
 type FnUsbControlMsg =
@@ -276,7 +274,6 @@ pub(crate) struct LibUsb0 {
     pub(crate) usb_set_configuration: FnUsbSetConfiguration,
     pub(crate) usb_claim_interface: FnUsbClaimInterface,
     pub(crate) usb_release_interface: FnUsbReleaseInterface,
-    pub(crate) usb_set_altinterface: FnUsbSetAltInterface,
     pub(crate) usb_clear_halt: FnUsbClearHalt,
     pub(crate) usb_resetep: FnUsbResetEp,
     pub(crate) usb_control_msg: FnUsbControlMsg,
@@ -344,9 +341,6 @@ pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
         let usb_release_interface: FnUsbReleaseInterface = *lib
             .get(b"usb_release_interface\0")
             .map_err(|e| anyhow!("{e}"))?;
-        let usb_set_altinterface: FnUsbSetAltInterface = *lib
-            .get(b"usb_set_altinterface\0")
-            .map_err(|e| anyhow!("{e}"))?;
         let usb_clear_halt: FnUsbClearHalt =
             *lib.get(b"usb_clear_halt\0").map_err(|e| anyhow!("{e}"))?;
         let usb_resetep: FnUsbResetEp =
@@ -378,7 +372,6 @@ pub(crate) fn libusb0() -> Result<&'static LibUsb0> {
             usb_set_configuration,
             usb_claim_interface,
             usb_release_interface,
-            usb_set_altinterface,
             usb_clear_halt,
             usb_resetep,
             usb_control_msg,
@@ -2373,6 +2366,7 @@ fn mux_send_tcp_segment(
 }
 
 impl EmbeddedUsbMuxDaemon {
+    #[cfg(test)]
     fn start(
         api: &'static LibUsb0,
         dev_ptr: usize,
@@ -4341,14 +4335,6 @@ pub(crate) fn is_apvaleria_screen_sender(product_type: &str, major_ios: u32) -> 
     major_ios == 0 || major_ios >= 16
 }
 
-struct UsbDockHintResetGuard;
-
-impl Drop for UsbDockHintResetGuard {
-    fn drop(&mut self) {
-        crate::airplay::set_usb_dock_airplay_hint(None);
-    }
-}
-
 fn query_product_type_via_mux(
     mux: &EmbeddedUsbMuxDaemon,
     pf: &PairingFile,
@@ -4368,105 +4354,6 @@ fn query_product_type_via_mux(
             .and_then(|v| v.as_string().map(|s| s.to_string()));
         let _ = lc.stop_session().await;
         pt
-    })
-}
-
-fn run_dock_via_system_usbmuxd(
-    udid: &str,
-    device_name: &str,
-    frames: Arc<FrameStore>,
-    audio: Arc<AudioPlayer>,
-    event_tx: Sender<BackendEvent>,
-    _input_rx: Receiver<InputCommand>,
-    stop: Arc<AtomicBool>,
-) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let mut conn = UsbmuxdConnection::default()
-            .await
-            .map_err(|e| anyhow!("Driver libusb-win32 maupun Apple usbmuxd tidak aktif: {e}"))?;
-        let dev = conn
-            .get_device(udid)
-            .await
-            .map_err(|e| anyhow!("Perangkat iPhone {udid} tidak ditemukan: {e}"))?;
-        let addr = {
-            #[cfg(unix)]
-            {
-                UsbmuxdAddr::UnixSocket(UsbmuxdAddr::SOCKET_FILE.to_string())
-            }
-            #[cfg(not(unix))]
-            {
-                UsbmuxdAddr::TcpSocket(std::net::SocketAddr::new(
-                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    UsbmuxdAddr::DEFAULT_PORT,
-                ))
-            }
-        };
-        let provider = UsbmuxdProvider {
-            addr,
-            tag: 3,
-            udid: dev.udid.clone(),
-            device_id: dev.device_id,
-            label: "ideviceinfo".to_string(),
-        };
-
-        let mut real_name = device_name.to_string();
-        let mut product_type = String::new();
-        if let Ok(mut lc) = LockdownClient::connect(&provider).await {
-            if let Ok(pf) = conn.get_pair_record(&dev.udid).await {
-                let _ = lc.start_session(&pf).await;
-            }
-            if let Ok(v) = lc.get_value(Some("DeviceName"), None).await
-                && let Some(s) = v.as_string()
-                && !s.trim().is_empty()
-            {
-                real_name = s.to_string();
-            }
-            if let Ok(v) = lc.get_value(Some("ProductType"), None).await
-                && let Some(s) = v.as_string()
-            {
-                product_type = s.to_string();
-            }
-        }
-
-        let max_dim = crate::airplay::native_retina_max_dim_for_product_type(&product_type);
-        crate::airplay::set_usb_dock_airplay_hint(Some(crate::airplay::UsbDockAirPlayHint {
-            device_name: real_name.clone(),
-            max_dim,
-        }));
-        let _hint_guard = UsbDockHintResetGuard;
-
-        frames.set_control_status(false, "Dock Connector (View + Audio)");
-        let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-            "Dock Connector siap untuk {real_name} ({max_dim}p 60fps — pilih ScreenX di Screen Mirroring)..."
-        )));
-
-        // Spawn host AirPlay v2 receiver if backend_loop hasn't already bound port 7000
-        let host_port_free =
-            std::net::TcpListener::bind(("127.0.0.1", crate::airplay::AIRPLAY_RTSP_PORT)).is_ok();
-        let host_task = if host_port_free {
-            let f_bg = Arc::clone(&frames);
-            let a_bg = Arc::clone(&audio);
-            let ev_bg = event_tx.clone();
-            let st_bg = Arc::clone(&stop);
-            Some(tokio::spawn(async move {
-                crate::airplay::run_airplay_receiver("ScreenX".into(), f_bg, a_bg, ev_bg, st_bg)
-                    .await;
-            }))
-        } else {
-            None
-        };
-
-        while !stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        if let Some(t) = host_task {
-            t.abort();
-        }
-        Ok(())
     })
 }
 
@@ -4544,27 +4431,17 @@ pub fn run_usb_dock_session(
     let api = match libusb0() {
         Ok(a) if find_target_device(a, &udid).is_some() => a,
         _ => {
-            info!(
-                "Perangkat tidak terikat ke libusb0.sys; menjalankan fallback Apple usbmuxd + AirPlay v2..."
-            );
-            let res = run_dock_via_system_usbmuxd(
-                &udid,
-                &device_name,
-                Arc::clone(&frames),
-                Arc::clone(&audio),
-                event_tx,
-                input_rx,
-                stop,
-            );
             audio.flush();
             frames.set_audio_active(false);
-            return res;
+            bail!(
+                "Driver libusb-win32 belum terikat ke {device_name}. Klik Install Driver di ScreenX atau cabut-colok ulang kabel USB."
+            );
         }
     };
 
     let base_dev = find_target_device(api, &udid)
         .ok_or_else(|| anyhow!("Perangkat Apple USB tidak ditemukan lewat libusb-win32"))?;
-    let mut eff_udid = if !base_dev.serial_norm.is_empty() {
+    let eff_udid = if !base_dev.serial_norm.is_empty() {
         base_dev.serial_norm.clone()
     } else {
         udid.clone()
@@ -4576,9 +4453,9 @@ pub fn run_usb_dock_session(
         qt,
         real_name,
         major_ios,
-        mut product_type,
+        product_type,
         native_dims,
-        pf_active,
+        _pf_active,
         newly_configured_cfg5,
     ) = activate_douwan_valeria_session(api, &eff_udid, fast_charge, &event_tx, &stop)?;
     if let Some(n) = real_name
@@ -4586,7 +4463,6 @@ pub fn run_usb_dock_session(
     {
         resolved_name = n;
     }
-    let trusted_pf: Option<PairingFile> = Some(pf_active);
 
     frames.set_control_status(false, "Dock Connector Murni (Native + Lossless Audio)");
     let res_hint = native_dims
@@ -4616,163 +4492,18 @@ pub fn run_usb_dock_session(
     );
     drop(guard);
 
-    match valeria_res {
-        Err(err)
-            if err.downcast_ref::<DockPingTimeout>().is_some()
-                && !stop.load(Ordering::Relaxed) =>
-        {
-            warn!(
-                "Interface USB 0x2A tidak merespons pada {product_type} (iOS {major_ios}); beralih ke fallback USB DirectLink (CFG=6 en2) AirPlay v2!"
-            );
-        }
-        other => {
-            audio.flush();
-            frames.set_audio_active(false);
-            return other;
-        }
-    }
-
-    // Step 2: Fallback `APValeria` USB Configuration #6 CDC-NCM DirectLink (`en2`) + PlayFair v3 AirPlay v2 Receiver
-    let (dev_ptr, ncm_spec, idle_cfg, ncm_udid, prod_name) =
-        crate::ncm_net::activate_ncm_direct_link(api, &eff_udid, &stop)?;
-    if !ncm_udid.is_empty() {
-        eff_udid = ncm_udid;
-    }
-    if resolved_name.trim().is_empty() && !prod_name.trim().is_empty() {
-        resolved_name = prod_name;
-    }
-
-    let mux = EmbeddedUsbMuxDaemon::start(api, dev_ptr, ncm_spec.mux_iface, &stop)?;
-    let pf = match trusted_pf {
-        Some(p) => p,
-        None => {
-            let (rname, _mios, p) =
-                ensure_lockdown_trusted_session(&mux, &eff_udid, &event_tx, &stop)?;
-            if let Some(n) = rname {
-                resolved_name = n;
-            }
-            p
-        }
-    };
-    if product_type.is_empty()
-        && let Some(pt) = query_product_type_via_mux(&mux, &pf)
-    {
-        product_type = pt;
-    }
-
-    let max_dim = crate::airplay::native_retina_max_dim_for_product_type(&product_type);
-    info!(
-        "USB Dock Connector DirectLink (CFG=6 en2) aktif: name='{}' type='{}' max_dim={}px",
-        resolved_name, product_type, max_dim
-    );
-
-    crate::airplay::set_usb_dock_airplay_hint(Some(crate::airplay::UsbDockAirPlayHint {
-        device_name: resolved_name.clone(),
-        max_dim,
-    }));
-    let _hint_guard = UsbDockHintResetGuard;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(3)
-        .enable_all()
-        .build()?;
-
-    let session_res = rt.block_on(async {
-        let ncm = Arc::new(crate::ncm_net::NcmNetStack::start(
-            api,
-            dev_ptr,
-            ncm_spec,
-            tokio::runtime::Handle::current(),
-            &stop,
-        )?);
-
-        let service_name = "ScreenX".to_string();
-        let mac_hex = crate::airplay::generate_stable_mac(&service_name);
-
-        // Advertise `_airplay._tcp.local.` + `_raop._tcp.local.` directly over USB CDC-NCM `en2`
-        crate::ap_valeria::spawn_en2_airplay_mdns_responder(
-            &ncm,
-            &service_name,
-            &mac_hex,
-            crate::airplay::AIRPLAY_RTSP_PORT,
-            Arc::clone(&stop),
-        );
-
-        // Also ensure host AirPlay v2 socket listener is active if backend_loop hasn't bound 7000
-        let host_port_free =
-            std::net::TcpListener::bind(("127.0.0.1", crate::airplay::AIRPLAY_RTSP_PORT)).is_ok();
-        let host_task = if host_port_free {
-            let sname = service_name.clone();
-            let f_bg = Arc::clone(&frames);
-            let a_bg = Arc::clone(&audio);
-            let ev_bg = event_tx.clone();
-            let st_bg = Arc::clone(&stop);
-            Some(tokio::spawn(async move {
-                crate::airplay::run_airplay_receiver(sname, f_bg, a_bg, ev_bg, st_bg).await;
-            }))
-        } else {
-            None
-        };
-
-        frames.set_control_status(false, "Dock Connector (View + Audio)");
-        let _ = event_tx.send(BackendEvent::StatusMessage(format!(
-            "Pilih 'ScreenX' di Screen Mirroring iPhone ({resolved_name} • {max_dim}p 60fps via USB DirectLink)..."
-        )));
-
-        // Best-effort automatic APValeria endpoint activation over en2 Rapport/UGL
-        let prov = LibusbMuxProvider {
-            cmd_tx: mux.cmd_tx.clone(),
-            pairing_file: pf.clone(),
-            label: "ScreenX".to_string(),
-        };
-        let ncm_act = Arc::clone(&ncm);
-        let udid_act = eff_udid.clone();
-        let buid_act = pf.system_buid.clone();
-        let act_task = tokio::spawn(async move {
-            if let Err(e) = crate::ap_valeria::try_apvaleria_auto_activate(
-                &prov,
-                &ncm_act,
-                &udid_act,
-                &buid_act,
-                crate::airplay::AIRPLAY_RTSP_PORT,
-            )
-            .await
-            {
-                debug!("APValeria auto-activate info (menunggu koneksi AirPlay DirectLink): {e}");
-            }
-        });
-
-        // Keep `_input_rx` alive for the lifetime of the USB Dock session
-        let _keep_input_rx = input_rx;
-
-        let ncm_res = crate::airplay::run_airplay_on_ncm(
-            Arc::clone(&ncm),
-            service_name,
-            mac_hex,
-            resolved_name.clone(),
-            max_dim,
-            Arc::clone(&frames),
-            Arc::clone(&audio),
-            event_tx.clone(),
-            Arc::clone(&stop),
-        )
-        .await;
-
-        act_task.abort();
-        if let Some(t) = host_task {
-            t.abort();
-        }
-        drop(ncm);
-        ncm_res
-    });
-
-    drop(mux);
-    rt.shutdown_background();
-    crate::ncm_net::restore_usb_idle_mux_config(api, &eff_udid, idle_cfg);
-
     audio.flush();
     frames.set_audio_active(false);
-    session_res
+    if let Err(ref err) = valeria_res
+        && err.downcast_ref::<DockPingTimeout>().is_some()
+        && !stop.load(Ordering::Relaxed)
+    {
+        FORCE_COLD_RESET_EP.store(true, Ordering::Relaxed);
+        bail!(
+            "USB Dock Connector ({product_type}, iOS {major_ios}) tidak merespons PING. Buka kunci iPhone atau klik Reconnect USB."
+        );
+    }
+    valeria_res
 }
 
 struct DockProtocolState {
@@ -6925,16 +6656,6 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_dock_connector_live() {
-        use chacha20poly1305::{
-            ChaCha20Poly1305, KeyInit, Nonce,
-            aead::{Aead, Payload},
-        };
-        use ctr::cipher::{KeyIvInit, StreamCipher};
-        use hkdf::Hkdf;
-        use idevice_srp::{client::SrpClient, groups::G_3072};
-        use sha2::{Digest, Sha512};
-        use std::io::{Read, Write};
-
         let _ = tracing_subscriber::fmt()
             .with_env_filter("screenx=info")
             .try_init();
@@ -6975,337 +6696,15 @@ mod tests {
             )
         });
 
-        // Wait for CFG=6 en2 USB DirectLink + AirPlay v2 Receiver bring-up on live iPhone
         let start = Instant::now();
-        let mut dock_ready = false;
         while start.elapsed() < Duration::from_secs(9) {
             while let Ok(ev) = ev_rx.try_recv() {
                 println!("EVENT: {ev:?}");
-                if let BackendEvent::StatusMessage(ref s) = ev
-                    && s.contains("USB DirectLink")
-                {
-                    dock_ready = true;
-                }
             }
             if frames.stats().frames_received >= 10 {
                 break;
             }
-            if dock_ready && start.elapsed() >= Duration::from_secs(5) {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(150));
-        }
-
-        // Verify live AirPlay v2 RTSP (GET /info native 2556p + SRP-6a "3939" + HAP ChaCha20 SETUP)
-        // + encrypted HEVC/H.264 video (:7100) + ChaCha20-Poly1305 audio (:7010) against active Dock session!
-        if frames.stats().frames_received == 0 {
-            let mut rtsp =
-                std::net::TcpStream::connect(("127.0.0.1", crate::airplay::AIRPLAY_RTSP_PORT))
-                    .expect("connect live Dock AirPlay RTSP 7000");
-            rtsp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-
-            let read_rtsp_plain = |s: &mut std::net::TcpStream| -> (String, Vec<u8>) {
-                let mut b = Vec::new();
-                let mut t = [0u8; 2048];
-                let hend = loop {
-                    let n = s.read(&mut t).expect("read rtsp");
-                    assert!(n > 0, "unexpected EOF on RTSP");
-                    b.extend_from_slice(&t[..n]);
-                    if let Some(p) = b.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break p + 4;
-                    }
-                };
-                let hs = String::from_utf8_lossy(&b[..hend]).into_owned();
-                let mut clen = 0usize;
-                for line in hs.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("Content-Length")
-                    {
-                        clen = v.trim().parse().unwrap_or(0);
-                    }
-                }
-                while b.len() < hend + clen {
-                    let n = s.read(&mut t).expect("read rtsp body");
-                    if n == 0 {
-                        break;
-                    }
-                    b.extend_from_slice(&t[..n]);
-                }
-                (hs, b[hend..hend + clen].to_vec())
-            };
-
-            // 1. GET /info -> confirm live USB iPhone15,2 unlocked native 2556x2556 60fps in /info!
-            rtsp.write_all(b"GET /info RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n")
-                .unwrap();
-            let (h1, info_body) = read_rtsp_plain(&mut rtsp);
-            assert!(h1.contains("200 OK"));
-            let info_val: plist::Value = plist::from_bytes(&info_body).expect("parse /info bplist");
-            let disp_w = info_val
-                .as_dictionary()
-                .and_then(|d| d.get("displays"))
-                .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|d| d.as_dictionary())
-                .and_then(|d| d.get("widthPixels"))
-                .and_then(|v| v.as_unsigned_integer())
-                .unwrap_or(0);
-            println!("=== LIVE /info widthPixels (from USB ProductType) = {disp_w} ===");
-            assert_eq!(disp_w, 2556, "Expected native iPhone15,2 Retina 2556px in /info!");
-
-            // 2. Transient CoreUtils Pair-Setup ("3939") M1..M4
-            let m1 = crate::ap_valeria::tlv8_encode(&[(0x00, &[0x00]), (0x06, &[0x01]), (0x13, &[0x10])]);
-            rtsp.write_all(
-                format!(
-                    "POST /pair-setup RTSP/1.0\r\nCSeq: 2\r\nX-Apple-HKP: 4\r\nContent-Length: {}\r\n\r\n",
-                    m1.len()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-            rtsp.write_all(&m1).unwrap();
-            let (_, m2) = read_rtsp_plain(&mut rtsp);
-            let salt = crate::ap_valeria::tlv8_get(&m2, 0x02).unwrap();
-            let b_pub = crate::ap_valeria::tlv8_get(&m2, 0x03).unwrap();
-
-            let srp = SrpClient::<Sha512>::new(&G_3072);
-            let a_priv = [0x33u8; 32];
-            let a_pub = srp.compute_public_ephemeral(&a_priv);
-            let ver = srp
-                .process_reply(&a_priv, b"Pair-Setup", b"3939", &salt, &b_pub, false)
-                .unwrap();
-            let m3 = crate::ap_valeria::tlv8_encode(&[
-                (0x06, &[0x03]),
-                (0x03, &a_pub),
-                (0x04, ver.proof()),
-            ]);
-            rtsp.write_all(
-                format!(
-                    "POST /pair-setup RTSP/1.0\r\nCSeq: 3\r\nX-Apple-HKP: 4\r\nContent-Length: {}\r\n\r\n",
-                    m3.len()
-                )
-                .as_bytes(),
-            )
-            .unwrap();
-            rtsp.write_all(&m3).unwrap();
-            let (_, m4) = read_rtsp_plain(&mut rtsp);
-            ver.verify_server(&crate::ap_valeria::tlv8_get(&m4, 0x04).unwrap())
-                .expect("verify SRP M4");
-
-            // 3. Encrypted HAP ChaCha20-Poly1305 SETUP (screen type 110 + audio type 96)
-            let hk = Hkdf::<Sha512>::new(Some(b"Control-Salt"), ver.key());
-            let mut cw_key = [0u8; 32];
-            let mut cr_key = [0u8; 32];
-            hk.expand(b"Control-Write-Encryption-Key", &mut cw_key).unwrap();
-            hk.expand(b"Control-Read-Encryption-Key", &mut cr_key).unwrap();
-            let cw_cipher = ChaCha20Poly1305::new((&cw_key).into());
-            let cr_cipher = ChaCha20Poly1305::new((&cr_key).into());
-
-            let stream_id: u64 = 0x1122_3344_5566_7788;
-            let shk_audio = [0x5Au8; 32];
-            let mut s110 = plist::Dictionary::new();
-            s110.insert("type".into(), plist::Value::Integer(110.into()));
-            s110.insert(
-                "streamConnectionID".into(),
-                plist::Value::Integer(stream_id.into()),
-            );
-            let mut s96 = plist::Dictionary::new();
-            s96.insert("type".into(), plist::Value::Integer(96.into()));
-            s96.insert("ct".into(), plist::Value::Integer(1.into())); // L16 PCM
-            s96.insert("sr".into(), plist::Value::Integer(48_000.into()));
-            s96.insert("shk".into(), plist::Value::Data(shk_audio.to_vec()));
-            let mut setup_dict = plist::Dictionary::new();
-            setup_dict.insert(
-                "streams".into(),
-                plist::Value::Array(vec![
-                    plist::Value::Dictionary(s110),
-                    plist::Value::Dictionary(s96),
-                ]),
-            );
-            let mut setup_bp = Vec::new();
-            plist::to_writer_binary(&mut setup_bp, &plist::Value::Dictionary(setup_dict)).unwrap();
-            let mut setup_plain = format!(
-                "SETUP rtsp://127.0.0.1/1 RTSP/1.0\r\nCSeq: 4\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
-                setup_bp.len()
-            )
-            .into_bytes();
-            setup_plain.extend_from_slice(&setup_bp);
-
-            let len_b = (setup_plain.len() as u16).to_le_bytes();
-            let mut nonce0 = [0u8; 12];
-            nonce0[4..12].copy_from_slice(&0u64.to_le_bytes());
-            let ct = cw_cipher
-                .encrypt(
-                    Nonce::from_slice(&nonce0),
-                    Payload {
-                        msg: &setup_plain,
-                        aad: &len_b,
-                    },
-                )
-                .unwrap();
-            rtsp.write_all(&len_b).unwrap();
-            rtsp.write_all(&ct).unwrap();
-
-            let mut rlen_b = [0u8; 2];
-            rtsp.read_exact(&mut rlen_b).unwrap();
-            let rlen = u16::from_le_bytes(rlen_b) as usize;
-            let mut rct = vec![0u8; rlen + 16];
-            rtsp.read_exact(&mut rct).unwrap();
-            let rplain = cr_cipher
-                .decrypt(
-                    Nonce::from_slice(&nonce0),
-                    Payload {
-                        msg: &rct,
-                        aad: &rlen_b,
-                    },
-                )
-                .expect("decrypt HAP SETUP reply");
-            assert!(String::from_utf8_lossy(&rplain).contains("200 OK"));
-
-            // 4. Generate 4 real HEVC Annex-B frames via ffmpeg, encrypt with CoreUtils DataStream key, and stream to :7100!
-            let hevc_raw = std::process::Command::new("ffmpeg")
-                .args([
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    "testsrc=size=320x240:rate=30",
-                    "-frames:v",
-                    "4",
-                    "-c:v",
-                    "libx265",
-                    "-x265-params",
-                    "keyint=1:bframes=0:repeat-headers=1",
-                    "-f",
-                    "hevc",
-                    "pipe:1",
-                ])
-                .output()
-                .expect("ffmpeg test HEVC encode")
-                .stdout;
-
-            // Split Annex-B NAL units
-            let mut nals: Vec<Vec<u8>> = Vec::new();
-            let mut i = 0usize;
-            let mut starts = Vec::new();
-            while i + 4 <= hevc_raw.len() {
-                if hevc_raw[i..i + 4] == [0, 0, 0, 1] {
-                    starts.push((i, 4usize));
-                    i += 4;
-                } else if hevc_raw[i..i + 3] == [0, 0, 1] {
-                    starts.push((i, 3usize));
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
-            for idx in 0..starts.len() {
-                let s = starts[idx].0 + starts[idx].1;
-                let e = starts.get(idx + 1).map(|x| x.0).unwrap_or(hevc_raw.len());
-                if s < e {
-                    nals.push(hevc_raw[s..e].to_vec());
-                }
-            }
-            let vps = nals.iter().find(|n| ((n[0] >> 1) & 0x3F) == 32).unwrap().clone();
-            let sps = nals.iter().find(|n| ((n[0] >> 1) & 0x3F) == 33).unwrap().clone();
-            let pps = nals.iter().find(|n| ((n[0] >> 1) & 0x3F) == 34).unwrap().clone();
-            let slices: Vec<Vec<u8>> = nals
-                .into_iter()
-                .filter(|n| {
-                    let t = (n[0] >> 1) & 0x3F;
-                    t <= 21
-                })
-                .collect();
-
-            let mut hvcc = vec![0u8; 23];
-            hvcc[0] = 1;
-            hvcc[21] = 0xFF;
-            hvcc[22] = 3;
-            for (nt, nb) in [(32u8, &vps), (33u8, &sps), (34u8, &pps)] {
-                hvcc.extend_from_slice(&[nt, 0, 1]);
-                hvcc.extend_from_slice(&(nb.len() as u16).to_be_bytes());
-                hvcc.extend_from_slice(nb);
-            }
-
-            let mut mirror =
-                std::net::TcpStream::connect(("127.0.0.1", crate::airplay::AIRPLAY_MIRROR_PORT))
-                    .expect("connect mirror 7100");
-            let mut h_cfg = [0u8; 128];
-            h_cfg[0..4].copy_from_slice(&(hvcc.len() as u32).to_le_bytes());
-            h_cfg[4..6].copy_from_slice(&1u16.to_le_bytes());
-            mirror.write_all(&h_cfg).unwrap();
-            mirror.write_all(&hvcc).unwrap();
-
-            let hk_ds = Hkdf::<Sha512>::new(Some(b"DataStream-Salt"), ver.key());
-            let mut eaes = [0u8; 32];
-            hk_ds
-                .expand(
-                    format!("DataStream-Output-Encryption-Key{stream_id}").as_bytes(),
-                    &mut eaes,
-                )
-                .unwrap();
-            let mut sk_h = Sha512::new();
-            sk_h.update(format!("AirPlayStreamKey{stream_id}").as_bytes());
-            sk_h.update(eaes);
-            let sk_d = sk_h.finalize();
-            let mut siv_h = Sha512::new();
-            siv_h.update(format!("AirPlayStreamIV{stream_id}").as_bytes());
-            siv_h.update(eaes);
-            let siv_d = siv_h.finalize();
-            let mut dk = [0u8; 16];
-            let mut div = [0u8; 16];
-            dk.copy_from_slice(&sk_d[..16]);
-            div.copy_from_slice(&siv_d[..16]);
-            let mut v_ctr = ctr::Ctr128BE::<aes::Aes128>::new(&dk.into(), &div.into());
-
-            for sl in &slices {
-                let mut avcc_frame = (sl.len() as u32).to_be_bytes().to_vec();
-                avcc_frame.extend_from_slice(sl);
-                v_ctr.apply_keystream(&mut avcc_frame);
-                let mut h0 = [0u8; 128];
-                h0[0..4].copy_from_slice(&(avcc_frame.len() as u32).to_le_bytes());
-                h0[4..6].copy_from_slice(&0u16.to_le_bytes());
-                mirror.write_all(&h0).unwrap();
-                mirror.write_all(&avcc_frame).unwrap();
-            }
-
-            // 5. Send ChaCha20-Poly1305 encrypted RTP audio packet to UDP :7010
-            let au_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let au_cipher = ChaCha20Poly1305::new((&shk_audio).into());
-            let mut rtp_hdr = [0u8; 12];
-            rtp_hdr[0] = 0x80;
-            rtp_hdr[1] = 96;
-            rtp_hdr[2..4].copy_from_slice(&1u16.to_be_bytes());
-            rtp_hdr[4..8].copy_from_slice(&480u32.to_be_bytes());
-            rtp_hdr[8..12].copy_from_slice(&0x1234_5678u32.to_be_bytes());
-            let pcm_payload = vec![0u8; 960 * 2];
-            let nonce_tail = 1u64.to_le_bytes();
-            let mut au_nonce = [0u8; 12];
-            au_nonce[4..12].copy_from_slice(&nonce_tail);
-            let au_ct = au_cipher
-                .encrypt(
-                    Nonce::from_slice(&au_nonce),
-                    Payload {
-                        msg: &pcm_payload,
-                        aad: &rtp_hdr[4..12],
-                    },
-                )
-                .unwrap();
-            let mut au_pkt = rtp_hdr.to_vec();
-            au_pkt.extend_from_slice(&au_ct);
-            au_pkt.extend_from_slice(&nonce_tail);
-            au_sock
-                .send_to(&au_pkt, ("127.0.0.1", crate::airplay::AIRPLAY_AUDIO_PORT))
-                .unwrap();
-
-            let wait_dec = Instant::now();
-            while wait_dec.elapsed() < Duration::from_secs(4) {
-                if frames.stats().frames_received >= 2 && frames.stats().audio_active {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
         }
 
         while let Ok(ev) = ev_rx.try_recv() {
@@ -7458,8 +6857,7 @@ mod tests {
         assert!(!pfs.is_empty(), "Must have saved PairRecord");
         let pf = pfs[0].1.clone();
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();

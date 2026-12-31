@@ -15,7 +15,7 @@ use std::net::{Shutdown, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -27,10 +27,11 @@ use tracing::{info, warn};
 
 use crate::audio::AudioPlayer;
 use crate::recorder::{
-    ResolvedEncoder, blit_yuv_to_i420_canvas, compute_even_record_dims, fill_i420_bg,
-    resolve_encoder, resolve_ffmpeg_exe, rotation_to_u8, u8_to_rotation,
+    MicCaptureHandle, MicNoiseGate, ResolvedEncoder, blit_yuv_to_i420_canvas,
+    compute_even_record_dims, fill_i420_bg, mix_phone_and_mic_chunk, resolve_encoder,
+    resolve_ffmpeg_exe, rotation_to_u8, start_mic_capture, u8_to_rotation,
 };
-use crate::state::{FrameStore, RecordEncoderMode, Rotation, YuvVideoFrame};
+use crate::state::{FrameStore, RecordEncoderMode, RecordMicMode, Rotation, YuvVideoFrame};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -55,6 +56,14 @@ impl StreamPlatform {
             Self::YouTube => "YouTube Live",
             Self::TikTok => "TikTok Live",
             Self::Custom => "Custom RTMP",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::YouTube => "YT",
+            Self::TikTok => "TT",
+            Self::Custom => "RTMP",
         }
     }
 
@@ -159,6 +168,23 @@ pub fn stream_canvas_dims(raw_w: usize, raw_h: usize, res: StreamResolution) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetHealth {
+    Connecting,
+    Healthy,
+    Slow,
+    Failed,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveStreamHealthSnapshot {
+    pub bitrate_kbps: u32,
+    pub fps: f32,
+    pub dropped_frames: u64,
+    pub speed: f32,
+    pub targets: Vec<(StreamPlatform, TargetHealth)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamConfig {
     pub targets: Vec<StreamTarget>,
@@ -170,6 +196,7 @@ pub struct StreamConfig {
     pub video_bitrate_kbps: u32,
     pub audio_bitrate_kbps: u32,
     pub encoder_mode: RecordEncoderMode,
+    pub mic_mode: RecordMicMode,
 }
 
 impl Default for StreamConfig {
@@ -188,28 +215,46 @@ impl Default for StreamConfig {
             video_bitrate_kbps: 9000,
             audio_bitrate_kbps: 128,
             encoder_mode: RecordEncoderMode::Auto,
+            mic_mode: RecordMicMode::PhoneOnly,
         }
     }
+}
+
+/// Normalized live-chat event kind shared across YouTube and TikTok.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatEventKind {
+    #[default]
+    Chat,
+    Join,
+    Gift,
+    Member,
 }
 
 /// A single lightweight live-chat entry.
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub platform: StreamPlatform,
+    pub kind: ChatEventKind,
     pub author: String,
     pub text: String,
+    pub badge: Option<String>,
 }
 
-/// Fixed-capacity ring buffer for live chat messages (capped at `MAX_CHAT_MESSAGES`).
+/// Fixed-capacity ring buffer for live chat messages (capped at `MAX_CHAT_MESSAGES`)
+/// plus latest live viewer counts per platform.
 #[derive(Debug, Default)]
 pub struct LiveChatBuffer {
     messages: VecDeque<ChatMessage>,
+    yt_viewers: Option<u64>,
+    tt_viewers: Option<u64>,
 }
 
 impl LiveChatBuffer {
     pub fn new() -> Self {
         Self {
             messages: VecDeque::with_capacity(MAX_CHAT_MESSAGES),
+            yt_viewers: None,
+            tt_viewers: None,
         }
     }
 
@@ -220,8 +265,22 @@ impl LiveChatBuffer {
         self.messages.push_back(msg);
     }
 
+    pub fn set_viewers(&mut self, platform: StreamPlatform, count: u64) {
+        match platform {
+            StreamPlatform::YouTube => self.yt_viewers = Some(count),
+            StreamPlatform::TikTok => self.tt_viewers = Some(count),
+            StreamPlatform::Custom => {}
+        }
+    }
+
+    pub fn viewers(&self) -> (Option<u64>, Option<u64>) {
+        (self.yt_viewers, self.tt_viewers)
+    }
+
     pub fn clear(&mut self) {
         self.messages.clear();
+        self.yt_viewers = None;
+        self.tt_viewers = None;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ChatMessage> {
@@ -251,37 +310,108 @@ pub fn format_handle(raw: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum IncomingChatEvent {
+    Message(ChatMessage),
+    Viewers {
+        platform: StreamPlatform,
+        count: u64,
+    },
+}
+
 #[derive(Debug, Deserialize)]
 struct IncomingChatJson {
     #[serde(default)]
     platform: String,
+    #[serde(default)]
+    kind: String,
     #[serde(default, alias = "author")]
     username: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    badge: String,
+    #[serde(default)]
+    gift: String,
+    #[serde(default)]
+    count: Option<u64>,
+    #[serde(default)]
+    amount: String,
+    #[serde(default)]
+    viewers: Option<u64>,
 }
 
-/// Parses one newline-delimited JSON chat line into a `ChatMessage`.
-pub fn parse_chat_json_line(line: &str) -> Option<ChatMessage> {
+/// Parses one newline-delimited JSON line into a normalized `IncomingChatEvent`
+/// (normal chat, join notice, gift/SuperChat, membership, or live viewer count update).
+pub fn parse_chat_event_line(line: &str) -> Option<IncomingChatEvent> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
     }
     let parsed: IncomingChatJson = serde_json::from_str(trimmed).ok()?;
-    let text = parsed.text.trim();
-    if text.is_empty() {
-        return None;
-    }
     let platform = match parsed.platform.trim().to_ascii_lowercase().as_str() {
         "youtube" | "yt" => StreamPlatform::YouTube,
         "tiktok" | "tt" => StreamPlatform::TikTok,
         _ => StreamPlatform::Custom,
     };
-    Some(ChatMessage {
+    let kind_raw = parsed.kind.trim().to_ascii_lowercase();
+    if kind_raw == "viewers" || (parsed.viewers.is_some() && parsed.text.trim().is_empty()) {
+        return parsed
+            .viewers
+            .map(|count| IncomingChatEvent::Viewers { platform, count });
+    }
+
+    let kind = match kind_raw.as_str() {
+        "join" | "enter" => ChatEventKind::Join,
+        "gift" | "superchat" | "supersticker" | "paid" => ChatEventKind::Gift,
+        "member" | "membership" | "sponsor" => ChatEventKind::Member,
+        _ => ChatEventKind::Chat,
+    };
+
+    let badge = if !parsed.badge.trim().is_empty() {
+        Some(parsed.badge.trim().chars().take(64).collect())
+    } else if !parsed.amount.trim().is_empty() {
+        Some(parsed.amount.trim().chars().take(64).collect())
+    } else if !parsed.gift.trim().is_empty() {
+        let g = parsed.gift.trim();
+        let label = match parsed.count {
+            Some(c) if c > 1 => format!("{g} ×{c}"),
+            _ => g.to_string(),
+        };
+        Some(label.chars().take(64).collect())
+    } else if kind == ChatEventKind::Member {
+        Some("Member".to_string())
+    } else {
+        None
+    };
+
+    let text_trimmed = parsed.text.trim();
+    let text: String = if !text_trimmed.is_empty() {
+        text_trimmed.chars().take(280).collect()
+    } else {
+        match kind {
+            ChatEventKind::Join => "joined".to_string(),
+            ChatEventKind::Member => "joined membership".to_string(),
+            ChatEventKind::Gift => badge.clone().unwrap_or_else(|| "sent a gift".to_string()),
+            ChatEventKind::Chat => return None,
+        }
+    };
+
+    Some(IncomingChatEvent::Message(ChatMessage {
         platform,
+        kind,
         author: format_handle(&parsed.username),
-        text: text.chars().take(280).collect(),
-    })
+        text,
+        badge,
+    }))
+}
+
+/// Parses one newline-delimited JSON chat line into a `ChatMessage`.
+pub fn parse_chat_json_line(line: &str) -> Option<ChatMessage> {
+    match parse_chat_event_line(line)? {
+        IncomingChatEvent::Message(msg) => Some(msg),
+        IncomingChatEvent::Viewers { .. } => None,
+    }
 }
 
 /// Lightweight loopback TCP listener (`127.0.0.1:<port>`) accepting newline-delimited JSON
@@ -318,11 +448,15 @@ impl LiveChatListener {
                                     break;
                                 }
                                 match line {
-                                    Ok(l) => {
-                                        if let Some(msg) = parse_chat_json_line(&l) {
+                                    Ok(l) => match parse_chat_event_line(&l) {
+                                        Some(IncomingChatEvent::Message(msg)) => {
                                             buf_ref.lock().push(msg);
                                         }
-                                    }
+                                        Some(IncomingChatEvent::Viewers { platform, count }) => {
+                                            buf_ref.lock().set_viewers(platform, count);
+                                        }
+                                        None => {}
+                                    },
                                     Err(e)
                                         if e.kind() == std::io::ErrorKind::TimedOut
                                             || e.kind() == std::io::ErrorKind::WouldBlock =>
@@ -794,6 +928,8 @@ fn spawn_ffmpeg_streamer(
     cmd.arg("-hide_banner")
         .arg("-loglevel")
         .arg("warning")
+        .arg("-progress")
+        .arg("pipe:2")
         .arg("-nostdin")
         .arg("-threads")
         .arg("2")
@@ -972,6 +1108,92 @@ fn is_fatal_ffmpeg_line(low: &str) -> bool {
         || low.contains("error parsing options")
 }
 
+/// Parses one FFmpeg `-progress pipe:2` line (`key=value`).
+/// Returns `true` if the line belongs to the progress stream (so stderr skips warning logs for it).
+fn parse_ffmpeg_progress_line(
+    line: &str,
+    bitrate_kbps: &AtomicU32,
+    fps_x10: &AtomicU32,
+    ffmpeg_drops: &AtomicU64,
+    speed_x100: &AtomicU32,
+) -> bool {
+    let Some((key, val)) = line.trim().split_once('=') else {
+        return false;
+    };
+    let val = val.trim();
+    match key.trim() {
+        "bitrate" => {
+            if let Some(num) = val.strip_suffix("kbits/s")
+                && let Ok(v) = num.trim().parse::<f32>()
+                && v.is_finite()
+                && v >= 0.0
+            {
+                bitrate_kbps.store(v.round() as u32, Ordering::Relaxed);
+            }
+            true
+        }
+        "fps" => {
+            if let Ok(v) = val.parse::<f32>()
+                && v.is_finite()
+                && v >= 0.0
+            {
+                fps_x10.store((v * 10.0).round() as u32, Ordering::Relaxed);
+            }
+            true
+        }
+        "drop_frames" => {
+            if let Ok(v) = val.parse::<u64>() {
+                ffmpeg_drops.fetch_max(v, Ordering::Relaxed);
+            }
+            true
+        }
+        "speed" => {
+            if let Some(num) = val.strip_suffix('x')
+                && let Ok(v) = num.trim().parse::<f32>()
+                && v.is_finite()
+                && v >= 0.0
+            {
+                speed_x100.store((v * 100.0).round() as u32, Ordering::Relaxed);
+            }
+            true
+        }
+        "frame"
+        | "total_size"
+        | "out_time_us"
+        | "out_time_ms"
+        | "out_time"
+        | "dup_frames"
+        | "progress" => true,
+        k if k.starts_with("stream_") => true,
+        _ => false,
+    }
+}
+
+fn match_target_indices(low: &str, hints: &[(StreamPlatform, String)]) -> Vec<usize> {
+    let mut matched = Vec::new();
+    for (i, (plat, host)) in hints.iter().enumerate() {
+        if (!host.is_empty() && low.contains(host.as_str()))
+            || (*plat == StreamPlatform::YouTube && low.contains("youtube"))
+            || (*plat == StreamPlatform::TikTok && low.contains("tiktok"))
+        {
+            matched.push(i);
+        }
+    }
+    matched
+}
+
+fn extract_rtmp_host_lower(url: &str) -> String {
+    let rest = url
+        .trim()
+        .strip_prefix("rtmps://")
+        .or_else(|| url.trim().strip_prefix("rtmp://"))
+        .unwrap_or(url.trim());
+    rest.split(['/', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
 pub struct LiveStreamer {
     stop_flag: Arc<AtomicBool>,
     rotation_code: Arc<AtomicU8>,
@@ -984,8 +1206,15 @@ pub struct LiveStreamer {
     status: Arc<Mutex<StreamStatus>>,
     video_frames_sent: Arc<AtomicU64>,
     audio_chunks_sent: Arc<AtomicU64>,
+    bitrate_kbps: Arc<AtomicU32>,
+    fps_x10: Arc<AtomicU32>,
+    ffmpeg_drops: Arc<AtomicU64>,
+    fifo_drops: Arc<AtomicU64>,
+    speed_x100: Arc<AtomicU32>,
+    target_health: Arc<Mutex<Vec<(StreamPlatform, TargetHealth)>>>,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
+    _mic_handle: Option<MicCaptureHandle>,
     child: Arc<Mutex<Option<Child>>>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -1019,7 +1248,31 @@ impl LiveStreamer {
         let (is_tee, output_spec, secrets, summary_label) =
             build_multi_target_output(&config.targets)?;
         let target_count = secrets.len();
+        let target_hints: Vec<(StreamPlatform, String)> = config
+            .targets
+            .iter()
+            .filter(|t| t.enabled)
+            .map(|t| (t.platform, extract_rtmp_host_lower(&t.server_url)))
+            .collect();
+        let initial_target_health: Vec<(StreamPlatform, TargetHealth)> = target_hints
+            .iter()
+            .map(|(p, _)| (*p, TargetHealth::Connecting))
+            .collect();
         let ffmpeg_exe = resolve_ffmpeg_exe()?;
+
+        let (mic_handle, active_mic_ring) = match config.mic_mode {
+            RecordMicMode::PhoneOnly => (None, None),
+            RecordMicMode::LaptopMic | RecordMicMode::PhoneMic => {
+                let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(9_600)));
+                match start_mic_capture(config.mic_mode, Arc::clone(&ring)) {
+                    Some(h) => (Some(h), Some(ring)),
+                    None => {
+                        warn!("Live stream microphone unavailable; streaming pure phone audio");
+                        (None, None)
+                    }
+                }
+            }
+        };
 
         let (raw_w, raw_h) = match config.rotation {
             Rotation::Deg0 | Rotation::Deg180 => (config.width, config.height),
@@ -1084,19 +1337,56 @@ impl LiveStreamer {
         let audio_chunks_sent = Arc::new(AtomicU64::new(0));
         let active_targets = Arc::new(AtomicU64::new(target_count as u64));
         let last_warning: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let bitrate_kbps = Arc::new(AtomicU32::new(0));
+        let fps_x10 = Arc::new(AtomicU32::new(0));
+        let ffmpeg_drops = Arc::new(AtomicU64::new(0));
+        let fifo_drops = Arc::new(AtomicU64::new(0));
+        let speed_x100 = Arc::new(AtomicU32::new(100));
+        let target_health = Arc::new(Mutex::new(initial_target_health));
 
-        // Redact ALL stream keys from FFmpeg stderr logs and handle partial tee failures gracefully.
+        // Redact ALL stream keys from FFmpeg stderr logs, parse `-progress pipe:2` telemetry,
+        // and track per-platform health gracefully.
         let status_stderr = Arc::clone(&status);
         let active_stderr = Arc::clone(&active_targets);
         let warn_stderr = Arc::clone(&last_warning);
         let stop_stderr = Arc::clone(&stop_flag);
+        let br_stderr = Arc::clone(&bitrate_kbps);
+        let fps_stderr = Arc::clone(&fps_x10);
+        let fdrop_stderr = Arc::clone(&ffmpeg_drops);
+        let fifo_drop_stderr = Arc::clone(&fifo_drops);
+        let spd_stderr = Arc::clone(&speed_x100);
+        let th_stderr = Arc::clone(&target_health);
         let stderr_pipe = child.stderr.take();
         let stderr_thread = thread::spawn(move || {
             let mut first_fatal: Option<String> = None;
             let mut last_diag: Option<String> = None;
+            let mut last_slow_at: Option<Instant> = None;
             if let Some(stderr) = stderr_pipe {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().map_while(Result::ok) {
+                    if parse_ffmpeg_progress_line(
+                        &line,
+                        &br_stderr,
+                        &fps_stderr,
+                        &fdrop_stderr,
+                        &spd_stderr,
+                    ) {
+                        if line.trim() == "progress=continue"
+                            && let Some(ts) = last_slow_at
+                            && ts.elapsed() >= Duration::from_secs(4)
+                            && spd_stderr.load(Ordering::Relaxed) >= 95
+                        {
+                            let mut th = th_stderr.lock();
+                            for (_, state) in th.iter_mut() {
+                                if *state == TargetHealth::Slow {
+                                    *state = TargetHealth::Healthy;
+                                }
+                            }
+                            last_slow_at = None;
+                        }
+                        continue;
+                    }
+
                     let safe = redact_secrets(&line, &secrets);
                     if safe.trim().is_empty() {
                         continue;
@@ -1105,7 +1395,7 @@ impl LiveStreamer {
                     let low = safe.to_ascii_lowercase();
 
                     // Partial failure inside FFmpeg `tee` muxer (e.g. YouTube down while TikTok still live):
-                    // keep StreamStatus::Live and show a non-fatal warning instead of killing the UI state.
+                    // keep StreamStatus::Live and mark only the failed target red.
                     if let Some(idx) = low.find("continuing with ") {
                         let rest = &low[idx + "continuing with ".len()..];
                         if let Some(num_str) = rest.split('/').next()
@@ -1113,14 +1403,53 @@ impl LiveStreamer {
                         {
                             active_stderr.store(n, Ordering::Relaxed);
                         }
+                        let matched = match_target_indices(&low, &target_hints);
+                        let mut th = th_stderr.lock();
+                        for idx_t in matched {
+                            if let Some((_, st)) = th.get_mut(idx_t) {
+                                *st = TargetHealth::Failed;
+                            }
+                        }
                         *warn_stderr.lock() = Some(format!("1 target dropped — continuing {rest}"));
                         continue;
                     }
 
                     if low.contains("dropping packets") || low.contains("fifo queue overflow") {
+                        fifo_drop_stderr.fetch_add(1, Ordering::Relaxed);
+                        last_slow_at = Some(Instant::now());
+                        let matched = match_target_indices(&low, &target_hints);
+                        let mut th = th_stderr.lock();
+                        if matched.is_empty() {
+                            for (_, st) in th.iter_mut() {
+                                if *st == TargetHealth::Healthy {
+                                    *st = TargetHealth::Slow;
+                                }
+                            }
+                        } else {
+                            for idx_t in matched {
+                                if let Some((_, st)) = th.get_mut(idx_t)
+                                    && *st != TargetHealth::Failed
+                                {
+                                    *st = TargetHealth::Slow;
+                                }
+                            }
+                        }
                         *warn_stderr.lock() =
                             Some("Slow upload — lower Bitrate (e.g. 2500–4500 kbps)".to_string());
                         continue;
+                    }
+
+                    // Mark an individual tee slave failed even if the error line arrives before "continuing with".
+                    if low.contains("slave") && (low.contains("failed") || low.contains("error")) {
+                        let matched = match_target_indices(&low, &target_hints);
+                        if !matched.is_empty() {
+                            let mut th = th_stderr.lock();
+                            for idx_t in matched {
+                                if let Some((_, st)) = th.get_mut(idx_t) {
+                                    *st = TargetHealth::Failed;
+                                }
+                            }
+                        }
                     }
 
                     if !low.contains("guessed channel layout") {
@@ -1132,6 +1461,10 @@ impl LiveStreamer {
                             first_fatal = Some(safe.clone());
                         }
                         let msg = first_fatal.clone().unwrap_or(safe);
+                        let mut th = th_stderr.lock();
+                        for (_, st) in th.iter_mut() {
+                            *st = TargetHealth::Failed;
+                        }
                         *status_stderr.lock() = StreamStatus::Error(msg);
                     }
                 }
@@ -1144,6 +1477,10 @@ impl LiveStreamer {
                         .or(last_diag)
                         .unwrap_or_else(|| "Stream disconnected (FFmpeg exited).".to_string());
                     *st = StreamStatus::Error(msg);
+                }
+                let mut th = th_stderr.lock();
+                for (_, tstate) in th.iter_mut() {
+                    *tstate = TargetHealth::Failed;
                 }
             }
         });
@@ -1164,6 +1501,7 @@ impl LiveStreamer {
         let a_acc_for_v = Arc::clone(&a_accepted);
         let v_sent = Arc::clone(&video_frames_sent);
         let status_v = Arc::clone(&status);
+        let th_v = Arc::clone(&target_health);
         let v_thread = thread::spawn(move || {
             #[cfg(windows)]
             unsafe {
@@ -1271,6 +1609,12 @@ impl LiveStreamer {
                     let mut st = status_v.lock();
                     if matches!(*st, StreamStatus::Connecting) {
                         *st = StreamStatus::Live;
+                        let mut th = th_v.lock();
+                        for (_, tstate) in th.iter_mut() {
+                            if *tstate == TargetHealth::Connecting {
+                                *tstate = TargetHealth::Healthy;
+                            }
+                        }
                     }
                 }
                 paced_idx += 1;
@@ -1291,6 +1635,7 @@ impl LiveStreamer {
         let stop_a = Arc::clone(&stop_flag);
         let a_acc = Arc::clone(&a_accepted);
         let a_sent = Arc::clone(&audio_chunks_sent);
+        let mixer_a = frames.audio_mixer();
         let a_thread = thread::spawn(move || {
             #[cfg(windows)]
             unsafe {
@@ -1313,11 +1658,12 @@ impl LiveStreamer {
 
             let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
+            let mut mic_gate = MicNoiseGate::default();
             let mut prerolled = false;
             let mut pace_origin = Instant::now();
             let mut chunk_idx: u64 = 0;
 
-            // Lockstep 20 ms audio pacer with 40 ms preroll so bursty USB packets never chop or stutter.
+            // Lockstep 20 ms audio pacer with 40 ms preroll + real-time phone/PC mic mixer & noise gate.
             while !stop_a.load(Ordering::Relaxed) {
                 while let Ok(pcm) = a_rx.try_recv() {
                     phone_ring.extend(pcm);
@@ -1331,22 +1677,28 @@ impl LiveStreamer {
                     prerolled = true;
                 }
 
-                if prerolled {
+                let phone_ready = if prerolled {
                     if phone_ring.len() < CHUNK_STEREO_SAMPLES {
-                        // Ran dry: output silence for this tick and re-arm preroll cleanly.
                         prerolled = false;
-                        out_bytes.fill(0);
+                        false
                     } else {
-                        for i in 0..CHUNK_STEREO_SAMPLES {
-                            let s = phone_ring.pop_front().unwrap_or(0);
-                            let b = s.to_le_bytes();
-                            out_bytes[i * 2] = b[0];
-                            out_bytes[i * 2 + 1] = b[1];
-                        }
+                        true
                     }
                 } else {
-                    out_bytes.fill(0);
-                }
+                    false
+                };
+
+                mix_phone_and_mic_chunk(
+                    &mut phone_ring,
+                    phone_ready,
+                    active_mic_ring.as_ref(),
+                    &mixer_a,
+                    &mut mic_gate,
+                    &mut out_bytes,
+                    CHUNK_STEREO_SAMPLES,
+                    20,
+                    MAX_RING_SAMPLES,
+                );
 
                 if !write_all_interruptible(&mut sock, &out_bytes, &stop_a) {
                     break;
@@ -1384,8 +1736,15 @@ impl LiveStreamer {
             status,
             video_frames_sent,
             audio_chunks_sent,
+            bitrate_kbps,
+            fps_x10,
+            ffmpeg_drops,
+            fifo_drops,
+            speed_x100,
+            target_health,
             frames,
             audio,
+            _mic_handle: mic_handle,
             child: child_arc,
             workers: vec![v_thread, a_thread, stderr_thread],
         })
@@ -1444,11 +1803,23 @@ impl LiveStreamer {
         self.audio_chunks_sent.load(Ordering::Relaxed)
     }
 
+    pub fn health(&self) -> LiveStreamHealthSnapshot {
+        LiveStreamHealthSnapshot {
+            bitrate_kbps: self.bitrate_kbps.load(Ordering::Relaxed),
+            fps: self.fps_x10.load(Ordering::Relaxed) as f32 / 10.0,
+            dropped_frames: self.ffmpeg_drops.load(Ordering::Relaxed)
+                + self.fifo_drops.load(Ordering::Relaxed),
+            speed: self.speed_x100.load(Ordering::Relaxed) as f32 / 100.0,
+            targets: self.target_health.lock().clone(),
+        }
+    }
+
     /// Stops live streaming **non-blockingly** so the UI never freezes / shows "Not Responding".
     pub fn stop(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.frames.set_streamer_yuv_tap(None);
         self.audio.set_streamer_tap(None);
+        self._mic_handle = None;
         *self.status.lock() = StreamStatus::Offline;
 
         let child = self.child.lock().take();
@@ -1591,12 +1962,19 @@ mod tests {
         for i in 0..(MAX_CHAT_MESSAGES + 10) {
             buf.push(ChatMessage {
                 platform: StreamPlatform::YouTube,
+                kind: ChatEventKind::Chat,
                 author: "u".into(),
                 text: format!("msg-{i}"),
+                badge: None,
             });
         }
         assert_eq!(buf.len(), MAX_CHAT_MESSAGES);
         assert_eq!(buf.iter().next().unwrap().text, "msg-10");
+        buf.set_viewers(StreamPlatform::YouTube, 120);
+        buf.set_viewers(StreamPlatform::TikTok, 45);
+        assert_eq!(buf.viewers(), (Some(120), Some(45)));
+        buf.clear();
+        assert_eq!(buf.viewers(), (None, None));
     }
 
     #[test]
@@ -1610,6 +1988,7 @@ mod tests {
         let yt = parse_chat_json_line(r#"{"platform":"youtube","username":"budi","text":"halo bang"}"#)
             .unwrap();
         assert_eq!(yt.platform, StreamPlatform::YouTube);
+        assert_eq!(yt.kind, ChatEventKind::Chat);
         assert_eq!(yt.author, "budi");
         assert_eq!(yt.text, "halo bang");
 
@@ -1620,6 +1999,55 @@ mod tests {
         assert_eq!(tt.text, "mantap");
 
         assert!(parse_chat_json_line(r#"{"platform":"tiktok","username":"a","text":"   "}"#).is_none());
+
+        // Join, gift, SuperChat, and viewer events normalize cleanly
+        let join = parse_chat_json_line(r#"{"platform":"tiktok","kind":"join","username":"@andi"}"#).unwrap();
+        assert_eq!(join.kind, ChatEventKind::Join);
+        assert_eq!(join.author, "andi");
+        assert_eq!(join.text, "joined");
+
+        let gift = parse_chat_json_line(
+            r#"{"platform":"tiktok","kind":"gift","username":"rina","gift":"Rose","count":5}"#,
+        )
+        .unwrap();
+        assert_eq!(gift.kind, ChatEventKind::Gift);
+        assert_eq!(gift.badge.as_deref(), Some("Rose ×5"));
+
+        let sc = parse_chat_json_line(
+            r#"{"platform":"youtube","kind":"superchat","username":"doni","amount":"Rp 50.000","text":"semangat!"}"#,
+        )
+        .unwrap();
+        assert_eq!(sc.kind, ChatEventKind::Gift);
+        assert_eq!(sc.badge.as_deref(), Some("Rp 50.000"));
+        assert_eq!(sc.text, "semangat!");
+
+        match parse_chat_event_line(r#"{"platform":"tiktok","kind":"viewers","viewers":321}"#) {
+            Some(IncomingChatEvent::Viewers {
+                platform: StreamPlatform::TikTok,
+                count: 321,
+            }) => {}
+            other => panic!("expected Viewers event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_ffmpeg_progress_line_updates_health() {
+        let br = AtomicU32::new(0);
+        let fps = AtomicU32::new(0);
+        let drops = AtomicU64::new(0);
+        let spd = AtomicU32::new(0);
+
+        assert!(parse_ffmpeg_progress_line("bitrate=8942.6kbits/s", &br, &fps, &drops, &spd));
+        assert!(parse_ffmpeg_progress_line("fps=59.8", &br, &fps, &drops, &spd));
+        assert!(parse_ffmpeg_progress_line("drop_frames=3", &br, &fps, &drops, &spd));
+        assert!(parse_ffmpeg_progress_line("speed=1.01x", &br, &fps, &drops, &spd));
+        assert!(parse_ffmpeg_progress_line("progress=continue", &br, &fps, &drops, &spd));
+        assert!(!parse_ffmpeg_progress_line("[rtmp @ 0x1] error opening", &br, &fps, &drops, &spd));
+
+        assert_eq!(br.load(Ordering::Relaxed), 8943);
+        assert_eq!(fps.load(Ordering::Relaxed), 598);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+        assert_eq!(spd.load(Ordering::Relaxed), 101);
     }
 
     #[test]

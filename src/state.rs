@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex};
@@ -409,6 +409,84 @@ impl VideoFrame {
     }
 }
 
+/// Lock-free real-time Audio Mixer state shared between UI, Recorder, and Live Streamer.
+pub struct AudioMixerParams {
+    phone_gain_x100: AtomicU16,
+    phone_muted: AtomicBool,
+    mic_gain_x100: AtomicU16,
+    mic_muted: AtomicBool,
+    mic_gate_x1000: AtomicU16,
+}
+
+impl Default for AudioMixerParams {
+    fn default() -> Self {
+        Self {
+            phone_gain_x100: AtomicU16::new(90),
+            phone_muted: AtomicBool::new(false),
+            mic_gain_x100: AtomicU16::new(100),
+            mic_muted: AtomicBool::new(false),
+            mic_gate_x1000: AtomicU16::new(0),
+        }
+    }
+}
+
+impl AudioMixerParams {
+    pub fn update(
+        &self,
+        phone_vol: f32,
+        phone_muted: bool,
+        mic_vol: f32,
+        mic_muted: bool,
+        mic_gate: f32,
+    ) {
+        self.phone_gain_x100.store(
+            (phone_vol.clamp(0.0, 1.5) * 100.0).round() as u16,
+            Ordering::Relaxed,
+        );
+        self.phone_muted.store(phone_muted, Ordering::Relaxed);
+        self.mic_gain_x100.store(
+            (mic_vol.clamp(0.0, 2.0) * 100.0).round() as u16,
+            Ordering::Relaxed,
+        );
+        self.mic_muted.store(mic_muted, Ordering::Relaxed);
+        self.mic_gate_x1000.store(
+            (mic_gate.clamp(0.0, 0.25) * 1000.0).round() as u16,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn phone_gain(&self) -> f32 {
+        if self.phone_muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            self.phone_gain_x100.load(Ordering::Relaxed) as f32 / 100.0
+        }
+    }
+
+    pub fn mic_gain(&self) -> f32 {
+        if self.mic_muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            self.mic_gain_x100.load(Ordering::Relaxed) as f32 / 100.0
+        }
+    }
+
+    pub fn mic_gate_threshold(&self) -> f32 {
+        self.mic_gate_x1000.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+}
+
+/// Maps the Noise Gate slider value (`0.0..=0.20`) onto a perceptual peak dBFS threshold
+/// (`None` when Off, otherwise `-60 dB .. -24 dB`) so normal laptop/headset speech is never muted.
+pub fn mic_gate_threshold_db(slider_val: f32) -> Option<f32> {
+    if slider_val <= 0.001 {
+        None
+    } else {
+        let t = (slider_val / 0.20).clamp(0.0, 1.0);
+        Some(-60.0 + t * 36.0)
+    }
+}
+
 #[derive(Default)]
 struct AutoRotationState {
     committed: Option<Rotation>,
@@ -442,6 +520,7 @@ pub struct FrameStore {
     recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
     streamer_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
     replay_buffer: Arc<crate::recorder::ReplayBuffer>,
+    audio_mixer: Arc<AudioMixerParams>,
     auto_rot: Mutex<AutoRotationState>,
 }
 
@@ -487,12 +566,29 @@ impl FrameStore {
             recorder_yuv_tap: Mutex::new(None),
             streamer_yuv_tap: Mutex::new(None),
             replay_buffer: Arc::new(crate::recorder::ReplayBuffer::new()),
+            audio_mixer: Arc::new(AudioMixerParams::default()),
             auto_rot: Mutex::new(AutoRotationState::default()),
         })
     }
 
     pub fn replay_buffer(&self) -> &Arc<crate::recorder::ReplayBuffer> {
         &self.replay_buffer
+    }
+
+    pub fn audio_mixer(&self) -> Arc<AudioMixerParams> {
+        Arc::clone(&self.audio_mixer)
+    }
+
+    pub fn sync_audio_mixer(
+        &self,
+        phone_vol: f32,
+        phone_muted: bool,
+        mic_vol: f32,
+        mic_muted: bool,
+        mic_gate: f32,
+    ) {
+        self.audio_mixer
+            .update(phone_vol, phone_muted, mic_vol, mic_muted, mic_gate);
     }
 
     pub fn render_wake_handle(&self) -> Arc<(Mutex<u64>, Condvar)> {
@@ -1023,6 +1119,14 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_one() -> f32 {
+    1.0
+}
+
+const fn default_noise_gate() -> f32 {
+    0.0
+}
+
 const fn default_replay_duration_secs() -> u16 {
     30
 }
@@ -1320,6 +1424,14 @@ pub struct DisplaySettings {
     pub show_stream_info: bool,
     #[serde(default)]
     pub language: crate::i18n::AppLanguage,
+    #[serde(default = "default_one")]
+    pub mic_volume: f32,
+    #[serde(default)]
+    pub mic_muted: bool,
+    #[serde(default = "default_noise_gate")]
+    pub mic_noise_gate: f32,
+    #[serde(default = "default_true")]
+    pub auto_live_chat: bool,
 }
 
 impl Default for DisplaySettings {
@@ -1357,6 +1469,10 @@ impl Default for DisplaySettings {
             prefer_hevc_444: false,
             show_stream_info: false,
             language: crate::i18n::AppLanguage::English,
+            mic_volume: 1.0,
+            mic_muted: false,
+            mic_noise_gate: 0.0,
+            auto_live_chat: true,
         }
     }
 }
@@ -1446,6 +1562,8 @@ pub enum BackendEvent {
 pub enum BackendCommand {
     ConnectUsb(String),
     ConnectAndroidUsb(String),
+    ReconnectUsb(String),
+    ReconnectAndroidUsb(String),
     InstallUsbDriver { pid: u16, device_name: String },
     InstallAndroidDriver { vid: u16, pid: u16, device_name: String },
     SetAutoTrimBars(bool),
@@ -1489,6 +1607,10 @@ mod tests {
         assert!(s.auto_popup_on_usb);
         assert!(s.auto_check_updates);
         assert!(!s.prefer_hevc_444);
+        assert_eq!(s.mic_volume, 1.0);
+        assert!(!s.mic_muted);
+        assert_eq!(s.mic_noise_gate, 0.0);
+        assert!(s.auto_live_chat);
     }
 
     #[test]

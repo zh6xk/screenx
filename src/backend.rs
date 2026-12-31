@@ -723,6 +723,72 @@ async fn backend_loop(
                     Arc::clone(&usb_session_busy),
                 );
             }
+            BackendCommand::ReconnectUsb(udid) => {
+                stop_active(
+                    &mut active_stop,
+                    &mut active_input_tx,
+                    &mut active_usb_join,
+                    &usb_session_busy,
+                    &frames,
+                )
+                .await;
+                audio.flush();
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                let dev_name = known_names
+                    .lock()
+                    .get(&udid)
+                    .cloned()
+                    .unwrap_or_else(|| "iPhone".to_string());
+                let stop = Arc::new(AtomicBool::new(false));
+                let (in_tx, in_rx) = unbounded::<InputCommand>();
+                active_stop = Some(Arc::clone(&stop));
+                active_input_tx = Some(in_tx);
+
+                active_usb_join = spawn_usb_dock_worker(
+                    udid,
+                    dev_name,
+                    dock_auto_trim_bars,
+                    usb_fast_charge_flag.load(Ordering::Relaxed),
+                    Arc::clone(&frames),
+                    Arc::clone(&audio),
+                    in_rx,
+                    event_tx.clone(),
+                    stop,
+                    Arc::clone(&usb_session_busy),
+                );
+            }
+            BackendCommand::ReconnectAndroidUsb(target_id) => {
+                stop_active(
+                    &mut active_stop,
+                    &mut active_input_tx,
+                    &mut active_usb_join,
+                    &usb_session_busy,
+                    &frames,
+                )
+                .await;
+                audio.flush();
+                tokio::time::sleep(Duration::from_millis(180)).await;
+                let dev_name = known_names
+                    .lock()
+                    .get(&target_id)
+                    .cloned()
+                    .unwrap_or_else(|| "Android".to_string());
+                let stop = Arc::new(AtomicBool::new(false));
+                let (in_tx, in_rx) = unbounded::<InputCommand>();
+                active_stop = Some(Arc::clone(&stop));
+                active_input_tx = Some(in_tx);
+
+                active_usb_join = spawn_android_aoa_worker(
+                    target_id,
+                    dev_name,
+                    Arc::clone(&frames),
+                    Arc::clone(&audio),
+                    in_rx,
+                    event_tx.clone(),
+                    stop,
+                    Arc::clone(&usb_session_busy),
+                );
+            }
             BackendCommand::InstallAndroidDriver {
                 vid,
                 pid,

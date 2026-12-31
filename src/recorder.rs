@@ -16,8 +16,9 @@ use tracing::{info, warn};
 
 use crate::audio::{AudioPlayer, resample_stereo_i16};
 use crate::state::{
-    FrameStore, RecordEncoderMode, RecordMicMode, RecordQualityPreset, Rotation, VideoColorSpace,
-    VideoFrame, YuvChromaLayout, YuvPlaneView, YuvVideoFrame,
+    AudioMixerParams, FrameStore, RecordEncoderMode, RecordMicMode, RecordQualityPreset, Rotation,
+    VideoColorSpace, VideoFrame, YuvChromaLayout, YuvPlaneView, YuvVideoFrame,
+    mic_gate_threshold_db,
 };
 
 const MIN_VALID_MP4_BYTES: u64 = 1024;
@@ -44,12 +45,123 @@ pub struct ScreenRecorder {
     child: Option<Child>,
 }
 
-struct MicCaptureHandle {
+pub(crate) struct MicCaptureHandle {
     _stream: cpal::Stream,
     pub device_name: String,
 }
 
 unsafe impl Send for MicCaptureHandle {}
+
+/// Lightweight peak + hysteresis + smooth-hold noise gate for PC microphone input (zero extra crates).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MicNoiseGate {
+    hold_remaining_ms: u16,
+    envelope: f32,
+}
+
+impl MicNoiseGate {
+    /// Evaluates one stereo chunk of mic samples against `slider_val` (`0.0..=0.20`, mapped to
+    /// `-60 dB .. -28 dB` peak) and returns smooth gate gain (`0.0..=1.0`).
+    /// When `slider_val <= 0.001`, the gate is bypassed (`1.0`).
+    pub fn process_chunk(&mut self, samples: &[i16], slider_val: f32, chunk_ms: u16) -> f32 {
+        let Some(open_db) = mic_gate_threshold_db(slider_val) else {
+            self.envelope = 1.0;
+            return 1.0;
+        };
+        if samples.is_empty() {
+            if self.hold_remaining_ms > 0 {
+                self.hold_remaining_ms = self.hold_remaining_ms.saturating_sub(chunk_ms);
+                self.envelope = 1.0;
+            } else {
+                self.envelope = (self.envelope * 0.65).max(0.0);
+                if self.envelope < 0.02 {
+                    self.envelope = 0.0;
+                }
+            }
+            return self.envelope;
+        }
+        let open_peak = 10.0f32.powf(open_db / 20.0);
+        let close_peak = open_peak * 0.65; // ~3.7 dB hysteresis prevents chatter on word tails
+        let mut peak_abs: i32 = 0;
+        for &s in samples {
+            let a = (s as i32).abs();
+            if a > peak_abs {
+                peak_abs = a;
+            }
+        }
+        let peak = peak_abs as f32 / 32768.0;
+        if peak >= open_peak || (self.envelope > 0.5 && peak >= close_peak) {
+            self.hold_remaining_ms = 220;
+            self.envelope = 1.0;
+        } else if self.hold_remaining_ms > 0 {
+            self.hold_remaining_ms = self.hold_remaining_ms.saturating_sub(chunk_ms);
+            self.envelope = 1.0;
+        } else {
+            self.envelope = (self.envelope * 0.65).max(0.0);
+            if self.envelope < 0.02 {
+                self.envelope = 0.0;
+            }
+        }
+        self.envelope
+    }
+}
+
+/// Mixes phone PCM (`phone_ring`) and optional PC mic PCM (`mic_ring`) into `out_bytes` (`s16le`)
+/// using real-time `AudioMixerParams` (independent phone/mic volume, mute, and noise gate).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_phone_and_mic_chunk(
+    phone_ring: &mut VecDeque<i16>,
+    phone_ready: bool,
+    mic_ring: Option<&Arc<Mutex<VecDeque<i16>>>>,
+    mixer: &AudioMixerParams,
+    gate: &mut MicNoiseGate,
+    out_bytes: &mut [u8],
+    chunk_samples: usize,
+    chunk_ms: u16,
+    max_mic_ring_samples: usize,
+) {
+    let phone_gain = mixer.phone_gain();
+    let mic_gain = mixer.mic_gain();
+    let gate_slider = mixer.mic_gate_threshold();
+
+    let mut mic_tmp = [0i16; 1920];
+    let n = chunk_samples.min(mic_tmp.len()).min(out_bytes.len() / 2);
+    let mut popped: usize = 0;
+    if let Some(m_ring) = mic_ring {
+        let mut m_buf = m_ring.lock();
+        if m_buf.len() > max_mic_ring_samples {
+            let excess = (m_buf.len() - (max_mic_ring_samples / 2)) & !1;
+            m_buf.drain(..excess);
+        }
+        // Wait until a full chunk is buffered so 10ms WASAPI bursts never leave half-chunk silence gaps.
+        if m_buf.len() >= n {
+            for dst in &mut mic_tmp[..n] {
+                *dst = m_buf.pop_front().unwrap_or(0);
+            }
+            popped = n;
+        }
+    }
+
+    let mic_effective_gain = if popped > 0 && mic_gain > 0.0 {
+        mic_gain * gate.process_chunk(&mic_tmp[..popped], gate_slider, chunk_ms)
+    } else {
+        let _ = gate.process_chunk(&[], gate_slider, chunk_ms);
+        0.0
+    };
+
+    for i in 0..n {
+        let p = if phone_ready {
+            phone_ring.pop_front().unwrap_or(0) as f32 * phone_gain
+        } else {
+            0.0
+        };
+        let m = mic_tmp[i] as f32 * mic_effective_gain;
+        let mixed = (p + m).clamp(-32768.0, 32767.0) as i16;
+        let b = mixed.to_le_bytes();
+        out_bytes[i * 2] = b[0];
+        out_bytes[i * 2 + 1] = b[1];
+    }
+}
 
 struct RunningFfmpegSession {
     encoder_name: String,
@@ -196,6 +308,7 @@ impl ScreenRecorder {
             }
         };
 
+        let active_mic_ring = mic_handle.as_ref().map(|_| Arc::clone(&mic_ring));
         let chosen_encoder = match force_encoder {
             Some(enc) => enc,
             None => resolve_encoder(&ffmpeg_exe, encoder_mode, out_w, out_h),
@@ -212,7 +325,7 @@ impl ScreenRecorder {
             initial_rotation,
             Arc::clone(&frames),
             Arc::clone(&audio),
-            Arc::clone(&mic_ring),
+            active_mic_ring.clone(),
         ) {
             Ok(s) => s,
             Err(hw_err) if chosen_encoder != ResolvedEncoder::Cpu && force_encoder.is_none() => {
@@ -232,7 +345,7 @@ impl ScreenRecorder {
                     initial_rotation,
                     Arc::clone(&frames),
                     Arc::clone(&audio),
-                    mic_ring,
+                    active_mic_ring,
                 )
                 .with_context(|| {
                     format!(
@@ -453,7 +566,7 @@ fn spawn_and_verify_session(
     initial_rotation: Rotation,
     frames: Arc<FrameStore>,
     audio: Arc<AudioPlayer>,
-    mic_ring: Arc<Mutex<VecDeque<i16>>>,
+    mic_ring: Option<Arc<Mutex<VecDeque<i16>>>>,
 ) -> Result<RunningFfmpegSession> {
     // Non-blocking localhost TCP listeners with bounded write timeouts for BOTH video and audio
     // so writer threads can NEVER deadlock on Win32 pipes when stopping a recording.
@@ -515,6 +628,7 @@ fn spawn_and_verify_session(
         audio_listener,
         a_rx,
         mic_ring,
+        frames.audio_mixer(),
         Arc::clone(&stop),
         Arc::clone(&a_accepted),
         Arc::clone(&audio_chunks_written),
@@ -655,7 +769,8 @@ fn spawn_and_verify_session(
 fn spawn_audio_writer_thread(
     audio_listener: TcpListener,
     a_rx: Receiver<Vec<i16>>,
-    mic_ring: Arc<Mutex<VecDeque<i16>>>,
+    mic_ring: Option<Arc<Mutex<VecDeque<i16>>>>,
+    mixer: Arc<AudioMixerParams>,
     a_stop: Arc<AtomicBool>,
     a_accepted: Arc<AtomicBool>,
     audio_chunks_written: Arc<AtomicU64>,
@@ -677,6 +792,7 @@ fn spawn_audio_writer_thread(
 
             let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(9_600);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
+            let mut mic_gate = MicNoiseGate::default();
             let pace_origin = Instant::now();
             let mut chunk_idx: u64 = 0;
 
@@ -691,22 +807,17 @@ fn spawn_audio_writer_thread(
                     phone_ring.drain(..excess);
                 }
 
-                {
-                    let mut m_buf = mic_ring.lock();
-                    if m_buf.len() > MAX_RING_SAMPLES {
-                        let excess = (m_buf.len() - (MAX_RING_SAMPLES / 2)) & !1;
-                        m_buf.drain(..excess);
-                    }
-
-                    for i in 0..CHUNK_STEREO_SAMPLES {
-                        let p = phone_ring.pop_front().unwrap_or(0) as f32;
-                        let m = m_buf.pop_front().unwrap_or(0) as f32;
-                        let mixed = (p * 0.92 + m * 0.95).clamp(-32768.0, 32767.0) as i16;
-                        let b = mixed.to_le_bytes();
-                        out_bytes[i * 2] = b[0];
-                        out_bytes[i * 2 + 1] = b[1];
-                    }
-                }
+                mix_phone_and_mic_chunk(
+                    &mut phone_ring,
+                    true,
+                    mic_ring.as_ref(),
+                    &mixer,
+                    &mut mic_gate,
+                    &mut out_bytes,
+                    CHUNK_STEREO_SAMPLES,
+                    10,
+                    MAX_RING_SAMPLES,
+                );
 
                 if !write_frame_interruptible(&mut tcp_stream, &out_bytes, &a_stop) {
                     break;
@@ -1931,7 +2042,7 @@ fn spawn_ffmpeg_recorder(
     })
 }
 
-fn start_mic_capture(
+pub(crate) fn start_mic_capture(
     mode: RecordMicMode,
     mic_ring: Arc<Mutex<VecDeque<i16>>>,
 ) -> Option<MicCaptureHandle> {
@@ -3500,5 +3611,52 @@ mod tests {
         rb.set_enabled(false);
         assert_eq!(rb.buffered_secs(), 0.0);
         assert!(rb.snapshot().is_err());
+    }
+
+    #[test]
+    fn test_mic_noise_gate_and_mixer_mute_and_hold() {
+        let mut gate = MicNoiseGate::default();
+        // Gate Off (0.0) always passes even quiet hum cleanly
+        let hum = vec![60i16; 960]; // peak ~0.0018 (-54.7 dBFS)
+        assert_eq!(gate.process_chunk(&hum, 0.0, 10), 1.0);
+
+        // Reset gate; slider 0.10 maps to -44 dB peak (~0.0063 -> amp ~207)
+        let mut gate = MicNoiseGate::default();
+        assert_eq!(gate.process_chunk(&hum, 0.10, 10), 0.0);
+
+        // Normal speech peak (amp 1800 -> ~-25 dBFS) opens gate immediately even at mid slider!
+        let voice = vec![1800i16; 960];
+        assert_eq!(gate.process_chunk(&voice, 0.10, 10), 1.0);
+
+        // Brief pause (and even an empty callback tick) inside 220ms hold keeps gate open
+        assert_eq!(gate.process_chunk(&[], 0.10, 10), 1.0);
+        for _ in 0..10 {
+            assert_eq!(gate.process_chunk(&hum, 0.10, 10), 1.0);
+        }
+        // After hold expires, gate smoothly closes back to 0.0
+        for _ in 0..30 {
+            gate.process_chunk(&hum, 0.10, 10);
+        }
+        assert_eq!(gate.process_chunk(&hum, 0.10, 10), 0.0);
+
+        // Mixer independent mute checks: phone muted + loud mic -> only mic audible
+        let mixer = AudioMixerParams::default();
+        mixer.update(1.0, true, 0.5, false, 0.0);
+        let mut phone_ring: VecDeque<i16> = vec![10_000i16; 960].into();
+        let mic_ring = Arc::new(Mutex::new(VecDeque::from(vec![4_000i16; 960])));
+        let mut out = [0u8; 960 * 2];
+        mix_phone_and_mic_chunk(
+            &mut phone_ring,
+            true,
+            Some(&mic_ring),
+            &mixer,
+            &mut gate,
+            &mut out,
+            960,
+            10,
+            5760,
+        );
+        let first = i16::from_le_bytes([out[0], out[1]]);
+        assert_eq!(first, 2_000);
     }
 }

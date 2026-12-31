@@ -830,6 +830,7 @@ unsafe impl Send for H264Decoder {}
 
 #[cfg(windows)]
 impl H264Decoder {
+    #[cfg(test)]
     pub fn new() -> Result<Self> {
         Self::with_matte(None)
     }
@@ -1135,6 +1136,7 @@ impl H264Decoder {
 }
 
 /// Converts AVCC length-prefixed NAL units (4-byte big-endian length prefix) to Annex-B (`00 00 00 01`).
+#[cfg(test)]
 pub fn avcc_to_annex_b(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 32);
     let mut i = 0;
@@ -1152,6 +1154,7 @@ pub fn avcc_to_annex_b(data: &[u8]) -> Vec<u8> {
 }
 
 /// Parses an AVCDecoderConfigurationRecord (AirPlay mirroring payload type 1) into Annex-B SPS/PPS NALs.
+#[cfg(test)]
 pub fn parse_avcc_config_to_annex_b(cfg: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     if cfg.len() < 7 {
@@ -1297,13 +1300,6 @@ fn has_nvidia_cuda() -> bool {
 }
 
 impl HevcPipeDecoder {
-    pub fn spawn(
-        frames: Arc<FrameStore>,
-        transport_label: String,
-    ) -> Result<Self> {
-        Self::spawn_codec(frames, transport_label, false, false)
-    }
-
     #[allow(dead_code)]
     pub fn spawn_h264(
         frames: Arc<FrameStore>,

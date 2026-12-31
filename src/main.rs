@@ -1,17 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod airplay;
-mod ap_valeria;
 mod audio;
 mod avcodec_dec;
 mod backend;
 #[cfg(windows)]
 mod d3d11_ui_host;
 mod i18n;
-mod ncm_net;
 mod ocr;
-mod playfair;
-mod playfair_tables;
 mod recorder;
 mod render_engine;
 mod state;

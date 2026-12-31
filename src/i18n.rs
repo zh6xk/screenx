@@ -279,6 +279,15 @@ pub struct Strings {
     pub ls_reconnecting: &'static str,
     pub ls_start_live: &'static str,
     pub ls_stop_live: &'static str,
+    pub reconnect_usb_tip: &'static str,
+    pub mic_mute: &'static str,
+    pub mic_noise_gate: &'static str,
+    pub ls_auto_live_chat: &'static str,
+    pub ls_auto_live_chat_tip: &'static str,
+    pub ls_apply_tiktok: &'static str,
+    pub ls_check_status: &'static str,
+    pub lc_viewers: &'static str,
+    pub lc_joined: &'static str,
 }
 
 static EN: Strings = Strings {
@@ -479,6 +488,15 @@ static EN: Strings = Strings {
     ls_reconnecting: "Reconnecting",
     ls_start_live: "Start Live",
     ls_stop_live: "Stop Live",
+    reconnect_usb_tip: "Clean Reconnect USB (no unplug)",
+    mic_mute: "Mute PC Mic",
+    mic_noise_gate: "Noise Gate",
+    ls_auto_live_chat: "Auto-start Live Chat",
+    ls_auto_live_chat_tip: "Turn off to save ~70-250 MB RAM while live (can still start manually in Live Chat)",
+    ls_apply_tiktok: "Apply TikTok LIVE",
+    ls_check_status: "Status",
+    lc_viewers: "Viewers",
+    lc_joined: "joined",
 };
 
 static ID: Strings = Strings {
@@ -679,6 +697,15 @@ static ID: Strings = Strings {
     ls_reconnecting: "Menyambung ulang",
     ls_start_live: "Mulai Live",
     ls_stop_live: "Stop Live",
+    reconnect_usb_tip: "Reconnect USB bersih (tanpa cabut kabel)",
+    mic_mute: "Bisukan Mic PC",
+    mic_noise_gate: "Noise Gate",
+    ls_auto_live_chat: "Auto-start Live Chat",
+    ls_auto_live_chat_tip: "Matikan untuk hemat ~70-250 MB RAM saat live (chat tetap bisa dinyalakan manual)",
+    ls_apply_tiktok: "Apply TikTok LIVE",
+    ls_check_status: "Cek Status",
+    lc_viewers: "Penonton",
+    lc_joined: "bergabung",
 };
 
 static ES: Strings = Strings {
@@ -879,6 +906,15 @@ static ES: Strings = Strings {
     ls_reconnecting: "Reconectando",
     ls_start_live: "Iniciar Live",
     ls_stop_live: "Detener Live",
+    reconnect_usb_tip: "Reconectar USB limpiamente",
+    mic_mute: "Silenciar Mic PC",
+    mic_noise_gate: "Puerta de ruido",
+    ls_auto_live_chat: "Iniciar Live Chat automáticamente",
+    ls_auto_live_chat_tip: "Desactívalo para ahorrar ~70-250 MB de RAM durante el directo",
+    ls_apply_tiktok: "Solicitar TikTok LIVE",
+    ls_check_status: "Estado",
+    lc_viewers: "Espectadores",
+    lc_joined: "se unió",
 };
 
 static FR: Strings = Strings {
@@ -1079,6 +1115,15 @@ static FR: Strings = Strings {
     ls_reconnecting: "Reconnexion",
     ls_start_live: "Démarrer Live",
     ls_stop_live: "Arrêter Live",
+    reconnect_usb_tip: "Reconnecter USB proprement",
+    mic_mute: "Couper Micro PC",
+    mic_noise_gate: "Noise Gate",
+    ls_auto_live_chat: "Auto-démarrer Live Chat",
+    ls_auto_live_chat_tip: "Désactiver pour économiser ~70-250 Mo de RAM en direct",
+    ls_apply_tiktok: "Demander TikTok LIVE",
+    ls_check_status: "Statut",
+    lc_viewers: "Spectateurs",
+    lc_joined: "a rejoint",
 };
 
 static DE: Strings = Strings {
@@ -1279,6 +1324,15 @@ static DE: Strings = Strings {
     ls_reconnecting: "Neu verbinden",
     ls_start_live: "Live starten",
     ls_stop_live: "Live stoppen",
+    reconnect_usb_tip: "USB sauber neu verbinden",
+    mic_mute: "PC-Mikro stumm",
+    mic_noise_gate: "Noise Gate",
+    ls_auto_live_chat: "Live Chat automatisch starten",
+    ls_auto_live_chat_tip: "Deaktivieren, um ~70-250 MB RAM beim Livestream zu sparen",
+    ls_apply_tiktok: "TikTok LIVE beantragen",
+    ls_check_status: "Status",
+    lc_viewers: "Zuschauer",
+    lc_joined: "ist beigetreten",
 };
 
 static PT: Strings = Strings {
@@ -1479,6 +1533,15 @@ static PT: Strings = Strings {
     ls_reconnecting: "Reconectando",
     ls_start_live: "Iniciar Live",
     ls_stop_live: "Parar Live",
+    reconnect_usb_tip: "Reconectar USB com segurança",
+    mic_mute: "Silenciar Mic PC",
+    mic_noise_gate: "Noise Gate",
+    ls_auto_live_chat: "Iniciar Live Chat automaticamente",
+    ls_auto_live_chat_tip: "Desative para economizar ~70-250 MB de RAM durante a live",
+    ls_apply_tiktok: "Solicitar TikTok LIVE",
+    ls_check_status: "Status",
+    lc_viewers: "Espectadores",
+    lc_joined: "entrou",
 };
 
 static VI: Strings = Strings {
@@ -1679,4 +1742,13 @@ static VI: Strings = Strings {
     ls_reconnecting: "Đang kết nối lại",
     ls_start_live: "Bắt đầu Live",
     ls_stop_live: "Dừng Live",
+    reconnect_usb_tip: "Kết nối lại USB gọn gàng",
+    mic_mute: "Tắt Mic PC",
+    mic_noise_gate: "Lọc tạp âm",
+    ls_auto_live_chat: "Tự bật Live Chat",
+    ls_auto_live_chat_tip: "Tắt để tiết kiệm ~70-250 MB RAM khi phát trực tiếp",
+    ls_apply_tiktok: "Đăng ký TikTok LIVE",
+    ls_check_status: "Trạng thái",
+    lc_viewers: "Người xem",
+    lc_joined: "đã tham gia",
 };

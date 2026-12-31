@@ -23,8 +23,8 @@ use crate::state::{
     DisplaySettings, FrameStore, OcrResult, Rotation, VideoFrame,
 };
 use crate::streamer::{
-    DEFAULT_CHAT_PORT, LiveChatBuffer, LiveChatListener, LiveStreamer, ManagedChatBridge,
-    StreamConfig, StreamPlatform, StreamStatus, load_chat_auth_status,
+    DEFAULT_CHAT_PORT, LiveChatBuffer, LiveChatListener, LiveStreamHealthSnapshot, LiveStreamer,
+    ManagedChatBridge, StreamConfig, StreamPlatform, StreamStatus, load_chat_auth_status,
     logout_chat_platform, redact_secrets, validate_chat_url,
 };
 use crate::streamlabs_tiktok::{
@@ -400,6 +400,31 @@ impl ScreenXApp {
         let _ = self.backend.cmd_tx.send(BackendCommand::Disconnect);
     }
 
+    fn reconnect_active_device(&mut self) {
+        let Some(udid) = self
+            .active_udid
+            .clone()
+            .or_else(|| self.connecting_udid.clone())
+            .or_else(|| self.devices.first().map(|d| d.id.clone()))
+        else {
+            return;
+        };
+        let t = self.settings.language.strings();
+        self.auto_reconnect_target = None;
+        self.auto_reconnect_attempts = 0;
+        self.blocked_auto_udid = None;
+        self.connecting_udid = Some(udid.clone());
+        self.active_udid = Some(udid.clone());
+        self.status_line = format!("{}...", t.reconnect_usb_tip);
+        let cmd = if udid.starts_with("AOA-") {
+            BackendCommand::ReconnectAndroidUsb(udid)
+        } else {
+            BackendCommand::ReconnectUsb(udid)
+        };
+        let _ = self.backend.cmd_tx.send(cmd);
+        self.toast = Some((t.reconnect_usb_tip.to_string(), Instant::now()));
+    }
+
     fn toggle_recording(&mut self) {
         let lang = self.settings.language;
         let t = lang.strings();
@@ -749,6 +774,9 @@ impl ScreenXApp {
             self.live_ui.active_encoder.clear();
             self.live_ui.active_target_count = 0;
             self.live_ui.active_warning = None;
+            self.live_ui.health = LiveStreamHealthSnapshot::default();
+            self.live_ui.yt_viewers = None;
+            self.live_ui.tt_viewers = None;
             if let Some(sid) = self.live_ui.tt_slabs_active_stream_id.take() {
                 let tok = self.live_ui.tt_slabs_token.trim().to_string();
                 std::thread::spawn(move || {
@@ -819,6 +847,7 @@ impl ScreenXApp {
             video_bitrate_kbps: self.live_ui.video_bitrate_kbps,
             audio_bitrate_kbps: 128,
             encoder_mode: self.settings.record_encoder,
+            mic_mode: self.settings.record_mic_mode,
         };
 
         match LiveStreamer::start(cfg, Arc::clone(&self.frames), Arc::clone(&self.audio)) {
@@ -827,27 +856,30 @@ impl ScreenXApp {
                 self.live_ui.active_encoder = s.encoder_name().to_string();
                 self.live_ui.active_target_count = s.target_count();
                 self.live_ui.active_warning = None;
+                self.live_ui.health = s.health();
                 self.live_ui.elapsed_secs = 0;
 
-                // Auto-start Live Chat listener (and bridge if YT/TikTok target is filled).
-                if self.chat_listener.is_none() {
-                    match LiveChatListener::start(DEFAULT_CHAT_PORT, Arc::clone(&self.chat_buffer)) {
-                        Ok(l) => {
-                            let port = l.port();
-                            self.chat_listener = Some(l);
-                            self.live_ui.chat_listener_active = true;
-                            self.live_ui.chat_error = None;
-                            self.start_chat_bridge_if_configured(port);
+                // Optional auto-start Live Chat listener & bridge (turn off in Settings to save ~70-250 MB RAM).
+                if self.settings.auto_live_chat {
+                    if self.chat_listener.is_none() {
+                        match LiveChatListener::start(DEFAULT_CHAT_PORT, Arc::clone(&self.chat_buffer)) {
+                            Ok(l) => {
+                                let port = l.port();
+                                self.chat_listener = Some(l);
+                                self.live_ui.chat_listener_active = true;
+                                self.live_ui.chat_error = None;
+                                self.start_chat_bridge_if_configured(port);
+                            }
+                            Err(err) => {
+                                self.live_ui.chat_error = Some(err.to_string());
+                            }
                         }
-                        Err(err) => {
-                            self.live_ui.chat_error = Some(err.to_string());
-                        }
+                    } else if self.chat_bridge.is_none()
+                        && let Some(l) = &self.chat_listener
+                    {
+                        let port = l.port();
+                        self.start_chat_bridge_if_configured(port);
                     }
-                } else if self.chat_bridge.is_none()
-                    && let Some(l) = &self.chat_listener
-                {
-                    let port = l.port();
-                    self.start_chat_bridge_if_configured(port);
                 }
 
                 // Cache manually entered or fetched YouTube stream key locally (0 API calls next launch).
@@ -3003,6 +3035,20 @@ impl ScreenXApp {
                         self.disconnect_session();
                     }
 
+                    // 1-Click Clean Reconnect USB (teardown + reconnect without unplugging cable)
+                    if bar_icon_btn(
+                        ui,
+                        UiIcon::Reconnect,
+                        false,
+                        Color32::from_rgb(37, 140, 255),
+                        None,
+                    )
+                    .on_hover_text(t.reconnect_usb_tip)
+                    .clicked()
+                    {
+                        self.reconnect_active_device();
+                    }
+
                     // Live Chat panel toggle
                     let chat_on = self.live_ui.chat_panel_open;
                     if ui
@@ -3581,6 +3627,13 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
         self.frames.set_color_space(self.settings.color_space);
         self.audio.set_muted(self.settings.audio_muted);
         self.audio.set_volume(self.settings.audio_volume);
+        self.frames.sync_audio_mixer(
+            self.settings.audio_volume,
+            self.settings.audio_muted,
+            self.settings.mic_volume,
+            self.settings.mic_muted,
+            self.settings.mic_noise_gate,
+        );
 
         if self.settings.always_on_top != self.last_always_on_top {
             self.last_always_on_top = self.settings.always_on_top;
@@ -3818,10 +3871,10 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                     }
                     {
                         let buf = self.chat_buffer.lock();
-                        self.live_ui.chat_messages = buf
-                            .iter()
-                            .map(|m| (m.platform, m.author.clone(), m.text.clone()))
-                            .collect();
+                        self.live_ui.chat_messages = buf.snapshot();
+                        let (yt_v, tt_v) = buf.viewers();
+                        self.live_ui.yt_viewers = yt_v;
+                        self.live_ui.tt_viewers = tt_v;
                     }
                     let avail_w = ui.available_width();
                     let avail_h = ui.available_height();
@@ -3982,6 +4035,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     self.live_ui.active_encoder = s.encoder_name().to_string();
                                     self.live_ui.active_target_count = s.active_target_count();
                                     self.live_ui.active_warning = s.last_warning();
+                                    self.live_ui.health = s.health();
                                     if let StreamStatus::Error(err) = st {
                                         stream_failed = Some(err);
                                     } else {
@@ -3997,6 +4051,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     self.live_ui.active_encoder.clear();
                                     self.live_ui.active_target_count = 0;
                                     self.live_ui.active_warning = None;
+                                    self.live_ui.health = LiveStreamHealthSnapshot::default();
                                     if let Some(sid) = self.live_ui.tt_slabs_active_stream_id.take()
                                     {
                                         let tok = self.live_ui.tt_slabs_token.trim().to_string();
@@ -4010,10 +4065,10 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                 self.live_ui.chat_listener_active = self.chat_listener.is_some();
                                 {
                                     let buf = self.chat_buffer.lock();
-                                    self.live_ui.chat_messages = buf
-                                        .iter()
-                                        .map(|m| (m.platform, m.author.clone(), m.text.clone()))
-                                        .collect();
+                                    self.live_ui.chat_messages = buf.snapshot();
+                                    let (yt_v, tt_v) = buf.viewers();
+                                    self.live_ui.yt_viewers = yt_v;
+                                    self.live_ui.tt_viewers = tt_v;
                                 }
                                 let acts = draw_display_drawer(
                                     ui,
@@ -4175,6 +4230,8 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 if clear_chat {
                     self.chat_buffer.lock().clear();
                     self.live_ui.chat_messages.clear();
+                    self.live_ui.yt_viewers = None;
+                    self.live_ui.tt_viewers = None;
                 }
                 if let Some(chat_url) = open_live_chat {
                     self.open_live_chat_url(&chat_url);

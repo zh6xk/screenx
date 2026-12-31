@@ -1,6 +1,6 @@
 [package]
 name = "screenx"
-version = "0.0.22"
+version = "0.0.23"
 edition = "2024"
 description = "Fast, ultra-lightweight native Rust iOS, iPadOS & Android (AOA 2.0) wired USB screen mirroring for Windows 10 & 11"
 license = "MIT"
@@ -11,26 +11,17 @@ homepage = "https://github.com/zh6xk/screenx"
 # Native GUI core (Pure Rust Win32 + Direct3D 11 host; zero eframe/wgpu/OpenGL/WebView/bundled fonts)
 egui = { version = "0.38", default-features = false }
 
-# Lean async runtime & networking (only required modules)
-tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+# Lean async runtime & networking (single-threaded Tokio, only required modules)
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "io-util", "sync", "macros"] }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 plist = "1.10"
 
-# iOS USB communication (only active Pure Dock Connector & pairing modules)
-idevice = { version = "0.1.68", default-features = false, features = ["ring", "usbmuxd", "pair", "heartbeat", "syslog_relay", "remote_pairing", "springboardservices"] }
+# iOS USB communication (Pure Dock Connector & pairing modules only)
+idevice = { version = "0.1.68", default-features = false, features = ["ring", "pair", "heartbeat", "syslog_relay", "springboardservices"] }
 
-# Wired USB APValeria crypto (zero Wi-Fi / mDNS broadcasting)
-ring = "0.17"
-aes = "0.8"
-cbc = "0.1"
-ctr = "0.9"
-chacha20poly1305 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-hkdf = "0.12"
-idevice-srp = "0.6"
+# Auth & checksum utilities (PKCE OAuth + SHA-256 updater verification)
 sha2 = "0.10"
 rand = "0.9"
 hex = "0.4"
@@ -50,7 +41,6 @@ parking_lot = "0.12"
 crossbeam-channel = "0.5"
 directories = "6"
 uuid = { version = "1", features = ["v4"] }
-flate2 = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

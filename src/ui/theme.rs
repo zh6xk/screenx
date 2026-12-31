@@ -432,6 +432,7 @@ pub enum UiIcon {
     Mic,
     Fullscreen,
     Disconnect,
+    Reconnect,
     Bolt,
     Pip,
     Replay,
@@ -753,6 +754,29 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
                 [Pos2::new(c.x, c.y - s * 0.36), Pos2::new(c.x, c.y - s * 0.04)],
                 stroke,
             );
+        }
+        UiIcon::Reconnect => {
+            // Two opposing circular refresh arrows for 1-click clean USB reconnect
+            let r = s * 0.29;
+            for base_ang in [-std::f32::consts::FRAC_PI_2 - 0.15, std::f32::consts::FRAC_PI_2 - 0.15] {
+                let sweep = 2.15;
+                let mut arc = Vec::with_capacity(11);
+                for i in 0..=10 {
+                    let ang = base_ang + (i as f32 / 10.0) * sweep;
+                    arc.push(c + Vec2::angled(ang) * r);
+                }
+                painter.add(Shape::line(arc, stroke));
+                let end_ang = base_ang + sweep;
+                let tip = c + Vec2::angled(end_ang) * r;
+                let tang = Vec2::angled(end_ang + std::f32::consts::FRAC_PI_2);
+                let rad = Vec2::angled(end_ang);
+                let head = vec![
+                    tip + tang * (s * 0.06),
+                    tip - tang * (s * 0.15) - rad * (s * 0.11),
+                    tip - tang * (s * 0.15) + rad * (s * 0.11),
+                ];
+                painter.add(Shape::convex_polygon(head, color, Stroke::NONE));
+            }
         }
         UiIcon::Bolt => {
             // Crisp geometric lightning bolt (two convex triangles, 0 texture allocations)

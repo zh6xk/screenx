@@ -12,7 +12,10 @@ use crate::ui::theme::{
     MacPalette, UiIcon, accordion_section_card, drawer_header, ink_pill_button, paint_icon,
     section_card, segment_button, semibold, tactile_pill_slider, tokens,
 };
-use crate::streamer::{LiveChatBuffer, StreamPlatform, StreamResolution, StreamStatus, StreamTarget};
+use crate::streamer::{
+    ChatEventKind, ChatMessage, LiveChatBuffer, LiveStreamHealthSnapshot, StreamPlatform,
+    StreamResolution, StreamStatus, StreamTarget, TargetHealth,
+};
 use crate::streamlabs_tiktok::{TikTokAccountInfo, TikTokGameCategory};
 use crate::updater::{ReleaseInfo, UpdateInstallState};
 
@@ -28,6 +31,7 @@ pub struct LiveStreamUiState {
     pub active_encoder: String,
     pub active_target_count: usize,
     pub active_warning: Option<String>,
+    pub health: LiveStreamHealthSnapshot,
     pub chat_status_text: String,
     pub chat_error: Option<String>,
     pub chat_listener_active: bool,
@@ -37,7 +41,9 @@ pub struct LiveStreamUiState {
     pub tt_logged_in: bool,
     pub tt_account_label: String,
     pub login_busy: Option<StreamPlatform>,
-    pub chat_messages: Vec<(StreamPlatform, String, String)>,
+    pub yt_viewers: Option<u64>,
+    pub tt_viewers: Option<u64>,
+    pub chat_messages: Vec<ChatMessage>,
     // Native Streamlabs TikTok Token & Live Generator state
     pub tt_slabs_token: String,
     pub tt_slabs_show_token: bool,
@@ -81,6 +87,7 @@ impl Default for LiveStreamUiState {
             active_encoder: String::new(),
             active_target_count: 0,
             active_warning: None,
+            health: LiveStreamHealthSnapshot::default(),
             chat_status_text: String::new(),
             chat_error: None,
             chat_listener_active: false,
@@ -90,6 +97,8 @@ impl Default for LiveStreamUiState {
             tt_logged_in: false,
             tt_account_label: String::new(),
             login_busy: None,
+            yt_viewers: None,
+            tt_viewers: None,
             chat_messages: Vec::new(),
             tt_slabs_token: String::new(),
             tt_slabs_show_token: false,
@@ -324,21 +333,27 @@ pub fn draw_live_chat_panel(
                 palette.text_secondary,
             )
         };
-        ui.add_sized(
-            Vec2::new(status_w, 28.0),
-            egui::Button::new(semibold(badge_lbl, tokens::text::CAPTION, badge_fg))
-                .fill(badge_bg)
-                .stroke(Stroke::new(
-                    1.0,
-                    if live_ui.chat_listener_active {
-                        palette.success
-                    } else {
-                        palette.border
-                    },
-                ))
-                .corner_radius(CornerRadius::same(tokens::radius::MD)),
-        )
-        .on_hover_text(t.lc_auto_tip);
+        if ui
+            .add_sized(
+                Vec2::new(status_w, 28.0),
+                egui::Button::new(semibold(badge_lbl, tokens::text::CAPTION, badge_fg))
+                    .fill(badge_bg)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if live_ui.chat_listener_active {
+                            palette.success
+                        } else {
+                            palette.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(t.lc_auto_tip)
+            .clicked()
+        {
+            actions.toggle_chat_listener = true;
+        }
         if ui
             .add_sized(
                 Vec2::new(clear_w, 28.0),
@@ -481,11 +496,53 @@ pub fn draw_live_chat_panel(
         );
     }
 
+    // Live viewer counter strip (YouTube / TikTok / Total)
+    if live_ui.yt_viewers.is_some() || live_ui.tt_viewers.is_some() {
+        Frame::new()
+            .fill(palette.control_bg)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(tokens::radius::SM))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(semibold(
+                        format!("{}:", t.lc_viewers),
+                        tokens::text::CAPTION,
+                        palette.text_secondary,
+                    ));
+                    if let Some(yt_v) = live_ui.yt_viewers {
+                        paint_platform_logo(ui, StreamPlatform::YouTube);
+                        ui.label(semibold(
+                            yt_v.to_string(),
+                            tokens::text::CAPTION,
+                            palette.text_primary,
+                        ));
+                    }
+                    if let Some(tt_v) = live_ui.tt_viewers {
+                        paint_platform_logo(ui, StreamPlatform::TikTok);
+                        ui.label(semibold(
+                            tt_v.to_string(),
+                            tokens::text::CAPTION,
+                            palette.text_primary,
+                        ));
+                    }
+                    if let (Some(y), Some(tk)) = (live_ui.yt_viewers, live_ui.tt_viewers) {
+                        ui.label(semibold(
+                            format!("• {}", y + tk),
+                            tokens::text::CAPTION,
+                            palette.accent,
+                        ));
+                    }
+                });
+            });
+    }
+
     ui.add_space(tokens::space::XS);
     ui.separator();
     ui.add_space(tokens::space::XS);
 
-    // Full-height chat feed (ring buffer max 50 msgs, zero WebView RAM)
+    // Full-height unified chat feed (chat, joins, memberships, gifts/SuperChats — zero WebView RAM)
     let feed_h = (ui.available_height() - tokens::space::XS).max(120.0);
     if live_ui.chat_messages.is_empty() {
         let hint = if live_ui.chat_listener_active {
@@ -514,21 +571,119 @@ pub fn draw_live_chat_panel(
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = tokens::space::SM;
-                for (plat, author, text) in &live_ui.chat_messages {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = tokens::space::XS;
-                        paint_platform_logo(ui, *plat);
-                        ui.label(semibold(
-                            format!("{author}:"),
-                            tokens::text::BODY,
-                            palette.text_primary,
-                        ));
-                        ui.label(
-                            RichText::new(text)
-                                .size(tokens::text::BODY)
-                                .color(palette.text_secondary),
-                        );
-                    });
+                for msg in &live_ui.chat_messages {
+                    match msg.kind {
+                        ChatEventKind::Chat => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                                paint_platform_logo(ui, msg.platform);
+                                ui.label(semibold(
+                                    format!("{}:", msg.author),
+                                    tokens::text::BODY,
+                                    palette.text_primary,
+                                ));
+                                ui.label(
+                                    RichText::new(&msg.text)
+                                        .size(tokens::text::BODY)
+                                        .color(palette.text_secondary),
+                                );
+                            });
+                        }
+                        ChatEventKind::Join => {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                                paint_platform_logo(ui, msg.platform);
+                                ui.label(
+                                    RichText::new(format!("{} {}", msg.author, t.lc_joined))
+                                        .size(tokens::text::CAPTION)
+                                        .italics()
+                                        .color(palette.text_muted),
+                                );
+                            });
+                        }
+                        ChatEventKind::Member => {
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 26))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 95),
+                                ))
+                                .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                .inner_margin(Margin::symmetric(7, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                                        paint_platform_logo(ui, msg.platform);
+                                        ui.label(semibold(
+                                            format!("★ {}", msg.author),
+                                            tokens::text::BODY,
+                                            Color32::from_rgb(52, 211, 153),
+                                        ));
+                                        if let Some(badge) = &msg.badge {
+                                            ui.label(semibold(
+                                                format!("[{badge}]"),
+                                                tokens::text::CAPTION,
+                                                Color32::from_rgb(16, 185, 129),
+                                            ));
+                                        }
+                                        if !msg.text.is_empty() {
+                                            ui.label(
+                                                RichText::new(&msg.text)
+                                                    .size(tokens::text::CAPTION)
+                                                    .color(palette.text_primary),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                        ChatEventKind::Gift => {
+                            Frame::new()
+                                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 30))
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    Color32::from_rgba_unmultiplied(245, 158, 11, 125),
+                                ))
+                                .corner_radius(CornerRadius::same(tokens::radius::SM))
+                                .inner_margin(Margin::symmetric(7, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                                        paint_platform_logo(ui, msg.platform);
+                                        ui.label(semibold(
+                                            &msg.author,
+                                            tokens::text::BODY,
+                                            Color32::from_rgb(251, 191, 36),
+                                        ));
+                                        if let Some(badge) = &msg.badge {
+                                            Frame::new()
+                                                .fill(Color32::from_rgb(217, 119, 6))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::symmetric(5, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(semibold(
+                                                        badge,
+                                                        tokens::text::MICRO,
+                                                        Color32::WHITE,
+                                                    ));
+                                                });
+                                        }
+                                        let show_text = !msg.text.is_empty()
+                                            && msg
+                                                .badge
+                                                .as_deref()
+                                                .map(|b| msg.text != b && msg.text != format!("sent {b}"))
+                                                .unwrap_or(true);
+                                        if show_text {
+                                            ui.label(
+                                                RichText::new(&msg.text)
+                                                    .size(tokens::text::BODY)
+                                                    .color(palette.text_primary),
+                                            );
+                                        }
+                                    });
+                                });
+                        }
+                    }
                 }
             });
     }
@@ -1268,6 +1423,53 @@ pub fn draw_display_drawer(
                     }
                 });
 
+                // PC Mic independent gain, mute & noise gate (active for both MP4 recording & Live Stream)
+                if settings.record_mic_mode != RecordMicMode::PhoneOnly {
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut settings.mic_muted, t.mic_mute);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(semibold(
+                                format!("{:.0}%", settings.mic_volume * 100.0),
+                                tokens::text::CAPTION,
+                                palette.text_secondary,
+                            ));
+                        });
+                    });
+                    tactile_pill_slider(
+                        ui,
+                        &mut settings.mic_volume,
+                        0.0..=2.0,
+                        !settings.mic_muted,
+                        palette,
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.mic_noise_gate)
+                                .size(tokens::text::CAPTION)
+                                .color(palette.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let gate_lbl = match crate::state::mic_gate_threshold_db(settings.mic_noise_gate) {
+                                None => "Off".to_string(),
+                                Some(db) => format!("{db:.0} dB"),
+                            };
+                            ui.label(semibold(
+                                gate_lbl,
+                                tokens::text::CAPTION,
+                                palette.text_secondary,
+                            ));
+                        });
+                    });
+                    tactile_pill_slider(
+                        ui,
+                        &mut settings.mic_noise_gate,
+                        0.0..=0.20,
+                        !settings.mic_muted,
+                        palette,
+                    );
+                }
+
                 // Recording Quality Preset (Balanced / High / Ultra)
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1936,6 +2138,53 @@ pub fn draw_display_drawer(
                                                 palette.text_secondary
                                             }),
                                         );
+                                        if !acc.can_go_live {
+                                            ui.horizontal(|ui| {
+                                                let gap = tokens::space::XS;
+                                                let status_w = 70.0;
+                                                let apply_w = (ui.available_width() - status_w - gap).max(96.0);
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(semibold(
+                                                            t.ls_apply_tiktok,
+                                                            tokens::text::CAPTION,
+                                                            Color32::WHITE,
+                                                        ))
+                                                        .min_size(Vec2::new(apply_w, 24.0))
+                                                        .fill(palette.accent)
+                                                        .stroke(Stroke::new(1.0, palette.accent))
+                                                        .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    actions.open_live_chat = Some(
+                                                        "https://www.tiktok.com/falcon/live_g/live_access_pc_apply/intro/index.html?id=GL6399433079641606942&lang=en-US"
+                                                            .to_string(),
+                                                    );
+                                                }
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(semibold(
+                                                            t.ls_check_status,
+                                                            tokens::text::CAPTION,
+                                                            palette.text_primary,
+                                                        ))
+                                                        .min_size(Vec2::new(status_w, 24.0))
+                                                        .fill(palette.control_bg)
+                                                        .stroke(Stroke::new(1.0, palette.border))
+                                                        .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    actions.open_live_chat = Some(
+                                                        "https://www.tiktok.com/falcon/live_g/live_access_pc_apply/result/index.html?id=GL6399433079641606942"
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            });
+                                        }
                                     }
                                     if !live_ui.tt_slabs_status.is_empty() {
                                         ui.label(
@@ -2123,6 +2372,10 @@ pub fn draw_display_drawer(
                         }
                     });
 
+                    // Optional Auto-Start Live Chat (RAM Opsi 1: off saves ~70-250 MB RAM while live)
+                    ui.checkbox(&mut settings.auto_live_chat, t.ls_auto_live_chat)
+                        .on_hover_text(t.ls_auto_live_chat_tip);
+
                     // Status indicator
                     let (status_text, status_color) = match &live_ui.status {
                         StreamStatus::Offline => ("Offline".to_string(), palette.text_muted),
@@ -2163,6 +2416,65 @@ pub fn draw_display_drawer(
                                 .color(status_color),
                         );
                     });
+
+                    // Real-time Live Stream Health telemetry & per-platform indicator dots
+                    if is_live {
+                        let h = &live_ui.health;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let br_lbl = if h.bitrate_kbps > 0 {
+                                format!("{} kbps", h.bitrate_kbps)
+                            } else {
+                                "-- kbps".to_string()
+                            };
+                            let fps_lbl = if h.fps > 0.1 {
+                                format!("{:.1} fps", h.fps)
+                            } else {
+                                "-- fps".to_string()
+                            };
+                            ui.label(
+                                RichText::new(format!("{br_lbl} • {fps_lbl}"))
+                                    .size(tokens::text::CAPTION)
+                                    .color(palette.text_secondary),
+                            );
+                            let drop_col = if h.dropped_frames > 0 {
+                                palette.warning
+                            } else {
+                                palette.text_muted
+                            };
+                            ui.label(
+                                RichText::new(format!("drop {}", h.dropped_frames))
+                                    .size(tokens::text::CAPTION)
+                                    .color(drop_col),
+                            );
+                        });
+                        if !h.targets.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for (plat, t_state) in &h.targets {
+                                    let dot_c = match t_state {
+                                        TargetHealth::Healthy => palette.success,
+                                        TargetHealth::Slow => palette.warning,
+                                        TargetHealth::Failed => palette.danger,
+                                        TargetHealth::Connecting => palette.accent,
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            Vec2::new(7.0, 12.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dr.center(), 3.2, dot_c);
+                                        ui.label(semibold(
+                                            plat.short_label(),
+                                            tokens::text::CAPTION,
+                                            palette.text_primary,
+                                        ));
+                                    });
+                                }
+                            });
+                        }
+                    }
                     if let Some(warn_msg) = &live_ui.active_warning {
                         ui.label(
                             RichText::new(warn_msg)

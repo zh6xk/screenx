@@ -1424,6 +1424,7 @@ mod win32_stage {
                                         hwnd,
                                         cfg.w as u32,
                                         cfg.h as u32,
+                                        cfg.vsync_mode == VSyncMode::NativeSmooth,
                                     )
                                     .map(ActiveBackend::D3d11)
                                     .or_else(|e| {
@@ -1459,6 +1460,7 @@ mod win32_stage {
                                         hwnd,
                                         cfg.w as u32,
                                         cfg.h as u32,
+                                        cfg.vsync_mode == VSyncMode::NativeSmooth,
                                     )
                                     .map(ActiveBackend::D3d11)
                                 })
@@ -1476,6 +1478,7 @@ mod win32_stage {
                                             hwnd,
                                             cfg.w as u32,
                                             cfg.h as u32,
+                                            cfg.vsync_mode == VSyncMode::NativeSmooth,
                                         )
                                         .map(ActiveBackend::D3d11)
                                     })
@@ -1790,7 +1793,12 @@ pub mod d3d11_backend {
     }
 
     impl D3d11Renderer {
-        pub fn new(hwnd: isize, w: u32, h: u32) -> Result<Self> {
+        pub fn new(
+            hwnd: isize,
+            w: u32,
+            h: u32,
+            prefer_triple_buffer: bool,
+        ) -> Result<Self> {
             let bw = w.max(1);
             let bh = h.max(1);
             unsafe {
@@ -1863,17 +1871,20 @@ pub mod d3d11_backend {
                 } else {
                     0
                 };
-                // Triple-Buffered Flip Discard (`BufferCount = 3`, fallback `2`) with `SetMaximumFrameLatency(1)`:
-                // eliminates flip contention on 144 Hz Intel UHD panels while keeping max queued latency bounded.
-                let try_configs = [
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait | f_tear),
-                    (DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait),
+                // Use 2 backbuffers in LowLatency/Off (~8-12 MB less Intel UMA VRAM/RAM) and
+                // 3 backbuffers (fallback 2) in NativeSmooth to avoid 144 Hz flip contention.
+                let mut try_configs = Vec::with_capacity(7);
+                if prefer_triple_buffer {
+                    try_configs.push((DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait | f_tear));
+                    try_configs.push((DXGI_SWAP_EFFECT_FLIP_DISCARD, 3u32, f_wait));
+                }
+                try_configs.extend_from_slice(&[
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait | f_tear),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, f_wait),
                     (DXGI_SWAP_EFFECT_FLIP_DISCARD, 2u32, 0u32),
                     (DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, 2u32, 0u32),
-                ];
+                ]);
 
                 let mut swap_chain_opt: Option<(IDXGISwapChain1, u32, u32)> = None;
                 let mut last_err = String::new();
@@ -4640,7 +4651,8 @@ mod tests {
         // 0. Direct3D 11 (DXGI Flip Model + Waitable SwapChain + HLSL 5.0 5-Tap Catmull-Rom Bicubic)
         let hwnd_d3d11 = win32_stage::create_offscreen_test_hwnd(320, 180).unwrap();
         {
-            let mut d3d11 = d3d11_backend::D3d11Renderer::new(hwnd_d3d11, 320, 180).unwrap();
+            let mut d3d11 =
+                d3d11_backend::D3d11Renderer::new(hwnd_d3d11, 320, 180, true).unwrap();
             let mut cfg11 = StageConfig {
                 visible: true,
                 x: 0,
@@ -5034,7 +5046,7 @@ mod tests {
         };
 
         let hwnd11 = win32_stage::create_offscreen_test_hwnd(64, 64).unwrap();
-        let mut d3d11 = d3d11_backend::D3d11Renderer::new(hwnd11, 64, 64).unwrap();
+        let mut d3d11 = d3d11_backend::D3d11Renderer::new(hwnd11, 64, 64, false).unwrap();
         assert!(d3d11.render_yuv_arc(Arc::clone(&empty_yuv), &cfg).is_err());
         assert!(d3d11.render_yuv_arc(Arc::clone(&truncated_yuv), &cfg).is_err());
         drop(d3d11);

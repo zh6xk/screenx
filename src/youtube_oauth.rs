@@ -748,6 +748,49 @@ struct InnerTubeChatBatch {
     next: Option<(String, u64)>,
 }
 
+fn extract_youtube_viewers_from_html(html: &str) -> Option<u64> {
+    for needle in [r#""concurrentViewers":""#, r#""concurrentViewers":"#] {
+        if let Some(pos) = html.find(needle) {
+            let rest = &html[pos + needle.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn extract_viewers_from_updated_metadata(json: &Value) -> Option<u64> {
+    let actions = json.get("actions")?.as_array()?;
+    for act in actions {
+        let vc = act
+            .get("updateViewershipAction")
+            .and_then(|a| a.get("viewCount"))
+            .and_then(|v| v.get("videoViewCountRenderer"));
+        if let Some(r) = vc {
+            if let Some(raw) = r.get("originalViewCount").and_then(|v| v.as_str()) {
+                let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+            if let Some(runs) = r
+                .get("viewCount")
+                .and_then(|v| v.get("runs"))
+                .and_then(|v| v.as_array())
+            {
+                let txt = youtube_text_from_runs(runs);
+                let digits: String = txt.chars().filter(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_innertube_chat_response(
     json: &Value,
     seen_ids: &mut std::collections::HashSet<String>,
@@ -761,13 +804,49 @@ fn parse_innertube_chat_response(
     if let Some(actions) = lc.get("actions").and_then(|v| v.as_array()) {
         let show_backlog = !is_first_page || actions.len() <= 20;
         for act in actions {
-            let Some(item) = act
-                .get("addChatItemAction")
-                .and_then(|a| a.get("item"))
-                .and_then(|i| i.get("liveChatTextMessageRenderer"))
-            else {
+            let Some(item_wrap) = act.get("addChatItemAction").and_then(|a| a.get("item")) else {
                 continue;
             };
+            let (kind, item, default_text, badge) =
+                if let Some(r) = item_wrap.get("liveChatTextMessageRenderer") {
+                    (crate::streamer::ChatEventKind::Chat, r, "", None)
+                } else if let Some(r) = item_wrap.get("liveChatPaidMessageRenderer") {
+                    let amt = r
+                        .get("purchaseAmountText")
+                        .and_then(|v| v.get("simpleText"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    (
+                        crate::streamer::ChatEventKind::Gift,
+                        r,
+                        "Super Chat",
+                        amt.or_else(|| Some("Super Chat".to_string())),
+                    )
+                } else if let Some(r) = item_wrap.get("liveChatPaidStickerRenderer") {
+                    let amt = r
+                        .get("purchaseAmountText")
+                        .and_then(|v| v.get("simpleText"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    (
+                        crate::streamer::ChatEventKind::Gift,
+                        r,
+                        "Super Sticker",
+                        amt.or_else(|| Some("Super Sticker".to_string())),
+                    )
+                } else if let Some(r) = item_wrap.get("liveChatMembershipItemRenderer") {
+                    (
+                        crate::streamer::ChatEventKind::Member,
+                        r,
+                        "joined membership",
+                        Some("Member".to_string()),
+                    )
+                } else {
+                    continue;
+                };
+
             let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
             if !id.is_empty() && !seen_ids.insert(id.to_string()) {
                 continue;
@@ -781,15 +860,37 @@ fn parse_innertube_chat_response(
             if !show_backlog {
                 continue;
             }
+
             let runs = item
                 .get("message")
                 .and_then(|m| m.get("runs"))
                 .and_then(|v| v.as_array())
                 .map(|a| a.as_slice())
                 .unwrap_or(&[]);
-            let text = youtube_text_from_runs(runs);
+            let mut text = youtube_text_from_runs(runs);
+            if text.is_empty() && kind == crate::streamer::ChatEventKind::Member {
+                let sub_runs = item
+                    .get("headerSubtext")
+                    .and_then(|m| m.get("runs"))
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]);
+                text = youtube_text_from_runs(sub_runs);
+                if text.is_empty() {
+                    text = item
+                        .get("headerSubtext")
+                        .and_then(|m| m.get("simpleText"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                }
+            }
             if text.is_empty() {
-                continue;
+                if kind == crate::streamer::ChatEventKind::Chat {
+                    continue;
+                }
+                text = default_text.to_string();
             }
             let author_raw = item
                 .get("authorName")
@@ -798,8 +899,10 @@ fn parse_innertube_chat_response(
                 .unwrap_or("YouTube");
             msgs.push(crate::streamer::ChatMessage {
                 platform: crate::streamer::StreamPlatform::YouTube,
+                kind,
                 author: crate::streamer::format_handle(author_raw),
                 text: text.chars().take(280).collect(),
+                badge,
             });
         }
     }
@@ -939,9 +1042,15 @@ pub fn spawn_live_chat_poller(
                 continue;
             }
 
+            let vid_opt = extract_youtube_video_id_from_html(&html);
+            if let Some(v) = extract_youtube_viewers_from_html(&html) {
+                buffer
+                    .lock()
+                    .set_viewers(crate::streamer::StreamPlatform::YouTube, v);
+            }
             let (mut api_key, mut continuation) = extract_innertube_chat_params(&html);
             if continuation.is_none()
-                && let Some(vid) = extract_youtube_video_id_from_html(&html)
+                && let Some(ref vid) = vid_opt
                 && let Ok((cst, cbody)) = winhttp_request_with_opts(
                     "GET",
                     "www.youtube.com",
@@ -971,9 +1080,36 @@ pub fn spawn_live_chat_poller(
 
             *status_out.lock() = "YT: Terhubung".to_string();
             let mut is_first_page = true;
+            let mut last_viewer_poll = std::time::Instant::now() - Duration::from_secs(15);
             let api_path = format!("/youtubei/v1/live_chat/get_live_chat?key={}", url_encode(&key));
+            let meta_path = format!("/youtubei/v1/updated_metadata?key={}", url_encode(&key));
 
             while !stop_flag.load(Ordering::Relaxed) {
+                if let Some(ref vid) = vid_opt
+                    && last_viewer_poll.elapsed() >= Duration::from_secs(15)
+                {
+                    last_viewer_poll = std::time::Instant::now();
+                    let meta_payload = format!(
+                        r#"{{"context":{{"client":{{"clientName":"WEB","clientVersion":"2.20250101.00.00"}}}},"videoId":{}}}"#,
+                        json_escape(vid),
+                    );
+                    if let Ok((mst, mbody)) = winhttp_request_with_opts(
+                        "POST",
+                        "www.youtube.com",
+                        &meta_path,
+                        WEB_USER_AGENT,
+                        web_post_hdrs,
+                        Some(meta_payload.as_bytes()),
+                        64 * 1024,
+                    ) && (200..300).contains(&mst)
+                        && let Ok(mjson) = serde_json::from_slice::<Value>(&mbody)
+                        && let Some(cnt) = extract_viewers_from_updated_metadata(&mjson)
+                    {
+                        buffer
+                            .lock()
+                            .set_viewers(crate::streamer::StreamPlatform::YouTube, cnt);
+                    }
+                }
                 let payload = format!(
                     r#"{{"context":{{"client":{{"clientName":"WEB","clientVersion":"2.20250101.00.00"}}}},"continuation":{}}}"#,
                     json_escape(&cont),
@@ -1308,7 +1444,7 @@ mod tests {
 
     #[test]
     fn test_innertube_extract_and_parse_chat() {
-        let html = r#"{"INNERTUBE_API_KEY":"AIzaTestKey123","liveChatRenderer":{"continuations":[{"reloadContinuationData":{"continuation":"CONT_INIT_1"}}]},"videoId":"dQw4w9WgXcQ"}"#;
+        let html = r#"{"INNERTUBE_API_KEY":"AIzaTestKey123","liveChatRenderer":{"continuations":[{"reloadContinuationData":{"continuation":"CONT_INIT_1"}}]},"videoId":"dQw4w9WgXcQ","concurrentViewers":"428"}"#;
         let (key, cont) = extract_innertube_chat_params(html);
         assert_eq!(key.as_deref(), Some("AIzaTestKey123"));
         assert_eq!(cont.as_deref(), Some("CONT_INIT_1"));
@@ -1316,6 +1452,7 @@ mod tests {
             extract_youtube_video_id_from_html(html).as_deref(),
             Some("dQw4w9WgXcQ")
         );
+        assert_eq!(extract_youtube_viewers_from_html(html), Some(428));
 
         let resp: Value = serde_json::json!({
             "continuationContents": {
@@ -1336,6 +1473,29 @@ mod tests {
                                     }
                                 }
                             }
+                        },
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatPaidMessageRenderer": {
+                                        "id": "sc-1",
+                                        "authorName": {"simpleText": "Sultan"},
+                                        "purchaseAmountText": {"simpleText": "Rp 100.000"},
+                                        "message": {"runs": [{"text": "gas bang!"}]}
+                                    }
+                                }
+                            }
+                        },
+                        {
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatMembershipItemRenderer": {
+                                        "id": "mem-1",
+                                        "authorName": {"simpleText": "Dina"},
+                                        "headerSubtext": {"runs": [{"text": "Welcome to VIP!"}]}
+                                    }
+                                }
+                            }
                         }
                     ],
                     "continuations": [
@@ -1346,10 +1506,30 @@ mod tests {
         });
         let mut seen = HashSet::new();
         let batch = parse_innertube_chat_response(&resp, &mut seen, true).unwrap();
-        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages.len(), 3);
+        assert_eq!(batch.messages[0].kind, crate::streamer::ChatEventKind::Chat);
         assert_eq!(batch.messages[0].author, "Ibra");
         assert_eq!(batch.messages[0].text, "mantap :fire:");
+        assert_eq!(batch.messages[1].kind, crate::streamer::ChatEventKind::Gift);
+        assert_eq!(batch.messages[1].badge.as_deref(), Some("Rp 100.000"));
+        assert_eq!(batch.messages[1].text, "gas bang!");
+        assert_eq!(batch.messages[2].kind, crate::streamer::ChatEventKind::Member);
+        assert_eq!(batch.messages[2].badge.as_deref(), Some("Member"));
+        assert_eq!(batch.messages[2].text, "Welcome to VIP!");
         assert_eq!(batch.next, Some(("CONT_NEXT_2".to_string(), 2500)));
+
+        let meta_resp: Value = serde_json::json!({
+            "actions": [{
+                "updateViewershipAction": {
+                    "viewCount": {
+                        "videoViewCountRenderer": {
+                            "originalViewCount": "512"
+                        }
+                    }
+                }
+            }]
+        });
+        assert_eq!(extract_viewers_from_updated_metadata(&meta_resp), Some(512));
 
         // Duplicate ID is ignored on replay
         let batch2 = parse_innertube_chat_response(&resp, &mut seen, false).unwrap();

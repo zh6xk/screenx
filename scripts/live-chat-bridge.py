@@ -246,17 +246,30 @@ class TcpChatSender:
         self._lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
 
-    def send(self, platform: str, username: str, text: str) -> None:
-        text = (text or "").strip()
-        if not text:
-            return
-        payload = (
-            json.dumps(
-                {"platform": platform, "username": username or "user", "text": text},
-                ensure_ascii=False,
-            )
-            + "\n"
-        ).encode("utf-8")
+    def send(
+        self,
+        platform: str,
+        username: str = "",
+        text: str = "",
+        kind: str = "chat",
+        badge: str = "",
+        viewers: Optional[int] = None,
+    ) -> None:
+        if kind == "viewers" and viewers is not None:
+            obj = {"platform": platform, "kind": "viewers", "viewers": int(viewers)}
+        else:
+            text = (text or "").strip()
+            if kind == "chat" and not text:
+                return
+            obj = {
+                "platform": platform,
+                "kind": kind or "chat",
+                "username": username or "user",
+                "text": text,
+            }
+            if badge:
+                obj["badge"] = badge
+        payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
 
         last_err: Optional[OSError] = None
         with self._lock:
@@ -442,10 +455,49 @@ def run_youtube_worker(
             api_key = key_m.group(1)
             continuation = cont_m.group(1)
             api_url = f"https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={api_key}"
+            meta_url = f"https://www.youtube.com/youtubei/v1/updated_metadata?key={api_key}"
+            m_vc = re.search(r'"concurrentViewers"\s*:\s*"?(\d+)"?', html)
+            if m_vc:
+                sender.send("youtube", kind="viewers", viewers=int(m_vc.group(1)))
             set_status("YT", "YT: Terhubung")
             first_batch = True
+            last_viewer_poll = 0.0
 
             while not stop_event.is_set():
+                now_ts = time.monotonic()
+                if now_ts - last_viewer_poll >= 15.0:
+                    last_viewer_poll = now_ts
+                    try:
+                        m_resp = session.post(
+                            meta_url,
+                            json={
+                                "context": {
+                                    "client": {
+                                        "clientName": "WEB",
+                                        "clientVersion": "2.20250101.00.00",
+                                    }
+                                },
+                                "videoId": video_id,
+                            },
+                            timeout=8,
+                        )
+                        if m_resp.status_code == 200:
+                            for m_act in (m_resp.json().get("actions") or []):
+                                vr = (
+                                    (m_act.get("updateViewershipAction") or {})
+                                    .get("viewCount")
+                                    or {}
+                                ).get("videoViewCountRenderer") or {}
+                                raw_v = vr.get("originalViewCount") or youtube_text_from_runs(
+                                    (vr.get("viewCount") or {}).get("runs") or []
+                                )
+                                digits = re.sub(r"[^0-9]", "", str(raw_v or ""))
+                                if digits:
+                                    sender.send("youtube", kind="viewers", viewers=int(digits))
+                                    break
+                    except Exception:
+                        pass
+
                 body = {
                     "context": {
                         "client": {
@@ -468,9 +520,35 @@ def run_youtube_worker(
 
                 actions = lc.get("actions") or []
                 for act in actions:
-                    item = (
-                        (act.get("addChatItemAction") or {}).get("item") or {}
-                    ).get("liveChatTextMessageRenderer")
+                    wrap = (act.get("addChatItemAction") or {}).get("item") or {}
+                    kind = "chat"
+                    badge = ""
+                    default_text = ""
+                    item = wrap.get("liveChatTextMessageRenderer")
+                    if not item:
+                        item = wrap.get("liveChatPaidMessageRenderer")
+                        if item:
+                            kind = "gift"
+                            badge = (
+                                (item.get("purchaseAmountText") or {}).get("simpleText")
+                                or "Super Chat"
+                            )
+                            default_text = "Super Chat"
+                    if not item:
+                        item = wrap.get("liveChatPaidStickerRenderer")
+                        if item:
+                            kind = "gift"
+                            badge = (
+                                (item.get("purchaseAmountText") or {}).get("simpleText")
+                                or "Super Sticker"
+                            )
+                            default_text = "Super Sticker"
+                    if not item:
+                        item = wrap.get("liveChatMembershipItemRenderer")
+                        if item:
+                            kind = "member"
+                            badge = "Member"
+                            default_text = "joined membership"
                     if not item:
                         continue
                     msg_id = item.get("id") or ""
@@ -489,8 +567,16 @@ def run_youtube_worker(
                     text = youtube_text_from_runs(
                         (item.get("message") or {}).get("runs") or []
                     )
-                    if text:
-                        sender.send("youtube", author, text)
+                    if not text and kind == "member":
+                        sub = item.get("headerSubtext") or {}
+                        text = (
+                            youtube_text_from_runs(sub.get("runs") or [])
+                            or (sub.get("simpleText") or "").strip()
+                        )
+                    if not text:
+                        text = default_text
+                    if text or kind != "chat":
+                        sender.send("youtube", author, text, kind=kind, badge=badge)
                 first_batch = False
 
                 next_cont = None
@@ -521,10 +607,14 @@ async def run_tiktok_async(
 ) -> None:
     try:
         from TikTokLive import TikTokLiveClient
+        from TikTokLive import events as tt_events
         from TikTokLive.events import CommentEvent, ConnectEvent, DisconnectEvent
     except ImportError:
         set_status("TT", "TT: Modul TikTokLive belum terpasang")
         return
+    JoinEvent = getattr(tt_events, "JoinEvent", None)
+    GiftEvent = getattr(tt_events, "GiftEvent", None)
+    RoomUserSeqEvent = getattr(tt_events, "RoomUserSeqEvent", None)
 
     # Optional EulerStream API key (from env or %LOCALAPPDATA%\ScreenX\eulerstream_api_key.txt)
     sign_api_key = os.environ.get("SIGN_API_KEY", "").strip()
@@ -622,6 +712,71 @@ async def run_tiktok_async(
                 comment = getattr(event, "content", None) or getattr(event, "comment", "") or ""
                 if comment.strip():
                     sender.send("tiktok", handle, comment)
+
+            if JoinEvent is not None:
+                @client.on(JoinEvent)
+                async def _on_join(event) -> None:
+                    common = getattr(event, "common", None)
+                    msg_id = str(getattr(common, "msg_id", "") or "")
+                    if msg_id:
+                        if msg_id in seen_ids:
+                            return
+                        seen_ids.add(msg_id)
+                        if len(seen_ids) > 2000:
+                            seen_ids.clear()
+                            seen_ids.add(msg_id)
+                    user = getattr(event, "user", None)
+                    handle = (
+                        getattr(user, "nickname", None)
+                        or getattr(user, "unique_id", None)
+                        or "user"
+                    )
+                    sender.send("tiktok", handle, "joined", kind="join")
+
+            if GiftEvent is not None:
+                @client.on(GiftEvent)
+                async def _on_gift(event) -> None:
+                    if getattr(event, "streaking", False):
+                        return
+                    user = getattr(event, "user", None)
+                    handle = (
+                        getattr(user, "nickname", None)
+                        or getattr(user, "unique_id", None)
+                        or "user"
+                    )
+                    gift = getattr(event, "gift", None)
+                    g_name = (
+                        getattr(gift, "name", None)
+                        or getattr(getattr(gift, "info", None), "name", None)
+                        or "Gift"
+                    )
+                    count = (
+                        getattr(event, "repeat_count", None)
+                        or getattr(gift, "count", None)
+                        or 1
+                    )
+                    try:
+                        count = max(1, int(count))
+                    except Exception:
+                        count = 1
+                    badge = f"{g_name} ×{count}" if count > 1 else str(g_name)
+                    sender.send("tiktok", handle, f"sent {badge}", kind="gift", badge=badge)
+
+            if RoomUserSeqEvent is not None:
+                @client.on(RoomUserSeqEvent)
+                async def _on_viewers(event) -> None:
+                    cnt = (
+                        getattr(event, "m_total", None)
+                        if getattr(event, "m_total", None) is not None
+                        else getattr(event, "viewer_count", None)
+                    )
+                    if cnt is None:
+                        cnt = getattr(event, "total", None)
+                    if cnt is not None:
+                        try:
+                            sender.send("tiktok", kind="viewers", viewers=max(0, int(cnt)))
+                        except Exception:
+                            pass
 
             @client.on(DisconnectEvent)
             async def _on_disconnect(_event: DisconnectEvent) -> None:
@@ -885,22 +1040,73 @@ def run_tiktok_browser_capture(
         try:
             for msg in getattr(result, "messages", []) or []:
                 method = getattr(msg, "method", "") or getattr(msg, "type", "")
-                if method != "WebcastChatMessage":
-                    continue
                 payload = getattr(msg, "payload", b"")
                 if not payload:
                     continue
-                chat = WebcastChatMessage().parse(payload)
-                user = getattr(chat, "user", None)
-                author = (
-                    getattr(user, "nickname", None)
-                    or getattr(user, "unique_id", None)
-                    or "user"
-                )
-                text = getattr(chat, "content", "") or ""
-                common = getattr(chat, "common", None)
-                msg_id = str(getattr(common, "msg_id", "") or "")
-                _on_chat(author, text, msg_id, "ws")
+                if method == "WebcastChatMessage":
+                    chat = WebcastChatMessage().parse(payload)
+                    user = getattr(chat, "user", None)
+                    author = (
+                        getattr(user, "nickname", None)
+                        or getattr(user, "unique_id", None)
+                        or "user"
+                    )
+                    text = getattr(chat, "content", "") or ""
+                    common = getattr(chat, "common", None)
+                    msg_id = str(getattr(common, "msg_id", "") or "")
+                    _on_chat(author, text, msg_id, "ws")
+                elif method == "WebcastMemberMessage" and WebcastMemberMessage is not None:
+                    mem = WebcastMemberMessage().parse(payload)
+                    common = getattr(mem, "common", None)
+                    msg_id = str(getattr(common, "msg_id", "") or "")
+                    if msg_id and msg_id in seen_ids:
+                        continue
+                    if msg_id:
+                        seen_ids.add(msg_id)
+                    user = getattr(mem, "user", None)
+                    author = (
+                        getattr(user, "nickname", None)
+                        or getattr(user, "unique_id", None)
+                        or "user"
+                    )
+                    sender.send("tiktok", author, "joined", kind="join")
+                elif method == "WebcastGiftMessage" and WebcastGiftMessage is not None:
+                    gm = WebcastGiftMessage().parse(payload)
+                    gift_obj = getattr(gm, "gift", None)
+                    g_type = getattr(gift_obj, "type", 0)
+                    rep_end = getattr(gm, "repeat_end", 1)
+                    if g_type == 1 and rep_end == 0:
+                        continue
+                    common = getattr(gm, "common", None)
+                    msg_id = str(getattr(common, "msg_id", "") or "")
+                    if msg_id and msg_id in seen_ids:
+                        continue
+                    if msg_id:
+                        seen_ids.add(msg_id)
+                    user = getattr(gm, "user", None)
+                    author = (
+                        getattr(user, "nickname", None)
+                        or getattr(user, "unique_id", None)
+                        or "user"
+                    )
+                    g_name = getattr(gift_obj, "name", None) or "Gift"
+                    count = getattr(gm, "repeat_count", None) or getattr(gm, "combo_count", None) or 1
+                    try:
+                        count = max(1, int(count))
+                    except Exception:
+                        count = 1
+                    badge = f"{g_name} ×{count}" if count > 1 else str(g_name)
+                    sender.send("tiktok", author, f"sent {badge}", kind="gift", badge=badge)
+                elif method == "WebcastRoomUserSeqMessage" and WebcastRoomUserSeqMessage is not None:
+                    ru = WebcastRoomUserSeqMessage().parse(payload)
+                    total = getattr(ru, "total", None)
+                    if total is None:
+                        total = getattr(ru, "m_total", None)
+                    if total is not None:
+                        try:
+                            sender.send("tiktok", kind="viewers", viewers=max(0, int(total)))
+                        except Exception:
+                            pass
         except Exception as exc:
             log_status(f"TT: decode warn ({type(exc).__name__})")
 
@@ -961,11 +1167,15 @@ def run_tiktok_browser_capture(
             pass
 
     try:
+        from TikTokLive import proto as tt_proto
         from TikTokLive.proto import (
             ProtoMessageFetchResult,
             WebcastChatMessage,
             WebcastPushFrame,
         )
+        WebcastMemberMessage = getattr(tt_proto, "WebcastMemberMessage", None)
+        WebcastGiftMessage = getattr(tt_proto, "WebcastGiftMessage", None)
+        WebcastRoomUserSeqMessage = getattr(tt_proto, "WebcastRoomUserSeqMessage", None)
     except Exception:
         return False
 

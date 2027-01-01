@@ -1,6 +1,6 @@
 [package]
 name = "screenx"
-version = "0.0.28"
+version = "0.0.29"
 edition = "2024"
 description = "Fast, ultra-lightweight native Rust iOS, iPadOS & Android (AOA 2.0) wired USB screen mirroring for Windows 10 & 11"
 license = "MIT"

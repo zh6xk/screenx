@@ -5,54 +5,54 @@ use std::sync::Arc;
 
 use egui::{
     Align, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Layout,
-    Margin, Mesh, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui,
-    Vec2, Visuals,
+    Margin, Pos2, Rect, Response, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, Vec2,
+    Visuals,
 };
 
 use crate::state::{DisplaySettings, GlassStyle};
 
-/// Layer 1: Primitive Design Tokens (4/8px spatial rhythm, squircle radii, desktop typography).
+/// Layer 1: Primitive Design Tokens (strict 4px grid, nested radii, integer type scale).
 pub mod tokens {
     pub mod space {
         pub const XS: f32 = 4.0;
         pub const SM: f32 = 8.0;
         pub const MD: f32 = 12.0;
         pub const LG: f32 = 16.0;
-        pub const XL: f32 = 22.0;
+        pub const XL: f32 = 24.0;
     }
 
     pub mod radius {
+        pub const XS: u8 = 4;
         pub const SM: u8 = 6;
         pub const MD: u8 = 8;
         pub const LG: u8 = 10;
         pub const CARD: u8 = 12;
         pub const HERO: u8 = 16;
-        pub const PILL: u8 = 18;
     }
 
     pub mod text {
-        pub const MICRO: f32 = 10.5;
-        pub const CAPTION: f32 = 11.5;
-        pub const BODY: f32 = 12.5;
+        pub const MICRO: f32 = 11.0;
+        pub const CAPTION: f32 = 12.0;
+        pub const BODY: f32 = 13.0;
         pub const LABEL: f32 = 13.0;
         pub const SECTION: f32 = 14.0;
-        pub const TITLE: f32 = 15.5;
-        pub const HEADING: f32 = 17.5;
+        pub const TITLE: f32 = 16.0;
+        pub const HEADING: f32 = 18.0;
         pub const KPI: f32 = 22.0;
     }
 
     pub mod layout {
-        pub const SIDEBAR_W: f32 = 238.0;
-        pub const SIDEBAR_RAIL_W: f32 = 74.0;
-        pub const TOPBAR_H: f32 = 38.0;
+        pub const SIDEBAR_W: f32 = 240.0;
+        pub const SIDEBAR_RAIL_W: f32 = 72.0;
+        pub const TOPBAR_H: f32 = 40.0;
         pub const INSPECTOR_W: f32 = 312.0;
         pub const DOCK_H: f32 = 44.0;
-        pub const DOCK_CLEARANCE: f32 = 66.0;
+        pub const DOCK_CLEARANCE: f32 = 64.0;
     }
 }
 
-/// Installs native Windows geometric UI fonts (Segoe UI Regular + Semibold) with zero bundled font bloat.
-/// Reuses the single loaded Regular font for Monospace fallback so no extra font atlas is allocated in RAM.
+/// Installs native Windows UI fonts (Segoe UI Regular + Semibold) plus a real monospace font
+/// (Cascadia Mono / Consolas) for tabular technical telemetry, timers, and keycaps.
 pub fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
@@ -82,24 +82,34 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         semibold_chain.push("segoe_semibold".to_owned());
     }
 
+    let mono_bytes = ["CascadiaMono.ttf", "consola.ttf", "lucon.ttf"]
+        .into_iter()
+        .find_map(|name| std::fs::read(fonts_dir.join(name)).ok());
+
+    let mut mono_chain = Vec::with_capacity(2);
+    if let Some(bytes) = mono_bytes {
+        fonts.font_data.insert(
+            "sys_mono".to_owned(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        mono_chain.push("sys_mono".to_owned());
+    }
+
     if fonts.font_data.contains_key("segoe_regular") {
         fonts.families.insert(
             FontFamily::Proportional,
             vec!["segoe_regular".to_owned()],
         );
-        fonts
-            .families
-            .insert(FontFamily::Monospace, vec!["segoe_regular".to_owned()]);
+        mono_chain.push("segoe_regular".to_owned());
         semibold_chain.push("segoe_regular".to_owned());
     } else if !semibold_chain.is_empty() {
         fonts
             .families
             .insert(FontFamily::Proportional, semibold_chain.clone());
-        fonts
-            .families
-            .insert(FontFamily::Monospace, semibold_chain.clone());
+        mono_chain.extend(semibold_chain.iter().cloned());
     }
 
+    fonts.families.insert(FontFamily::Monospace, mono_chain);
     fonts
         .families
         .insert(FontFamily::Name("semibold".into()), semibold_chain);
@@ -117,70 +127,67 @@ pub fn semibold(text: impl Into<String>, size: f32, color: Color32) -> RichText 
         .color(color)
 }
 
-/// Layer 2: Semantic Ceramic & Frosted Bento Palette (Light default + Dark counterpart).
+pub fn mono(text: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, FontFamily::Monospace))
+        .color(color)
+}
+
+/// Signature 6px studio tally indicator dot.
+pub fn paint_tally_dot(ui: &mut Ui, color: Color32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(8.0, 12.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.0, color);
+    resp
+}
+
+/// Layer 2: Neutral Graphite Studio Palette (Dark) & Zinc Paper Palette (Light).
+/// Surfaces and borders stay strictly neutral so mirrored device video carries the color.
 #[derive(Clone, Copy)]
 pub struct MacPalette {
     pub dark_mode: bool,
 
-    // Layered surfaces
+    // Layered neutral surfaces
     pub window_bg: Color32,
-    pub sidebar_bg: Color32,
-    pub sidebar_border: Color32,
+    pub stage_bg: Color32,
     pub topbar_bg: Color32,
     pub surface_bg: Color32,
     pub card_bg: Color32,
     pub subcard_bg: Color32,
     pub control_bg: Color32,
     pub control_hover: Color32,
-    pub pill_bg: Color32,
 
-    // Soft pastel & hero gradient tokens
-    pub hero_grad_start: Color32,
-    pub hero_grad_end: Color32,
-    pub hero_wave_a: Color32,
-    pub hero_wave_b: Color32,
-    pub pastel_mint_top: Color32,
-    pub pastel_mint_bottom: Color32,
-    pub pastel_lavender_tl: Color32,
-    pub pastel_lavender_br: Color32,
-
-    // High-contrast tactile obsidian ink pills & sliders
+    // High-contrast primary action (off-white on dark, obsidian on light)
     pub ink_bg: Color32,
     pub ink_fg: Color32,
 
-    // Hairlines & shadows
+    // Neutral hairlines & subtle light-mode shadow
     pub border: Color32,
     pub border_strong: Color32,
     pub shadow_color: Color32,
 
-    // Typography
+    // Three text roles
     pub text_primary: Color32,
     pub text_secondary: Color32,
     pub text_muted: Color32,
 
-    // Royal Blue, Indigo, Mint-Teal & Coral accents
+    // Single restrained signal-blue accent (>= 4.5:1 contrast for both fills and ink)
     pub accent: Color32,
+    pub accent_text: Color32,
     pub accent_soft: Color32,
-    pub accent_indigo: Color32,
-    pub accent_indigo_soft: Color32,
-    pub accent_teal: Color32,
     pub focus_ring: Color32,
-    pub badge_coral: Color32,
-    pub amber_highlight: Color32,
 
-    // Semantic status tokens
+    // Semantic studio tally colors (text/dot tone, high-contrast button fill, soft tint)
     pub success: Color32,
+    pub success_bg: Color32,
     pub success_soft: Color32,
     pub warning: Color32,
+    pub warning_bg: Color32,
     pub warning_soft: Color32,
     pub danger: Color32,
+    pub danger_bg: Color32,
     pub danger_soft: Color32,
 
-    // Stage / overlay tokens
-    pub bezel_fill: Color32,
-    pub bezel_stroke: Color32,
-    pub hud_bg: Color32,
-    pub hud_fg: Color32,
+    // Overlay / toast tokens
     pub toast_bg: Color32,
     pub toast_fg: Color32,
     pub ocr_fill: Color32,
@@ -188,37 +195,35 @@ pub struct MacPalette {
 }
 
 impl MacPalette {
+    /// Fixed dark Graphite palette for the active video stage & streaming control bar.
+    pub fn dark_studio() -> Self {
+        Self::build(true, 1.0)
+    }
+
     pub fn from_settings(s: &DisplaySettings) -> Self {
         let alpha_scale = match s.glass_style {
             GlassStyle::Solid => 1.0,
             GlassStyle::FrostedAcrylic => s.glass_opacity.clamp(0.35, 0.98),
             GlassStyle::FrostedMica => (s.glass_opacity * 0.92).clamp(0.32, 0.96),
         };
+        Self::build(s.dark_mode, alpha_scale)
+    }
+
+    fn build(dark_mode: bool, alpha_scale: f32) -> Self {
         let a = |base: u8| -> u8 { ((base as f32) * alpha_scale).clamp(48.0, 255.0) as u8 };
 
-        if s.dark_mode {
+        if dark_mode {
             // Fresh Midnight Sapphire & Vivid Azure Blue Dark Palette
             Self {
                 dark_mode: true,
                 window_bg: Color32::from_rgba_unmultiplied(10, 16, 28, a(255)),
-                sidebar_bg: Color32::from_rgba_unmultiplied(12, 20, 35, a(255)),
-                sidebar_border: Color32::from_rgba_unmultiplied(147, 197, 253, 24),
+                stage_bg: Color32::from_rgb(7, 11, 20),
                 topbar_bg: Color32::from_rgba_unmultiplied(11, 18, 32, a(255)),
                 surface_bg: Color32::from_rgba_unmultiplied(13, 21, 37, a(255)),
-                card_bg: Color32::from_rgba_unmultiplied(19, 30, 52, 255),
-                subcard_bg: Color32::from_rgba_unmultiplied(24, 38, 65, 255),
-                control_bg: Color32::from_rgba_unmultiplied(28, 44, 75, 255),
-                control_hover: Color32::from_rgba_unmultiplied(39, 60, 100, 255),
-                pill_bg: Color32::from_rgba_unmultiplied(26, 41, 70, 255),
-
-                hero_grad_start: Color32::from_rgb(16, 38, 74),
-                hero_grad_end: Color32::from_rgb(20, 54, 102),
-                hero_wave_a: Color32::from_rgba_unmultiplied(56, 189, 248, 38),
-                hero_wave_b: Color32::from_rgba_unmultiplied(37, 140, 255, 34),
-                pastel_mint_top: Color32::from_rgb(16, 52, 74),
-                pastel_mint_bottom: Color32::from_rgb(19, 32, 54),
-                pastel_lavender_tl: Color32::from_rgb(18, 48, 82),
-                pastel_lavender_br: Color32::from_rgb(26, 42, 86),
+                card_bg: Color32::from_rgb(19, 30, 52),
+                subcard_bg: Color32::from_rgb(24, 38, 65),
+                control_bg: Color32::from_rgb(28, 44, 75),
+                control_hover: Color32::from_rgb(39, 60, 100),
 
                 ink_bg: Color32::from_rgb(239, 246, 255),
                 ink_fg: Color32::from_rgb(12, 27, 51),
@@ -232,25 +237,20 @@ impl MacPalette {
                 text_muted: Color32::from_rgb(104, 134, 178),
 
                 accent: Color32::from_rgb(37, 140, 255),
+                accent_text: Color32::from_rgb(96, 165, 250),
                 accent_soft: Color32::from_rgba_unmultiplied(37, 140, 255, 42),
-                accent_indigo: Color32::from_rgb(56, 189, 248),
-                accent_indigo_soft: Color32::from_rgba_unmultiplied(56, 189, 248, 40),
-                accent_teal: Color32::from_rgb(14, 165, 233),
                 focus_ring: Color32::from_rgb(96, 165, 250),
-                badge_coral: Color32::from_rgb(244, 63, 94),
-                amber_highlight: Color32::from_rgb(251, 191, 36),
 
                 success: Color32::from_rgb(52, 211, 153),
+                success_bg: Color32::from_rgb(16, 163, 108),
                 success_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 34),
                 warning: Color32::from_rgb(251, 191, 36),
+                warning_bg: Color32::from_rgb(202, 120, 4),
                 warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 32),
                 danger: Color32::from_rgb(248, 113, 113),
+                danger_bg: Color32::from_rgb(220, 38, 38),
                 danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 34),
 
-                bezel_fill: Color32::from_rgb(9, 14, 24),
-                bezel_stroke: Color32::from_rgba_unmultiplied(147, 197, 253, 44),
-                hud_bg: Color32::from_rgba_unmultiplied(12, 21, 38, 234),
-                hud_fg: Color32::from_rgb(240, 246, 255),
                 toast_bg: Color32::from_rgba_unmultiplied(19, 31, 54, 250),
                 toast_fg: Color32::from_rgb(240, 246, 255),
                 ocr_fill: Color32::from_rgba_unmultiplied(37, 140, 255, 42),
@@ -261,24 +261,13 @@ impl MacPalette {
             Self {
                 dark_mode: false,
                 window_bg: Color32::from_rgba_unmultiplied(236, 244, 253, a(255)),
-                sidebar_bg: Color32::from_rgba_unmultiplied(230, 240, 252, a(255)),
-                sidebar_border: Color32::from_rgba_unmultiplied(30, 64, 175, 22),
+                stage_bg: Color32::from_rgb(7, 11, 20),
                 topbar_bg: Color32::from_rgba_unmultiplied(244, 249, 255, a(255)),
                 surface_bg: Color32::from_rgba_unmultiplied(241, 247, 254, a(255)),
-                card_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 255),
-                subcard_bg: Color32::from_rgba_unmultiplied(238, 245, 255, 255),
-                control_bg: Color32::from_rgba_unmultiplied(226, 237, 252, 255),
-                control_hover: Color32::from_rgba_unmultiplied(207, 226, 250, 255),
-                pill_bg: Color32::from_rgba_unmultiplied(229, 239, 253, 255),
-
-                hero_grad_start: Color32::from_rgb(219, 234, 254),
-                hero_grad_end: Color32::from_rgb(198, 222, 254),
-                hero_wave_a: Color32::from_rgba_unmultiplied(14, 165, 233, 40),
-                hero_wave_b: Color32::from_rgba_unmultiplied(29, 116, 245, 38),
-                pastel_mint_top: Color32::from_rgb(214, 238, 255),
-                pastel_mint_bottom: Color32::from_rgb(242, 249, 255),
-                pastel_lavender_tl: Color32::from_rgb(216, 240, 255),
-                pastel_lavender_br: Color32::from_rgb(206, 225, 254),
+                card_bg: Color32::from_rgb(255, 255, 255),
+                subcard_bg: Color32::from_rgb(238, 245, 255),
+                control_bg: Color32::from_rgb(226, 237, 252),
+                control_hover: Color32::from_rgb(207, 226, 250),
 
                 ink_bg: Color32::from_rgb(12, 27, 51),
                 ink_fg: Color32::WHITE,
@@ -292,25 +281,20 @@ impl MacPalette {
                 text_muted: Color32::from_rgb(98, 126, 168),
 
                 accent: Color32::from_rgb(29, 116, 245),
+                accent_text: Color32::from_rgb(29, 116, 245),
                 accent_soft: Color32::from_rgba_unmultiplied(29, 116, 245, 28),
-                accent_indigo: Color32::from_rgb(14, 165, 233),
-                accent_indigo_soft: Color32::from_rgba_unmultiplied(14, 165, 233, 30),
-                accent_teal: Color32::from_rgb(6, 182, 212),
                 focus_ring: Color32::from_rgb(59, 130, 246),
-                badge_coral: Color32::from_rgb(244, 63, 94),
-                amber_highlight: Color32::from_rgb(217, 119, 6),
 
                 success: Color32::from_rgb(16, 163, 108),
+                success_bg: Color32::from_rgb(16, 163, 108),
                 success_soft: Color32::from_rgba_unmultiplied(16, 185, 129, 24),
                 warning: Color32::from_rgb(202, 120, 4),
+                warning_bg: Color32::from_rgb(202, 120, 4),
                 warning_soft: Color32::from_rgba_unmultiplied(245, 158, 11, 26),
                 danger: Color32::from_rgb(225, 45, 57),
+                danger_bg: Color32::from_rgb(225, 45, 57),
                 danger_soft: Color32::from_rgba_unmultiplied(239, 68, 68, 22),
 
-                bezel_fill: Color32::from_rgb(15, 23, 42),
-                bezel_stroke: Color32::from_rgba_unmultiplied(29, 116, 245, 46),
-                hud_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 242),
-                hud_fg: Color32::from_rgb(12, 27, 51),
                 toast_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 252),
                 toast_fg: Color32::from_rgb(12, 27, 51),
                 ocr_fill: Color32::from_rgba_unmultiplied(29, 116, 245, 30),
@@ -319,19 +303,38 @@ impl MacPalette {
         }
     }
 
+    /// Surface depth: shadows only on light theme; dark cards rely on surface steps and hairlines.
     pub fn card_shadow(&self) -> Shadow {
-        Shadow {
-            offset: [0, 5],
-            blur: 16,
-            spread: 0,
-            color: self.shadow_color,
+        if self.dark_mode {
+            Shadow::NONE
+        } else {
+            Shadow {
+                offset: [0, 2],
+                blur: 8,
+                spread: 0,
+                color: self.shadow_color,
+            }
         }
     }
 
     pub fn soft_tile_shadow(&self) -> Shadow {
+        if self.dark_mode {
+            Shadow::NONE
+        } else {
+            Shadow {
+                offset: [0, 1],
+                blur: 4,
+                spread: 0,
+                color: self.shadow_color,
+            }
+        }
+    }
+
+    /// Soft neutral shadow for floating overlays (toasts, popups) on both light and dark.
+    pub fn floating_shadow(&self) -> Shadow {
         Shadow {
-            offset: [0, 2],
-            blur: 8,
+            offset: [0, 4],
+            blur: 14,
             spread: 0,
             color: self.shadow_color,
         }
@@ -346,10 +349,10 @@ impl MacPalette {
 
         visuals.panel_fill = Color32::TRANSPARENT;
         visuals.window_fill = self.card_bg;
-        visuals.window_stroke = Stroke::new(1.0, self.border);
+        visuals.window_stroke = Stroke::new(1.0, self.border_strong);
         visuals.window_corner_radius = CornerRadius::same(tokens::radius::CARD);
-        visuals.window_shadow = self.card_shadow();
-        visuals.extreme_bg_color = self.card_bg;
+        visuals.window_shadow = self.floating_shadow();
+        visuals.extreme_bg_color = self.subcard_bg;
         visuals.faint_bg_color = self.control_bg;
 
         visuals.widgets.noninteractive.bg_fill = self.card_bg;
@@ -360,7 +363,14 @@ impl MacPalette {
 
         visuals.widgets.inactive.bg_fill = self.control_bg;
         visuals.widgets.inactive.weak_bg_fill = self.control_bg;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(
+            1.0,
+            if dark_mode {
+                Color32::from_rgba_unmultiplied(147, 197, 253, 44)
+            } else {
+                Color32::from_rgba_unmultiplied(30, 64, 175, 40)
+            },
+        );
         visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text_primary);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(tokens::radius::MD);
 
@@ -378,8 +388,8 @@ impl MacPalette {
         visuals.widgets.active.corner_radius = CornerRadius::same(tokens::radius::MD);
         visuals.widgets.active.expansion = 0.0;
 
-        visuals.widgets.open.bg_fill = self.accent_soft;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.accent);
+        visuals.widgets.open.bg_fill = self.control_hover;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0, self.border_strong);
         visuals.widgets.open.corner_radius = CornerRadius::same(tokens::radius::MD);
 
         visuals.selection.bg_fill = self.accent;
@@ -394,7 +404,7 @@ impl MacPalette {
         };
         ctx.style_mut_of(active_theme, |style| {
             style.spacing.item_spacing = Vec2::new(tokens::space::SM, tokens::space::SM);
-            style.spacing.button_padding = Vec2::new(10.0, 5.0);
+            style.spacing.button_padding = Vec2::new(12.0, 6.0);
             style.spacing.interact_size = Vec2::new(36.0, 28.0);
             style.spacing.slider_width = 160.0;
             style.interaction.tooltip_delay = 0.22;
@@ -442,7 +452,7 @@ pub enum UiIcon {
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Color32) {
     let c = rect.center();
     let s = rect.width().min(rect.height());
-    let sw = (s * 0.11).clamp(1.35, 2.0);
+    let sw = (s * 0.105).clamp(1.4, 1.75);
     let stroke = Stroke::new(sw, color);
 
     match icon {
@@ -835,257 +845,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: UiIcon, color: Colo
     }
 }
 
-fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    Color32::from_rgba_unmultiplied(
-        (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
-        (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
-        (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
-        (a.a() as f32 * inv + b.a() as f32 * t).round() as u8,
-    )
-}
-
-/// Paints a smooth 4-corner bilinear gradient rounded rectangle on the GPU (`wgpu` triangle fan).
-pub fn paint_gradient_rounded_rect(
-    painter: &egui::Painter,
-    rect: Rect,
-    radius: f32,
-    tl: Color32,
-    tr: Color32,
-    bl: Color32,
-    br: Color32,
-) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
-    let corners = [
-        (
-            Pos2::new(rect.right() - r, rect.top() + r),
-            -std::f32::consts::FRAC_PI_2,
-            0.0,
-        ),
-        (
-            Pos2::new(rect.right() - r, rect.bottom() - r),
-            0.0,
-            std::f32::consts::FRAC_PI_2,
-        ),
-        (
-            Pos2::new(rect.left() + r, rect.bottom() - r),
-            std::f32::consts::FRAC_PI_2,
-            std::f32::consts::PI,
-        ),
-        (
-            Pos2::new(rect.left() + r, rect.top() + r),
-            std::f32::consts::PI,
-            1.5 * std::f32::consts::PI,
-        ),
-    ];
-
-    let sample_color = |p: Pos2| -> Color32 {
-        let u = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-        let v = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
-        let top = lerp_color(tl, tr, u);
-        let bot = lerp_color(bl, br, u);
-        lerp_color(top, bot, v)
-    };
-
-    let mut mesh = Mesh::default();
-    let center = rect.center();
-    mesh.colored_vertex(center, sample_color(center));
-
-    const STEPS: usize = 6;
-    let mut ring_count = 0u32;
-    for (cc, a0, a1) in corners {
-        for i in 0..=STEPS {
-            let t = i as f32 / STEPS as f32;
-            let ang = a0 + (a1 - a0) * t;
-            let p = cc + Vec2::angled(ang) * r;
-            mesh.colored_vertex(p, sample_color(p));
-            ring_count += 1;
-        }
-    }
-
-    for i in 0..ring_count {
-        let v1 = 1 + i;
-        let v2 = 1 + ((i + 1) % ring_count);
-        mesh.add_triangle(0, v1, v2);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Decorative concentric periwinkle/sky arcs inside the top Dashboard Hero Banner.
-pub fn paint_hero_waves(painter: &egui::Painter, rect: Rect, wave_a: Color32, wave_b: Color32) {
-    let clipped = painter.with_clip_rect(rect);
-    let origin_a = Pos2::new(rect.right() - rect.width() * 0.22, rect.bottom() + 18.0);
-    let origin_b = Pos2::new(rect.right() - 28.0, rect.top() + 16.0);
-
-    for i in 0..7 {
-        let rad = 52.0 + i as f32 * 22.0;
-        clipped.circle_stroke(origin_a, rad, Stroke::new(1.6, wave_a));
-    }
-    for i in 0..5 {
-        let rad = 36.0 + i as f32 * 20.0;
-        clipped.circle_stroke(origin_b, rad, Stroke::new(1.5, wave_b));
-    }
-}
-
-/// Smooth spline curve + soft vertical gradient area fill (Framer / Bento analytics aesthetic).
-pub fn paint_area_sparkline(
-    painter: &egui::Painter,
-    rect: Rect,
-    samples: &[f32],
-    max_val: f32,
-    line_col: Color32,
-    fill_top: Color32,
-) {
-    if samples.len() < 2 || rect.width() < 12.0 || rect.height() < 12.0 {
-        return;
-    }
-    let max_v = max_val.max(1.0);
-    let pad_y = 6.0;
-    let top_y = rect.top() + pad_y;
-    let bot_y = rect.bottom() - 2.0;
-    let usable_h = (bot_y - top_y).max(8.0);
-
-    // Subtle horizontal grid hairlines
-    for frac in [0.25f32, 0.60, 0.95] {
-        let gy = top_y + usable_h * frac;
-        painter.line_segment(
-            [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
-            Stroke::new(0.8, Color32::from_rgba_unmultiplied(148, 163, 184, 34)),
-        );
-    }
-
-    let raw_pts: Vec<Pos2> = samples
-        .iter()
-        .enumerate()
-        .map(|(idx, &v)| {
-            let t = idx as f32 / (samples.len() - 1) as f32;
-            let norm = (v / max_v).clamp(0.04, 1.0);
-            Pos2::new(rect.left() + t * rect.width(), bot_y - norm * usable_h)
-        })
-        .collect();
-
-    // Smooth Catmull-Rom / cosine subdivision between consecutive samples
-    let mut smooth = Vec::with_capacity(raw_pts.len() * 4);
-    for pair in raw_pts.windows(2) {
-        let p0 = pair[0];
-        let p1 = pair[1];
-        for step in 0..4 {
-            let t = step as f32 / 4.0;
-            let st = (1.0 - (t * std::f32::consts::PI).cos()) * 0.5;
-            smooth.push(Pos2::new(
-                p0.x + (p1.x - p0.x) * t,
-                p0.y + (p1.y - p0.y) * st,
-            ));
-        }
-    }
-    if let Some(&last) = raw_pts.last() {
-        smooth.push(last);
-    }
-
-    // Vertical gradient mesh fill under the curve
-    let mut mesh = Mesh::default();
-    let clear = Color32::from_rgba_unmultiplied(fill_top.r(), fill_top.g(), fill_top.b(), 0);
-    for (i, &p) in smooth.iter().enumerate() {
-        let top_idx = (i * 2) as u32;
-        mesh.colored_vertex(p, fill_top);
-        mesh.colored_vertex(Pos2::new(p.x, bot_y), clear);
-        if i > 0 {
-            let prev_top = top_idx - 2;
-            let prev_bot = top_idx - 1;
-            mesh.add_triangle(prev_top, top_idx, prev_bot);
-            mesh.add_triangle(top_idx, top_idx + 1, prev_bot);
-        }
-    }
-    painter.add(Shape::mesh(mesh));
-    painter.add(Shape::line(smooth.clone(), Stroke::new(2.2, line_col)));
-
-    if let Some(&tip) = smooth.last() {
-        painter.circle_filled(tip, 4.2, Color32::WHITE);
-        painter.circle_stroke(tip, 4.2, Stroke::new(2.0, line_col));
-    }
-}
-
-/// Multi-segment rounded-cap donut chart (Royal Blue + Mint Teal on soft track).
-#[allow(clippy::too_many_arguments)]
-pub fn paint_donut_ring(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    thickness: f32,
-    primary_frac: f32,
-    secondary_frac: f32,
-    primary_col: Color32,
-    secondary_col: Color32,
-    track_col: Color32,
-) {
-    painter.circle_stroke(center, radius, Stroke::new(thickness, track_col));
-
-    let draw_arc = |start_frac: f32, sweep_frac: f32, col: Color32| {
-        let sweep = sweep_frac.clamp(0.0, 1.0);
-        if sweep <= 0.01 {
-            return;
-        }
-        let steps = ((sweep * 44.0).ceil() as usize).max(6);
-        let a0 = -std::f32::consts::FRAC_PI_2 + start_frac * TAU;
-        let mut pts = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let ang = a0 + (i as f32 / steps as f32) * sweep * TAU;
-            pts.push(center + Vec2::angled(ang) * radius);
-        }
-        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
-            painter.circle_filled(first, thickness * 0.5, col);
-            painter.circle_filled(last, thickness * 0.5, col);
-        }
-        painter.add(Shape::line(pts, Stroke::new(thickness, col)));
-    };
-
-    let p = primary_frac.clamp(0.0, 0.92);
-    let s = secondary_frac.clamp(0.0, (0.94 - p).max(0.0));
-    draw_arc(0.0, p, primary_col);
-    if s > 0.02 {
-        draw_arc(p + 0.03, s, secondary_col);
-    }
-}
-
-/// Paints an elevated Ceramic card background with soft ambient drop shadow + crisp 1px border.
-pub fn paint_card_surface(
-    painter: &egui::Painter,
-    rect: Rect,
-    radius: u8,
-    fill: Color32,
-    border: Color32,
-    shadow: Shadow,
-) {
-    let cr = CornerRadius::same(radius);
-    painter.add(shadow.as_shape(rect, cr));
-    painter.rect_filled(rect, cr, fill);
-    painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
-}
-
-/// Paints an elevated Pastel/Hero Gradient card background with soft ambient drop shadow + crisp 1px border.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_gradient_card_surface(
-    painter: &egui::Painter,
-    rect: Rect,
-    radius: u8,
-    tl: Color32,
-    tr: Color32,
-    bl: Color32,
-    br: Color32,
-    border: Color32,
-    shadow: Shadow,
-) {
-    let cr = CornerRadius::same(radius);
-    painter.add(shadow.as_shape(rect, cr));
-    paint_gradient_rounded_rect(painter, rect, radius as f32, tl, tr, bl, br);
-    painter.rect_stroke(rect, cr, Stroke::new(1.0, border), StrokeKind::Inside);
-}
-
-/// Collapsible single-open accordion section card with fresh azure-blue header indicator.
+/// Collapsible single-open accordion section card on the 4px grid.
 pub fn accordion_section_card(
     ui: &mut Ui,
     palette: &MacPalette,
@@ -1096,8 +856,8 @@ pub fn accordion_section_card(
     add_contents: impl FnOnce(&mut Ui),
 ) {
     let outer_w = ui.available_width().max(80.0);
-    let pad_x = 12.0_f32;
-    let pad_y = 9.0_f32;
+    let pad_x = tokens::space::MD;
+    let pad_y = tokens::space::SM;
     let inner_w = (outer_w - pad_x * 2.0 - 2.0).max(40.0);
     let border_col = if expanded {
         palette.border_strong
@@ -1122,17 +882,17 @@ pub fn accordion_section_card(
 
             // Full-width clickable accordion header row
             let (hdr_rect, hdr_resp) =
-                ui.allocate_exact_size(Vec2::new(inner_w, 24.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(inner_w, 28.0), Sense::click());
             let hdr_resp = hdr_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             if hdr_resp.hovered() {
                 ui.painter().rect_filled(
-                    hdr_rect.expand2(Vec2::new(4.0, 2.0)),
+                    hdr_rect.expand2(Vec2::new(4.0, 0.0)),
                     CornerRadius::same(tokens::radius::MD),
-                    palette.accent_soft,
+                    palette.control_bg,
                 );
             }
 
-            // Crisp blue pill indicator dot when expanded
+            // Active accent bar when expanded, quiet muted dot when collapsed
             let dot_col = if expanded {
                 palette.accent
             } else {
@@ -1140,7 +900,7 @@ pub fn accordion_section_card(
             };
             let dot_rect = Rect::from_center_size(
                 Pos2::new(hdr_rect.left() + 3.0, hdr_rect.center().y),
-                Vec2::new(3.5, if expanded { 12.0 } else { 6.0 }),
+                Vec2::new(3.0, if expanded { 12.0 } else { 4.0 }),
             );
             ui.painter()
                 .rect_filled(dot_rect, CornerRadius::same(2), dot_col);
@@ -1154,7 +914,7 @@ pub fn accordion_section_card(
                 Pos2::new(hdr_rect.left() + 12.0, hdr_rect.top()),
                 Pos2::new(hdr_rect.right() - 20.0, hdr_rect.bottom()),
             );
-            let title_font = egui::FontId::new(tokens::text::CAPTION, egui::FontFamily::Proportional);
+            let title_font = FontId::new(tokens::text::BODY, semibold_family());
             let title_galley = ui.painter().layout(
                 title.to_string(),
                 title_font,
@@ -1165,30 +925,30 @@ pub fn accordion_section_card(
             ui.painter()
                 .galley(Pos2::new(label_rect.left(), text_y), title_galley, text_col);
 
-            // Crisp geometric vector chevron (right when collapsed, down when expanded)
+            // Geometric vector chevron (right when collapsed, down when expanded)
             let c = Pos2::new(hdr_rect.right() - 8.0, hdr_rect.center().y);
             let chev_col = if expanded {
-                palette.accent
+                palette.text_primary
             } else {
                 palette.text_muted
             };
-            let chev_stroke = Stroke::new(1.6, chev_col);
+            let chev_stroke = Stroke::new(1.5, chev_col);
             if expanded {
                 ui.painter().line_segment(
-                    [Pos2::new(c.x - 4.0, c.y - 2.0), Pos2::new(c.x, c.y + 2.5)],
+                    [Pos2::new(c.x - 4.0, c.y - 2.0), Pos2::new(c.x, c.y + 2.0)],
                     chev_stroke,
                 );
                 ui.painter().line_segment(
-                    [Pos2::new(c.x, c.y + 2.5), Pos2::new(c.x + 4.0, c.y - 2.0)],
+                    [Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 4.0, c.y - 2.0)],
                     chev_stroke,
                 );
             } else {
                 ui.painter().line_segment(
-                    [Pos2::new(c.x - 2.0, c.y - 4.0), Pos2::new(c.x + 2.5, c.y)],
+                    [Pos2::new(c.x - 2.0, c.y - 4.0), Pos2::new(c.x + 2.0, c.y)],
                     chev_stroke,
                 );
                 ui.painter().line_segment(
-                    [Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x - 2.0, c.y + 4.0)],
+                    [Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x - 2.0, c.y + 4.0)],
                     chev_stroke,
                 );
             }
@@ -1199,7 +959,7 @@ pub fn accordion_section_card(
 
             let _ = id_salt;
             if expanded {
-                ui.add_space(6.0);
+                ui.add_space(tokens::space::XS);
                 let line_y = ui.cursor().top();
                 ui.painter().line_segment(
                     [
@@ -1208,7 +968,7 @@ pub fn accordion_section_card(
                     ],
                     Stroke::new(1.0, palette.border),
                 );
-                ui.add_space(8.0);
+                ui.add_space(tokens::space::XS);
                 ui.allocate_ui_with_layout(
                     Vec2::new(inner_w, 0.0),
                     Layout::top_down(Align::Min),
@@ -1222,22 +982,29 @@ pub fn accordion_section_card(
         });
 }
 
-/// Layer 3: Ceramic elevated card with soft ambient drop shadow, guaranteed top-down vertical flow,
-/// and optional eyebrow heading.
+/// Elevated neutral card container with crisp hairline border and top-down vertical flow.
 pub fn section_card(
     ui: &mut Ui,
     palette: &MacPalette,
     title: Option<&str>,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let pad = tokens::space::MD;
+    section_card_padded(ui, palette, tokens::space::LG, title, add_contents);
+}
+
+pub fn section_card_padded(
+    ui: &mut Ui,
+    palette: &MacPalette,
+    pad: f32,
+    title: Option<&str>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
     let outer_w = ui.available_width().max(80.0);
-    // Reserve padding on both sides plus 1px left/right border stroke so cards never overflow parents.
     let inner_w = (outer_w - pad * 2.0 - 2.0).max(40.0);
     Frame::new()
         .fill(palette.card_bg)
         .stroke(Stroke::new(1.0, palette.border))
-        .shadow(palette.soft_tile_shadow())
+        .shadow(palette.card_shadow())
         .corner_radius(CornerRadius::same(tokens::radius::CARD))
         .inner_margin(Margin::same(pad as i8))
         .show(ui, |ui| {
@@ -1253,7 +1020,7 @@ pub fn section_card(
                         ui.add(
                             egui::Label::new(semibold(
                                 heading,
-                                tokens::text::MICRO,
+                                tokens::text::CAPTION,
                                 palette.text_muted,
                             ))
                             .truncate(),
@@ -1266,7 +1033,7 @@ pub fn section_card(
         });
 }
 
-/// Consistent panel header with optional close button (used when shown as a side inspector).
+/// Consistent panel header with optional close button.
 pub fn drawer_header(
     ui: &mut Ui,
     palette: &MacPalette,
@@ -1279,13 +1046,14 @@ pub fn drawer_header(
     let close_reserve = if show_close { 32.0 } else { 0.0 };
     let text_w = (total_w - close_reserve).max(40.0);
     ui.horizontal(|ui| {
+        ui.set_min_height(28.0);
         ui.set_max_width(total_w);
         ui.allocate_ui_with_layout(
             Vec2::new(text_w, 0.0),
             Layout::top_down(Align::Min),
             |ui| {
                 ui.set_max_width(text_w);
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
                     egui::Label::new(semibold(title, tokens::text::TITLE, palette.text_primary))
                         .truncate(),
@@ -1306,11 +1074,11 @@ pub fn drawer_header(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let close_btn = ui
                     .add(
-                        egui::Button::new(semibold("×", 14.0, palette.text_secondary))
+                        egui::Button::new(semibold("×", tokens::text::SECTION, palette.text_muted))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(tokens::radius::SM))
-                            .min_size(Vec2::new(26.0, 26.0)),
+                            .min_size(Vec2::new(28.0, 28.0)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Esc");
@@ -1323,7 +1091,7 @@ pub fn drawer_header(
     ui.add_space(tokens::space::SM);
 }
 
-/// Segmented option pill with Royal Blue active state.
+/// Segmented option button with signal-blue active state (>= 5.1:1 contrast).
 pub fn segment_button(
     ui: &mut Ui,
     label: &str,
@@ -1345,7 +1113,7 @@ pub fn segment_button(
         )
     };
     ui.add_sized(
-        Vec2::new(min_w.max(24.0), 26.0),
+        Vec2::new(min_w.max(24.0), 28.0),
         egui::Button::new(semibold(label, tokens::text::CAPTION, text_col))
             .fill(fill)
             .stroke(stroke)
@@ -1355,19 +1123,20 @@ pub fn segment_button(
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// High-contrast Obsidian Ink pill CTA button (inspired by Framer black action pills).
-pub fn ink_pill_button(ui: &mut Ui, label: &str, palette: &MacPalette, min_size: Vec2) -> Response {
-    ui.add(
-        egui::Button::new(semibold(label, tokens::text::BODY, palette.ink_fg))
-            .fill(palette.ink_bg)
+/// Primary CTA button in Vivid Azure / Royal Blue with crisp white label.
+pub fn primary_button(ui: &mut Ui, label: &str, palette: &MacPalette, min_size: Vec2) -> Response {
+    ui.add_sized(
+        min_size,
+        egui::Button::new(semibold(label, tokens::text::CAPTION, Color32::WHITE))
+            .fill(palette.accent)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(tokens::radius::PILL))
-            .min_size(min_size),
+            .corner_radius(CornerRadius::same(tokens::radius::MD))
+            .truncate(),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Clean macOS-inspired rounded-square icon tile button.
+/// Quiet rounded-square icon button (surface step + hairline when active, neutral at rest).
 pub fn icon_tile_button(
     ui: &mut Ui,
     icon: UiIcon,
@@ -1388,26 +1157,28 @@ pub fn icon_tile_button(
     let fill = if !enabled {
         Color32::TRANSPARENT
     } else if active {
-        palette.accent
-    } else if resp.hovered() {
         palette.control_hover
+    } else if resp.hovered() {
+        palette.control_bg
     } else {
         Color32::TRANSPARENT
     };
 
     let icon_col = if !enabled {
         palette.text_muted
-    } else if active {
-        Color32::WHITE
-    } else if resp.hovered() {
+    } else if active || resp.hovered() {
         palette.text_primary
     } else {
         palette.text_secondary
     };
 
+    let cr = CornerRadius::same(tokens::radius::SM);
     if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, cr, fill);
+    }
+    if active && enabled {
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(tokens::radius::SM), fill);
+            .rect_stroke(rect, cr, Stroke::new(1.0, palette.border_strong), StrokeKind::Inside);
     }
     paint_icon(ui.painter(), rect.shrink(size * 0.24), icon, icon_col);
 
@@ -1418,7 +1189,7 @@ pub fn icon_tile_button(
     }
 }
 
-/// Slim macOS-style capsule slider: sleek track + accent progress fill + crisp white knob.
+/// Tactile slider on the 4px grid: neutral track, signal-blue progress fill, crisp white thumb.
 pub fn tactile_pill_slider(
     ui: &mut Ui,
     value: &mut f32,
@@ -1430,7 +1201,7 @@ pub fn tactile_pill_slider(
     let max = *range.end();
     let span = (max - min).max(0.0001);
 
-    let desired = Vec2::new(ui.available_width().max(110.0), 22.0);
+    let desired = Vec2::new(ui.available_width().max(110.0), 24.0);
     let (rect, resp) = ui.allocate_exact_size(
         desired,
         if enabled {
@@ -1456,19 +1227,19 @@ pub fn tactile_pill_slider(
     }
 
     let t = ((*value - min) / span).clamp(0.0, 1.0);
-    let track_h = 5.0;
+    let track_h = 4.0;
     let track_rect = Rect::from_center_size(
         rect.center(),
         Vec2::new((rect.width() - pad * 0.5).max(16.0), track_h),
     );
     let track_col = if palette.dark_mode {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+        Color32::from_rgba_unmultiplied(244, 244, 245, 24)
     } else {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 26)
+        Color32::from_rgba_unmultiplied(24, 24, 27, 22)
     };
 
     ui.painter()
-        .rect_filled(track_rect, CornerRadius::same(3), track_col);
+        .rect_filled(track_rect, CornerRadius::same(2), track_col);
 
     let knob_x = track_rect.left() + t * track_rect.width();
 
@@ -1482,64 +1253,24 @@ pub fn tactile_pill_slider(
         Pos2::new(knob_x.max(track_rect.left() + 4.0), track_rect.bottom()),
     );
     ui.painter()
-        .rect_filled(fill_rect, CornerRadius::same(3), fill_col);
+        .rect_filled(fill_rect, CornerRadius::same(2), fill_col);
 
     let knob_center = Pos2::new(knob_x, track_rect.center().y);
     let knob_r = if resp.hovered() || resp.dragged() {
-        7.5
+        7.0
     } else {
-        6.5
+        6.0
     };
-    ui.painter().circle_filled(
-        knob_center + Vec2::new(0.0, 1.0),
-        knob_r + 0.5,
-        Color32::from_black_alpha(45),
-    );
     ui.painter()
         .circle_filled(knob_center, knob_r, Color32::WHITE);
     ui.painter().circle_stroke(
         knob_center,
         knob_r,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(15, 23, 42, 42)),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 0, 0, 56)),
     );
 
     if enabled {
         let _ = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     changed
-}
-
-/// Status pill badge combining left-aligned colored indicator dot + semibold caption text.
-/// Drawn atomically so `right_to_left` parent headers never invert the dot/label order.
-pub fn status_badge(
-    ui: &mut Ui,
-    label: &str,
-    dot_color: Color32,
-    bg_color: Color32,
-    border_color: Color32,
-) {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::new(tokens::text::MICRO, semibold_family()),
-        dot_color,
-    );
-    let desired = Vec2::new(galley.size().x + 28.0, 24.0);
-    let (rect, _) = ui.allocate_exact_size(desired, Sense::hover());
-    let cr = CornerRadius::same(tokens::radius::PILL);
-    ui.painter().rect_filled(rect, cr, bg_color);
-    ui.painter()
-        .rect_stroke(rect, cr, Stroke::new(1.0, border_color), StrokeKind::Inside);
-    ui.painter().circle_filled(
-        Pos2::new(rect.left() + 10.5, rect.center().y),
-        3.4,
-        dot_color,
-    );
-    ui.painter().galley(
-        Pos2::new(
-            rect.left() + 18.5,
-            rect.center().y - galley.size().y * 0.5,
-        ),
-        galley,
-        dot_color,
-    );
 }

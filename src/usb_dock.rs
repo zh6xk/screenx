@@ -4489,40 +4489,23 @@ pub fn run_usb_dock_session(
         "Menghubungkan Dock Connector ({res_hint}) ke {resolved_name}..."
     )));
 
-    let mut cold_cfg5 = newly_configured_cfg5;
-    let mut warm_refreshes_used: u8 = 0;
-    let valeria_res = loop {
-        match run_dock_protocol_loop(
-            api,
-            &mut guard,
-            qt,
-            &resolved_name,
-            &product_type,
-            major_ios,
-            native_dims,
-            auto_trim_bars,
-            fast_charge,
-            cold_cfg5,
-            warm_refreshes_used,
-            &event_tx,
-            &frames,
-            &audio,
-            &input_rx,
-            &stop,
-        ) {
-            Ok(DockLoopExit::Finished) => break Ok(()),
-            Ok(DockLoopExit::WarmBitrateRefresh) => {
-                warm_refreshes_used = warm_refreshes_used.saturating_add(1);
-                cold_cfg5 = false;
-                guard.graceful_closed = false;
-                guard.device_audio_clock_ref = 0;
-                if !sleep_interruptible(Duration::from_millis(120), &stop) {
-                    break Ok(());
-                }
-            }
-            Err(e) => break Err(e),
-        }
-    };
+    let valeria_res = run_dock_protocol_loop(
+        api,
+        &mut guard,
+        qt,
+        &resolved_name,
+        &product_type,
+        major_ios,
+        native_dims,
+        auto_trim_bars,
+        fast_charge,
+        newly_configured_cfg5,
+        &event_tx,
+        &frames,
+        &audio,
+        &input_rx,
+        &stop,
+    );
     drop(guard);
 
     audio.flush();
@@ -4539,41 +4522,22 @@ pub fn run_usb_dock_session(
     valeria_res
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DockLoopExit {
-    Finished,
-    WarmBitrateRefresh,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LowBitrateAction {
-    None,
-    HpdCycle,
-    WarmRefresh,
-}
-
-/// Detects Apple iOS `FigScreenCapture` sticky low-bitrate QoS downgrades (`~5-8 Mbps` at active
-/// `>=50 fps` Retina 4:4:4 motion, instead of normal `18-30 Mbps`) on both cold plug-in and
-/// mid-session drops, escalating cleanly from in-place `HPD0 -> HPD1` to a warm `CFG=5` reset
-/// without ever false-triggering on static/24-30fps screens or looping on low-detail 2D apps.
+/// One-shot cold-start watchdog for Apple iOS `FigScreenCapture` sticky low-bitrate QoS latching
+/// (`~5-8 Mbps` at active `>=55 fps` Retina 4:4:4 motion on initial cold plug-in).
+/// Permanently disarms once a healthy `>=11.5 Mbps` stream is observed so normal VBR dips on
+/// mid-session menus/lobbies/loading screens can NEVER drop or reset a live USB cable session.
 struct LowBitrateWatchdog {
-    cold_start: bool,
+    armed: bool,
     low_streak_secs: u8,
-    hpd_tried_since_good: bool,
-    warm_tried_since_good: bool,
-    warm_refreshes_used: u8,
     cooldown_secs: u8,
 }
 
 impl LowBitrateWatchdog {
-    fn new(cold_start: bool, warm_refreshes_used: u8) -> Self {
+    fn new(cold_start: bool) -> Self {
         Self {
-            cold_start,
+            armed: cold_start,
             low_streak_secs: 0,
-            hpd_tried_since_good: false,
-            warm_tried_since_good: false,
-            warm_refreshes_used,
-            cooldown_secs: if cold_start { 2 } else { 4 },
+            cooldown_secs: 3,
         }
     }
 
@@ -4581,57 +4545,43 @@ impl LowBitrateWatchdog {
         &mut self,
         stevenote_active: bool,
         cvrp_active: bool,
+        video_fresh: bool,
         pixels: usize,
         fps: f32,
         bitrate_mbps: f32,
-    ) -> LowBitrateAction {
-        if !stevenote_active || !cvrp_active || pixels < 1_500_000 {
+    ) -> bool {
+        if !self.armed {
+            return false;
+        }
+        if !stevenote_active || !cvrp_active || !video_fresh || pixels < 1_500_000 {
             self.low_streak_secs = 0;
-            return LowBitrateAction::None;
+            return false;
         }
         if bitrate_mbps >= 11.5 {
-            // Healthy high-bitrate stream confirmed: re-arm watchdog for any future mid-session drop.
-            self.cold_start = false;
+            // Healthy high-bitrate stream confirmed once: permanently disarm for this session.
+            self.armed = false;
             self.low_streak_secs = 0;
-            self.hpd_tried_since_good = false;
-            self.warm_tried_since_good = false;
-            return LowBitrateAction::None;
+            return false;
         }
         if self.cooldown_secs > 0 {
             self.cooldown_secs -= 1;
             self.low_streak_secs = 0;
-            return LowBitrateAction::None;
+            return false;
         }
-        // Only count active 60fps gameplay/motion (`>=50 fps`) stuck in iOS's degraded 1.8..10.5 Mbps tier.
-        if fps >= 50.0 && (1.8..10.5).contains(&bitrate_mbps) {
+        // Only count live fresh 60fps motion stuck in iOS's degraded cold-start tier (1.8..8.5 Mbps).
+        if fps >= 55.0 && (1.8..8.5).contains(&bitrate_mbps) {
             self.low_streak_secs = self.low_streak_secs.saturating_add(1);
         } else {
             self.low_streak_secs = 0;
-            return LowBitrateAction::None;
+            return false;
         }
-
-        let needed_secs = if self.cold_start && !self.hpd_tried_since_good {
-            4
-        } else {
-            8
-        };
-        if self.low_streak_secs < needed_secs {
-            return LowBitrateAction::None;
+        if self.low_streak_secs < 6 {
+            return false;
         }
-
+        // Fire at most once per cold plug-in; never loop or force CFG=5 teardown.
+        self.armed = false;
         self.low_streak_secs = 0;
-        if !self.hpd_tried_since_good {
-            self.hpd_tried_since_good = true;
-            self.cooldown_secs = 4;
-            return LowBitrateAction::HpdCycle;
-        }
-        if !self.warm_tried_since_good && self.warm_refreshes_used < 2 {
-            self.warm_tried_since_good = true;
-            self.warm_refreshes_used += 1;
-            self.cooldown_secs = 30;
-            return LowBitrateAction::WarmRefresh;
-        }
-        LowBitrateAction::None
+        true
     }
 }
 
@@ -5090,12 +5040,15 @@ fn handle_dock_frame(
                     } else {
                         clock_ref
                     };
-                    // Accept primary video resource; reject secondary DisallowMultiplePlayResources with -12910 (0xFFFFCD92).
-                    // Never re-send duplicate HPA1 here so audio never interrupts video IDR rate-control startup!
-                    if !st.cvrp_active || st.active_video_ref == dev_video_ref {
+                    // Accept primary video resource (or rebind cleanly if the previous video stream
+                    // has been silent >= 1.5s, e.g. after HPD0/HPD1 or iOS display re-attachment
+                    // without ASYN_RELS). Reject active overlapping secondary probes with -12910.
+                    let stale_video = st.last_video_rx.elapsed() >= Duration::from_millis(1500);
+                    if !st.cvrp_active || st.active_video_ref == dev_video_ref || stale_video {
                         st.cvrp_active = true;
                         st.tier_retry_at = None;
                         st.active_video_ref = dev_video_ref;
+                        st.last_video_rx = Instant::now();
                         let local_video_ref = dev_video_ref.wrapping_add(0x1000AF);
 
                         // Send 28B RPLY FIRST so iOS completes SYNC cvrp before receiving ASYN NEED!
@@ -5636,13 +5589,12 @@ fn run_dock_protocol_loop(
     initial_auto_trim_bars: bool,
     initial_fast_charge: bool,
     newly_configured_cfg5: bool,
-    warm_refreshes_used: u8,
     event_tx: &Sender<BackendEvent>,
     frames: &Arc<FrameStore>,
     audio: &Arc<AudioPlayer>,
     input_rx: &Receiver<InputCommand>,
     stop: &AtomicBool,
-) -> Result<DockLoopExit> {
+) -> Result<()> {
     // CRITICAL FOR ZERO PACKET LOSS ON libusb0.sys:
     // `libusb0.sys` (`transfer.c`) has `LIBUSB_MAX_READ_WRITE = 65536` (64 KB). Submitting any single
     // bulk IN URB > 64 KB forces `libusb0.sys` to split it into 64 KB sub-IRPs, which triggers the
@@ -5799,7 +5751,7 @@ fn run_dock_protocol_loop(
             &mut rx_buf,
             &mut rx_pos,
         );
-        return Ok(DockLoopExit::Finished);
+        return Ok(());
     }
 
     // Phase 2: 16-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
@@ -5844,48 +5796,41 @@ fn run_dock_protocol_loop(
             let mut silence_nudges: u32 = 0;
             let mut last_stats_log = Instant::now();
             let mut last_bitrate_check = Instant::now();
-            let mut bitrate_watchdog =
-                LowBitrateWatchdog::new(newly_configured_cfg5, warm_refreshes_used);
-            let mut request_warm_refresh = false;
-            let mut loop_res: Result<DockLoopExit> = Ok(DockLoopExit::Finished);
+            let mut bitrate_watchdog = LowBitrateWatchdog::new(newly_configured_cfg5);
+            let mut loop_res: Result<()> = Ok(());
 
             while !stop.load(Ordering::Relaxed) {
                 poll_dock_inputs(&mut st);
                 if last_bitrate_check.elapsed() >= Duration::from_secs(1) {
                     last_bitrate_check = Instant::now();
                     let s = frames.stats();
-                    match bitrate_watchdog.tick_1s(
+                    let video_fresh = st.last_video_rx.elapsed() < Duration::from_secs(1);
+                    if bitrate_watchdog.tick_1s(
                         st.stevenote_active,
                         st.cvrp_active,
+                        video_fresh,
                         s.width.saturating_mul(s.height),
                         s.fps,
                         s.bitrate_mbps,
                     ) {
-                        LowBitrateAction::None => {}
-                        LowBitrateAction::HpdCycle => {
-                            info!(
-                                "Bitrate Dock rendah ({:.1} Mbps @ {:.1} fps) -> refresh display in-place (HPD0 -> HPD1)...",
-                                s.bitrate_mbps, s.fps
-                            );
-                            let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
-                            if let Err(err) =
-                                bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &hpd0)
-                            {
-                                warn!("Gagal mengirim HPD0 refresh bitrate: {err}");
-                            } else {
-                                st.hpd1_sent = false;
-                                st.pending_hpd1_at =
-                                    Some(Instant::now() + Duration::from_millis(80));
-                            }
-                        }
-                        LowBitrateAction::WarmRefresh => {
-                            info!(
-                                "Bitrate Dock masih tertahan ({:.1} Mbps @ {:.1} fps) -> melakukan warm refresh CFG=5...",
-                                s.bitrate_mbps, s.fps
-                            );
-                            request_warm_refresh = true;
-                            loop_res = Ok(DockLoopExit::WarmBitrateRefresh);
-                            break;
+                        info!(
+                            "Bitrate cold-start Dock rendah ({:.1} Mbps @ {:.1} fps) -> refresh display sekali (HPD0 -> HPD1)...",
+                            s.bitrate_mbps, s.fps
+                        );
+                        let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+                        if let Err(err) =
+                            bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &hpd0)
+                        {
+                            warn!("Gagal mengirim HPD0 refresh bitrate: {err}");
+                        } else {
+                            // Immediately clear active CVRP so iOS's new SYNC_CVRP after HPD1
+                            // is accepted cleanly even if ASYN_RELS is omitted or delayed.
+                            st.cvrp_active = false;
+                            st.active_video_ref = 0;
+                            st.need_msg = None;
+                            st.hpd1_sent = false;
+                            st.pending_hpd1_at =
+                                Some(Instant::now() + Duration::from_millis(80));
                         }
                     }
                 }
@@ -6106,7 +6051,7 @@ fn run_dock_protocol_loop(
                     }
                 }
             }
-            if stop.load(Ordering::Relaxed) || request_warm_refresh {
+            if stop.load(Ordering::Relaxed) {
                 perform_graceful_dock_teardown(
                     api,
                     &shared,
@@ -6208,7 +6153,7 @@ fn run_dock_protocol_loop(
         );
     }
 
-    Ok(DockLoopExit::Finished)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -7397,50 +7342,88 @@ mod tests {
     }
 
     #[test]
-    fn test_low_bitrate_watchdog_recovers_cold_and_midsession_without_false_triggers() {
-        let pixels = 1179 * 2556;
-        let mut wd = LowBitrateWatchdog::new(true, 0);
+    fn test_low_bitrate_watchdog_cold_start_oneshot_and_never_drops_midsession() {
+        let pixels = 1640 * 2360;
+        let mut wd = LowBitrateWatchdog::new(true);
 
-        // Static / 24-30fps Home Screen or black loading screen must NEVER trigger recovery
+        // Static / 24-30fps or stale/frozen frames must NEVER trigger recovery
         for _ in 0..15 {
-            assert_eq!(wd.tick_1s(true, true, pixels, 24.0, 1.5), LowBitrateAction::None);
-            assert_eq!(wd.tick_1s(true, true, pixels, 60.0, 0.9), LowBitrateAction::None);
+            assert!(!wd.tick_1s(true, true, true, pixels, 24.0, 1.5));
+            assert!(!wd.tick_1s(true, true, true, pixels, 60.0, 0.9));
+            assert!(!wd.tick_1s(true, true, false, pixels, 60.0, 5.5));
         }
 
-        // Cold 60fps stuck at 5.5 Mbps -> Attempt 1 in-place HPD0->HPD1 after cooldown(2) + 4s
-        let mut got_hpd = false;
-        for _ in 0..8 {
-            if wd.tick_1s(true, true, pixels, 59.8, 5.5) == LowBitrateAction::HpdCycle {
-                got_hpd = true;
-                break;
+        // Cold 60fps stuck at 5.5 Mbps with live fresh frames -> triggers ONCE after cooldown(3) + 6s
+        let mut triggers = 0;
+        for _ in 0..25 {
+            if wd.tick_1s(true, true, true, pixels, 59.8, 5.5) {
+                triggers += 1;
             }
         }
-        assert!(got_hpd, "cold stuck 5.5 Mbps @ 60fps must trigger HpdCycle");
+        assert_eq!(triggers, 1, "cold stuck 5.5 Mbps must trigger exactly once and never loop");
 
-        // Still stuck at 5.5 Mbps after HpdCycle -> escalates to WarmRefresh
-        let mut got_warm = false;
-        for _ in 0..14 {
-            if wd.tick_1s(true, true, pixels, 59.8, 5.5) == LowBitrateAction::WarmRefresh {
-                got_warm = true;
-                break;
-            }
-        }
-        assert!(got_warm, "persistent stuck 5.5 Mbps must escalate to WarmRefresh");
-
-        // If bitrate STILL stays low (e.g. genuinely simple 2D 60fps app), must NOT loop!
+        // Once healthy bitrate (>=11.5 Mbps) is seen on a fresh session, watchdog permanently disarms
+        // so normal mid-session VBR dips (menus/lobbies/dark screens) NEVER trigger disconnects!
+        let mut healthy_wd = LowBitrateWatchdog::new(true);
+        assert!(!healthy_wd.tick_1s(true, true, true, pixels, 60.0, 28.4));
         for _ in 0..60 {
-            assert_eq!(wd.tick_1s(true, true, pixels, 60.0, 5.5), LowBitrateAction::None);
+            assert!(
+                !healthy_wd.tick_1s(true, true, true, pixels, 60.0, 5.8),
+                "mid-session VBR dip must never trigger HPD0/HPD1 or disconnect"
+            );
         }
 
-        // Once healthy bitrate (>=11.5 Mbps) returns, mid-session drop later can recover cleanly
-        assert_eq!(wd.tick_1s(true, true, pixels, 60.0, 28.4), LowBitrateAction::None);
-        let mut mid_hpd = false;
-        for _ in 0..10 {
-            if wd.tick_1s(true, true, pixels, 60.0, 5.2) == LowBitrateAction::HpdCycle {
-                mid_hpd = true;
-                break;
-            }
+        // Warm-adopted sessions start disarmed
+        let mut warm_wd = LowBitrateWatchdog::new(false);
+        for _ in 0..30 {
+            assert!(!warm_wd.tick_1s(true, true, true, pixels, 60.0, 5.5));
         }
-        assert!(mid_hpd, "mid-session drop from 28 Mbps to 5.2 Mbps must trigger recovery");
+    }
+
+    #[test]
+    fn test_sync_cvrp_rebinds_after_silence_without_busy_storm() {
+        let frames = Arc::new(FrameStore::new());
+        let audio = Arc::new(AudioPlayer::new());
+        let (ev_tx, _ev_rx) = crossbeam_channel::unbounded();
+        let mut st = DockProtocolState::new();
+        let mut rx_buf = Vec::new();
+        let mut rx_pos = 0usize;
+        let mut sent_pkts: Vec<Vec<u8>> = Vec::new();
+
+        let make_cvrp = |corr_id: u64, vref: u64| -> Vec<u8> {
+            let mut pkt = Vec::with_capacity(36);
+            pkt.extend_from_slice(&36u32.to_le_bytes());
+            pkt.extend_from_slice(&MAGIC_SYNC.to_le_bytes());
+            pkt.extend_from_slice(&1u64.to_le_bytes());
+            pkt.extend_from_slice(&SYNC_CVRP.to_le_bytes());
+            pkt.extend_from_slice(&corr_id.to_le_bytes());
+            pkt.extend_from_slice(&vref.to_le_bytes());
+            pkt
+        };
+
+        // 1. Primary CVRP accepted
+        let vref1 = 0x1111_2222_3333_4444u64;
+        rx_buf.extend_from_slice(&make_cvrp(10, vref1));
+        drain_framed_packets(&mut rx_buf, &mut rx_pos, "iPad", &ev_tx, &mut st, &frames, &audio, &mut |p| {
+            sent_pkts.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(st.active_video_ref, vref1);
+        sent_pkts.clear();
+
+        // 2. Simulate dead/silent previous video stream (>= 1.5s without ASYN_FEED) -> new CVRP must rebind cleanly!
+        st.last_video_rx = Instant::now() - Duration::from_secs(2);
+        let vref2 = 0x5555_6666_7777_8888u64;
+        rx_buf.extend_from_slice(&make_cvrp(11, vref2));
+        drain_framed_packets(&mut rx_buf, &mut rx_pos, "iPad", &ev_tx, &mut st, &frames, &audio, &mut |p| {
+            sent_pkts.push(p.to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(st.active_video_ref, vref2);
+        assert_eq!(sent_pkts.len(), 2);
+        assert_eq!(sent_pkts[0].len(), 28, "must send 28B accept RPLY instead of 0xFFFFCD92 busy");
+        assert_eq!(sent_pkts[1], build_asyn_simple(ASYN_NEED, vref2));
     }
 }

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.0.29] - 2027-01-01
+- **Fix Recurring Mid-Session iOS/iPadOS USB Cable Disconnects (`src/usb_dock.rs`)**:
+  - Permanently disarmed `LowBitrateWatchdog` once a healthy `>=11.5 Mbps` stream is confirmed and gated cold-start checks on fresh incoming video frames, eliminating false-triggers on normal VBR dips (menus, lobbies, dark/loading screens) and removing the `WarmRefresh` CFG=5 teardown race that crashed iPadOS USB sessions.
+  - Cleared `cvrp_active` on cold-start `HPD0 -> HPD1` refresh and allowed `SYNC_CVRP` rebinding whenever the previous video ref has been silent `>=1.5s`, preventing the 60 Hz `Secondary SYNC cvrp` `0xFFFFCD92` rejection storm.
+- **UI Craft & Layout Overhaul (`src/ui/theme.rs`, `src/ui/mod.rs`, `src/ui/panels.rs`, `src/i18n.rs`)**:
+  - Kept the signature Midnight Sapphire (dark) & Ice-Blue (light) palette while centralizing all 65 previously hardcoded RGB values into `MacPalette` tokens and removing dark-mode card drop shadows.
+  - Standardized all chrome, bars, cards, buttons, inputs, and accordion panels onto a 4px spatial grid (`40px` Home bar, `36px` streaming bar, `28px` uniform row controls, `32px` primary actions) with nested radii (`12 -> 8 -> 6 -> 4`).
+  - Loaded native Windows monospace fonts (`CascadiaMono.ttf` / `consola.ttf`) for tabular technical telemetry (FPS, Mbps, recording & live timers, viewer counts, volume/filter percentages, shortcut keycaps) and introduced a consistent 6px studio tally indicator across the top bar, Home devices, Live Stream health, and Live Chat accounts.
+  - Replaced the 4-corner gradient `SX` tile with a flat monochrome brand mark, quieted the standby `Chat` toggle and idle toolbar icons, removed decorative icon/dingbat/italic clutter (`★`, `↻`, standalone `Bolt`, dead gradient/wave helpers), and updated all 7 languages to sentence-case headers with Android support and localized Live Chat tooltips.
+
 ## [0.0.28] - 2027-01-01
 - **Eliminate Recording & Live Stream 35 FPS Freeze-Stutters & 165 ms Video Lag (`src/recorder.rs`, `src/streamer.rs`, `src/state.rs`)**:
   - Raised Windows loopback rawvideo TCP `SO_SNDBUF` to `8 MB` (`configure_loopback_video_socket`) with full-frame non-blocking writes + `WSAPoll`, eliminating 70-per-frame `64 KB` AFD `WouldBlock` stalls (`p95` write time dropped `28×` from `31.4 ms` to `1.1 ms` on `2556×1180`) and removing `BELOW_NORMAL_PRIORITY_CLASS` starvation on the recorder FFmpeg process.

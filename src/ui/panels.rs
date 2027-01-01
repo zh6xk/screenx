@@ -9,8 +9,9 @@ use crate::state::{
     RecordQualityPreset, VSyncMode, VideoColorSpace, VideoRenderEngine,
 };
 use crate::ui::theme::{
-    MacPalette, UiIcon, accordion_section_card, drawer_header, ink_pill_button, paint_icon,
-    section_card, segment_button, semibold, tactile_pill_slider, tokens,
+    MacPalette, UiIcon, accordion_section_card, drawer_header, icon_tile_button, mono,
+    paint_tally_dot, primary_button, section_card, segment_button, semibold, tactile_pill_slider,
+    tokens,
 };
 use crate::streamer::{
     ChatEventKind, ChatMessage, LiveChatBuffer, LiveStreamHealthSnapshot, StreamPlatform,
@@ -289,7 +290,7 @@ pub fn draw_live_chat_panel(
 
     // Header: Live Chat title + vertically centered close button
     ui.horizontal(|ui| {
-        ui.set_min_height(26.0);
+        ui.set_min_height(28.0);
         ui.label(semibold(
             "Live Chat",
             tokens::text::TITLE,
@@ -298,7 +299,7 @@ pub fn draw_live_chat_panel(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .add_sized(
-                    Vec2::new(26.0, 26.0),
+                    Vec2::new(28.0, 28.0),
                     egui::Button::new(semibold("×", tokens::text::SECTION, palette.text_muted))
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE)
@@ -317,19 +318,21 @@ pub fn draw_live_chat_panel(
     ui.horizontal(|ui| {
         let gap = tokens::space::SM;
         let row_w = ui.available_width();
-        let clear_w = if row_w < 210.0 { 54.0 } else { 72.0 };
+        let clear_w = if row_w < 210.0 { 56.0 } else { 72.0 };
         let status_w = (row_w - clear_w - gap).max(76.0);
-        let compact = status_w < 130.0;
-        let (badge_lbl, badge_bg, badge_fg) = if live_ui.chat_listener_active {
+        let compact = status_w < 132.0;
+        let (badge_lbl, badge_bg, badge_stroke, badge_fg) = if live_ui.chat_listener_active {
             (
-                if compact { "Chat ON" } else { "Chat ON (Live)" },
-                palette.success,
+                if compact { "Chat ON" } else { "Chat ON · Live" },
+                palette.success_bg,
+                palette.success_bg,
                 Color32::WHITE,
             )
         } else {
             (
-                if compact { "Chat OFF" } else { "Chat OFF (Standby)" },
+                if compact { "Standby" } else { "Chat · Standby" },
                 palette.control_bg,
+                palette.border,
                 palette.text_secondary,
             )
         };
@@ -338,14 +341,7 @@ pub fn draw_live_chat_panel(
                 Vec2::new(status_w, 28.0),
                 egui::Button::new(semibold(badge_lbl, tokens::text::CAPTION, badge_fg))
                     .fill(badge_bg)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if live_ui.chat_listener_active {
-                            palette.success
-                        } else {
-                            palette.border
-                        },
-                    ))
+                    .stroke(Stroke::new(1.0, badge_stroke))
                     .corner_radius(CornerRadius::same(tokens::radius::MD)),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -362,9 +358,9 @@ pub fn draw_live_chat_panel(
                     tokens::text::CAPTION,
                     palette.text_secondary,
                 ))
-                    .fill(palette.control_bg)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
+                .fill(palette.control_bg)
+                .stroke(Stroke::new(1.0, palette.border))
+                .corner_radius(CornerRadius::same(tokens::radius::MD)),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
@@ -405,7 +401,7 @@ pub fn draw_live_chat_panel(
         let (dot_col, dot_tip) = if !logged_in {
             (palette.text_muted, t.lc_not_logged_in)
         } else if !live_ui.chat_listener_active {
-            (palette.accent, t.lc_ready_tip)
+            (palette.text_secondary, t.lc_ready_tip)
         } else if plat_segment.contains("terhubung") {
             (palette.success, t.lc_connected_tip)
         } else if plat_segment.contains("gagal")
@@ -417,13 +413,12 @@ pub fn draw_live_chat_panel(
         {
             (palette.danger, t.lc_failed_tip)
         } else {
-            (Color32::from_rgb(245, 158, 11), t.lc_connecting_tip)
+            (palette.warning, t.lc_connecting_tip)
         };
         ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
             paint_platform_logo(ui, plat);
-            let (dot_rect, dot_resp) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), egui::Sense::hover());
-            ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
-            dot_resp.on_hover_text(dot_tip);
+            paint_tally_dot(ui, dot_col).on_hover_text(dot_tip);
             let status_txt = if is_busy {
                 format!("{name}: {}", t.lc_logging_in)
             } else if logged_in {
@@ -440,45 +435,43 @@ pub fn draw_live_chat_panel(
             } else {
                 palette.text_muted
             };
-            let btn_w = if ui.available_width() < 160.0 { 54.0 } else { 64.0 };
+            let btn_w = if ui.available_width() < 160.0 { 56.0 } else { 64.0 };
             let text_w = (ui.available_width() - btn_w - tokens::space::SM).max(48.0);
-            ui.allocate_ui(Vec2::new(text_w, 26.0), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(status_txt)
-                            .size(tokens::text::CAPTION)
-                            .color(status_col),
-                    )
-                    .truncate(),
-                );
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(text_w, 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_txt)
+                                .size(tokens::text::CAPTION)
+                                .color(status_col),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (btn_lbl, btn_fill, btn_fg) = if logged_in {
-                    ("Logout", palette.control_bg, palette.text_secondary)
-                } else if is_busy {
-                    ("...", palette.control_bg, palette.text_muted)
+                let clicked = if !logged_in && !is_busy {
+                    primary_button(ui, "Login", palette, Vec2::new(btn_w, 24.0)).clicked()
                 } else {
-                    ("Login", palette.accent, Color32::WHITE)
-                };
-                if ui
-                    .add_enabled(
+                    let (btn_lbl, btn_fg) = if logged_in {
+                        ("Logout", palette.text_secondary)
+                    } else {
+                        ("...", palette.text_muted)
+                    };
+                    ui.add_enabled(
                         !is_busy,
                         egui::Button::new(semibold(btn_lbl, tokens::text::CAPTION, btn_fg))
                             .min_size(Vec2::new(btn_w, 24.0))
-                            .fill(btn_fill)
-                            .stroke(Stroke::new(
-                                1.0,
-                                if logged_in || is_busy {
-                                    palette.border
-                                } else {
-                                    palette.accent
-                                },
-                            ))
+                            .fill(palette.control_bg)
+                            .stroke(Stroke::new(1.0, palette.border))
                             .corner_radius(CornerRadius::same(tokens::radius::SM)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
-                {
+                };
+                if clicked {
                     if logged_in {
                         actions.chat_logout = Some(plat);
                     } else {
@@ -496,24 +489,24 @@ pub fn draw_live_chat_panel(
         );
     }
 
-    // Live viewer counter strip (YouTube / TikTok / Total)
+    // Live viewer counter strip (YouTube / TikTok / Total in tabular monospace)
     if live_ui.yt_viewers.is_some() || live_ui.tt_viewers.is_some() {
         Frame::new()
-            .fill(palette.control_bg)
+            .fill(palette.card_bg)
             .stroke(Stroke::new(1.0, palette.border))
             .corner_radius(CornerRadius::same(tokens::radius::SM))
-            .inner_margin(Margin::symmetric(8, 5))
+            .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(semibold(
-                        format!("{}:", t.lc_viewers),
-                        tokens::text::CAPTION,
-                        palette.text_secondary,
-                    ));
+                    ui.spacing_mut().item_spacing.x = tokens::space::SM;
+                    ui.label(
+                        RichText::new(format!("{}:", t.lc_viewers))
+                            .size(tokens::text::CAPTION)
+                            .color(palette.text_secondary),
+                    );
                     if let Some(yt_v) = live_ui.yt_viewers {
                         paint_platform_logo(ui, StreamPlatform::YouTube);
-                        ui.label(semibold(
+                        ui.label(mono(
                             yt_v.to_string(),
                             tokens::text::CAPTION,
                             palette.text_primary,
@@ -521,17 +514,17 @@ pub fn draw_live_chat_panel(
                     }
                     if let Some(tt_v) = live_ui.tt_viewers {
                         paint_platform_logo(ui, StreamPlatform::TikTok);
-                        ui.label(semibold(
+                        ui.label(mono(
                             tt_v.to_string(),
                             tokens::text::CAPTION,
                             palette.text_primary,
                         ));
                     }
                     if let (Some(y), Some(tk)) = (live_ui.yt_viewers, live_ui.tt_viewers) {
-                        ui.label(semibold(
-                            format!("• {}", y + tk),
+                        ui.label(mono(
+                            format!("· {}", y + tk),
                             tokens::text::CAPTION,
-                            palette.accent,
+                            palette.accent_text,
                         ));
                     }
                 });
@@ -596,34 +589,30 @@ pub fn draw_live_chat_panel(
                                 ui.label(
                                     RichText::new(format!("{} {}", msg.author, t.lc_joined))
                                         .size(tokens::text::CAPTION)
-                                        .italics()
                                         .color(palette.text_muted),
                                 );
                             });
                         }
                         ChatEventKind::Member => {
                             Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 26))
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(16, 185, 129, 95),
-                                ))
+                                .fill(palette.success_soft)
+                                .stroke(Stroke::new(1.0, palette.border))
                                 .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                .inner_margin(Margin::symmetric(7, 4))
+                                .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = tokens::space::XS;
                                         paint_platform_logo(ui, msg.platform);
                                         ui.label(semibold(
-                                            format!("★ {}", msg.author),
+                                            &msg.author,
                                             tokens::text::BODY,
-                                            Color32::from_rgb(52, 211, 153),
+                                            palette.success,
                                         ));
                                         if let Some(badge) = &msg.badge {
-                                            ui.label(semibold(
-                                                format!("[{badge}]"),
-                                                tokens::text::CAPTION,
-                                                Color32::from_rgb(16, 185, 129),
+                                            ui.label(mono(
+                                                badge,
+                                                tokens::text::MICRO,
+                                                palette.success,
                                             ));
                                         }
                                         if !msg.text.is_empty() {
@@ -638,13 +627,10 @@ pub fn draw_live_chat_panel(
                         }
                         ChatEventKind::Gift => {
                             Frame::new()
-                                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 30))
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    Color32::from_rgba_unmultiplied(245, 158, 11, 125),
-                                ))
+                                .fill(palette.warning_soft)
+                                .stroke(Stroke::new(1.0, palette.border))
                                 .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                .inner_margin(Margin::symmetric(7, 5))
+                                .inner_margin(Margin::symmetric(8, 4))
                                 .show(ui, |ui| {
                                     ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = tokens::space::XS;
@@ -652,15 +638,15 @@ pub fn draw_live_chat_panel(
                                         ui.label(semibold(
                                             &msg.author,
                                             tokens::text::BODY,
-                                            Color32::from_rgb(251, 191, 36),
+                                            palette.warning,
                                         ));
                                         if let Some(badge) = &msg.badge {
                                             Frame::new()
-                                                .fill(Color32::from_rgb(217, 119, 6))
-                                                .corner_radius(CornerRadius::same(4))
-                                                .inner_margin(Margin::symmetric(5, 1))
+                                                .fill(palette.warning_bg)
+                                                .corner_radius(CornerRadius::same(tokens::radius::XS))
+                                                .inner_margin(Margin::symmetric(4, 2))
                                                 .show(ui, |ui| {
-                                                    ui.label(semibold(
+                                                    ui.label(mono(
                                                         badge,
                                                         tokens::text::MICRO,
                                                         Color32::WHITE,
@@ -689,7 +675,7 @@ pub fn draw_live_chat_panel(
     }
 }
 
-/// WinRT OCR panel for copying text directly from the mirrored iPhone / iPad screen.
+/// WinRT OCR panel for copying text directly from the mirrored device screen.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_ocr_drawer(
     ui: &mut Ui,
@@ -719,7 +705,7 @@ pub fn draw_ocr_drawer(
                                 .color(palette.text_secondary),
                         );
                     });
-                } else if ink_pill_button(
+                } else if primary_button(
                     ui,
                     t.ocr_scan_btn,
                     palette,
@@ -746,30 +732,30 @@ pub fn draw_ocr_drawer(
             };
 
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} {} • {} • {} ms",
+                ui.label(mono(
+                    format!(
+                        "{} {} · {} · {} ms",
                         res.lines.len(),
                         t.ocr_lines_unit,
                         res.language,
                         res.duration_ms
-                    ))
-                    .size(tokens::text::CAPTION)
-                    .color(palette.text_secondary),
-                );
+                    ),
+                    tokens::text::MICRO,
+                    palette.text_secondary,
+                ));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !res.full_text.is_empty()
                         && ui
-                            .add(
+                            .add_sized(
+                                Vec2::new(76.0, 24.0),
                                 egui::Button::new(semibold(
                                     t.ocr_copy_all,
                                     tokens::text::CAPTION,
-                                    palette.accent,
+                                    palette.text_primary,
                                 ))
-                                .fill(palette.accent_soft)
-                                .stroke(Stroke::new(1.0, palette.accent))
-                                .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                .min_size(Vec2::new(78.0, 24.0)),
+                                .fill(palette.control_bg)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -795,8 +781,8 @@ pub fn draw_ocr_drawer(
                 Frame::new()
                     .fill(palette.card_bg)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(tokens::radius::LG))
-                    .inner_margin(Margin::symmetric(10, 7))
+                    .corner_radius(CornerRadius::same(tokens::radius::MD))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(
@@ -809,7 +795,8 @@ pub fn draw_ocr_drawer(
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
-                                    .add(
+                                    .add_sized(
+                                        Vec2::new(48.0, 24.0),
                                         egui::Button::new(semibold(
                                             t.ocr_copy,
                                             tokens::text::MICRO,
@@ -817,8 +804,7 @@ pub fn draw_ocr_drawer(
                                         ))
                                         .fill(palette.control_bg)
                                         .stroke(Stroke::new(1.0, palette.border))
-                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .min_size(Vec2::new(44.0, 22.0)),
+                                        .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
@@ -861,7 +847,7 @@ fn constrained_combo(
 ) {
     let w = slot_w.max(48.0);
     ui.allocate_ui_with_layout(
-        Vec2::new(w, 22.0),
+        Vec2::new(w, 28.0),
         Layout::left_to_right(Align::Center),
         |ui| {
             ui.set_min_width(w);
@@ -875,8 +861,7 @@ fn constrained_combo(
     );
 }
 
-/// Minimalist fresh-blue Settings inspector with single-open collapsible accordions
-/// plus a "Show All" / "Single" toggle so users can view all sections at once when desired.
+/// Settings inspector with single-open collapsible accordions plus a "Show all" / "Single" toggle.
 pub fn draw_display_drawer(
     ui: &mut Ui,
     palette: &MacPalette,
@@ -893,9 +878,9 @@ pub fn draw_display_drawer(
     let content_w = ui.available_width().max(120.0);
     ui.set_max_width(content_w);
 
-    // Compact single-row header: Settings title + Show All toggle + close button
+    // Compact single-row header: Settings title + Show all toggle + close button
     ui.horizontal(|ui| {
-        ui.set_min_height(26.0);
+        ui.set_min_height(28.0);
         ui.label(semibold(
             t.settings_title,
             tokens::text::TITLE,
@@ -905,7 +890,7 @@ pub fn draw_display_drawer(
             if dctx.show_close
                 && ui
                     .add_sized(
-                        Vec2::new(26.0, 26.0),
+                        Vec2::new(28.0, 28.0),
                         egui::Button::new(semibold("×", tokens::text::SECTION, palette.text_muted))
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE)
@@ -919,25 +904,25 @@ pub fn draw_display_drawer(
             let (lbl, fill, stroke, fg) = if accordion.show_all {
                 (
                     t.single_section,
-                    palette.accent,
-                    Stroke::NONE,
-                    Color32::WHITE,
+                    palette.control_hover,
+                    Stroke::new(1.0, palette.border_strong),
+                    palette.text_primary,
                 )
             } else {
                 (
                     t.show_all_sections,
-                    palette.accent_soft,
-                    Stroke::new(1.0, palette.accent),
-                    palette.accent,
+                    palette.control_bg,
+                    Stroke::new(1.0, palette.border),
+                    palette.text_secondary,
                 )
             };
             if ui
-                .add(
+                .add_sized(
+                    Vec2::new(68.0, 24.0),
                     egui::Button::new(semibold(lbl, tokens::text::MICRO, fg))
                         .fill(fill)
                         .stroke(stroke)
-                        .corner_radius(CornerRadius::same(tokens::radius::PILL))
-                        .min_size(Vec2::new(66.0, 22.0)),
+                        .corner_radius(CornerRadius::same(tokens::radius::SM)),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
@@ -946,7 +931,7 @@ pub fn draw_display_drawer(
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(tokens::space::SM);
 
     // Smooth damped mouse-wheel scrolling state persisted per session
     let scroll_id = egui::Id::unique("screenx-settings-scroll");
@@ -1003,16 +988,16 @@ pub fn draw_display_drawer(
                     accordion.is_open(SettingsSection::Devices),
                     || toggle_devices = true,
                     |ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = tokens::space::SM;
                     for dev in &ready_devices {
                         let is_active = dctx
                             .active_udid
                             .is_some_and(|a| crate::usb_dock::udids_match(a, &dev.id));
                         ui.horizontal(|ui| {
                             let row_w = ui.available_width();
-                            let name_w = (row_w - 116.0).max(48.0);
+                            let name_w = (row_w - 120.0).max(48.0);
                             ui.allocate_ui_with_layout(
-                                Vec2::new(name_w, 22.0),
+                                Vec2::new(name_w, 24.0),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.set_max_width(name_w);
@@ -1027,10 +1012,10 @@ pub fn draw_display_drawer(
                                 },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.spacing_mut().item_spacing.x = tokens::space::XS;
                                 if ui
                                     .add_sized(
-                                        Vec2::new(50.0, 21.0),
+                                        Vec2::new(56.0, 24.0),
                                         egui::Button::new(semibold(
                                             t.new_window_btn,
                                             tokens::text::MICRO,
@@ -1051,7 +1036,7 @@ pub fn draw_display_drawer(
                                     Frame::new()
                                         .fill(palette.success_soft)
                                         .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .inner_margin(Margin::symmetric(6, 2))
+                                        .inner_margin(Margin::symmetric(8, 2))
                                         .show(ui, |ui| {
                                             ui.label(semibold(
                                                 t.device_active,
@@ -1059,21 +1044,13 @@ pub fn draw_display_drawer(
                                                 palette.success,
                                             ));
                                         });
-                                } else if ui
-                                    .add_sized(
-                                        Vec2::new(48.0, 21.0),
-                                        egui::Button::new(semibold(
-                                            t.switch_device_btn,
-                                            tokens::text::MICRO,
-                                            Color32::WHITE,
-                                        ))
-                                        .fill(palette.accent)
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                        .truncate(),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
+                                } else if primary_button(
+                                    ui,
+                                    t.switch_device_btn,
+                                    palette,
+                                    Vec2::new(52.0, 24.0),
+                                )
+                                .clicked()
                                 {
                                     actions.switch_usb_device =
                                         Some((dev.id.clone(), dev.name.clone()));
@@ -1086,7 +1063,7 @@ pub fn draw_display_drawer(
                 if toggle_devices {
                     accordion.toggle(SettingsSection::Devices);
                 }
-                ui.add_space(6.0);
+                ui.add_space(tokens::space::SM);
             }
 
             // 1. VIDEO & GPU FILTERS
@@ -1099,13 +1076,13 @@ pub fn draw_display_drawer(
                 accordion.is_open(SettingsSection::Video),
                 || toggle_video = true,
                 |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().item_spacing.y = tokens::space::SM;
                 let row_gap = ui.spacing().item_spacing.x;
                 let label_w = 88.0;
                 let combo_w = (ui.available_width() - label_w - row_gap).max(80.0);
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, t.render_engine, palette.text_secondary);
+                    left_field_label(ui, label_w, 28.0, t.render_engine, palette.text_secondary);
                     constrained_combo(
                         ui,
                         combo_w,
@@ -1120,7 +1097,7 @@ pub fn draw_display_drawer(
                 });
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, t.vsync, palette.text_secondary);
+                    left_field_label(ui, label_w, 28.0, t.vsync, palette.text_secondary);
                     constrained_combo(
                         ui,
                         combo_w,
@@ -1135,7 +1112,7 @@ pub fn draw_display_drawer(
                 });
 
                 ui.horizontal(|ui| {
-                    left_field_label(ui, label_w, 22.0, t.decoder, palette.text_secondary);
+                    left_field_label(ui, label_w, 28.0, t.decoder, palette.text_secondary);
                     constrained_combo(
                         ui,
                         combo_w,
@@ -1150,9 +1127,9 @@ pub fn draw_display_drawer(
                 });
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    left_field_label(ui, label_w, 24.0, t.color_space, palette.text_secondary);
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(40.0);
+                    ui.spacing_mut().item_spacing.x = tokens::space::SM;
+                    left_field_label(ui, label_w, 28.0, t.color_space, palette.text_secondary);
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(40.0);
                     for cs in VideoColorSpace::ALL {
                         if segment_button(ui, cs.label(), settings.color_space == cs, palette, half_w)
                             .clicked()
@@ -1162,7 +1139,6 @@ pub fn draw_display_drawer(
                     }
                 });
 
-                ui.add_space(1.0);
                 ui.checkbox(&mut settings.anti_aliasing, t.anti_aliasing);
                 if ui
                     .checkbox(&mut settings.prefer_hevc_444, t.prefer_hevc_444)
@@ -1177,44 +1153,24 @@ pub fn draw_display_drawer(
                 {
                     actions.auto_trim_changed = Some(settings.dock_auto_trim_bars);
                 }
-                ui.horizontal(|ui| {
-                    let row_w = ui.available_width();
-                    let bolt_reserve = 18.0;
-                    let gap = ui.spacing().item_spacing.x;
-                    let chk_w = (row_w - bolt_reserve - gap).max(60.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(chk_w, 0.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_max_width(chk_w);
-                            let fc_resp = ui
-                                .checkbox(&mut settings.usb_fast_charge, t.usb_fast_charge)
-                                .on_hover_text(t.usb_fast_charge_tip);
-                            if fc_resp.changed() {
-                                actions.fast_charge_changed = Some(settings.usb_fast_charge);
-                            }
-                        },
-                    );
-                    let (bolt_r, _) =
-                        ui.allocate_exact_size(Vec2::splat(13.0), egui::Sense::hover());
-                    let bolt_col = if settings.usb_fast_charge {
-                        palette.amber_highlight
-                    } else {
-                        palette.text_muted
-                    };
-                    paint_icon(ui.painter(), bolt_r, UiIcon::Bolt, bolt_col);
-                });
+                if ui
+                    .checkbox(&mut settings.usb_fast_charge, t.usb_fast_charge)
+                    .on_hover_text(t.usb_fast_charge_tip)
+                    .changed()
+                {
+                    actions.fast_charge_changed = Some(settings.usb_fast_charge);
+                }
 
                 // Lightweight D3D11 GPU Pixel Shader Image Filters (0% CPU, 0 MB RAM)
                 let filters_modified = settings.filter_sharpness.abs() > 0.005
                     || settings.filter_brightness.abs() > 0.005
                     || settings.filter_vibrance.abs() > 0.005;
-                ui.add_space(2.0);
+                ui.add_space(tokens::space::XS);
                 egui::CollapsingHeader::new(
                     RichText::new(t.gpu_filters)
                         .size(tokens::text::CAPTION)
                         .color(if filters_modified {
-                            palette.accent
+                            palette.accent_text
                         } else {
                             palette.text_secondary
                         }),
@@ -1222,7 +1178,7 @@ pub fn draw_display_drawer(
                 .id_salt("gpu-image-filters")
                 .default_open(filters_modified)
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.spacing_mut().item_spacing.y = tokens::space::XS;
                     if filters_modified {
                         ui.horizontal(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1231,7 +1187,7 @@ pub fn draw_display_drawer(
                                         egui::Button::new(
                                             RichText::new(t.reset)
                                                 .size(tokens::text::MICRO)
-                                                .color(palette.accent),
+                                                .color(palette.accent_text),
                                         )
                                         .frame(false),
                                     )
@@ -1253,7 +1209,7 @@ pub fn draw_display_drawer(
                                 .color(palette.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(semibold(
+                            ui.label(mono(
                                 format!("{:.0}%", settings.filter_sharpness * 100.0),
                                 tokens::text::MICRO,
                                 palette.text_muted,
@@ -1269,7 +1225,7 @@ pub fn draw_display_drawer(
                                 .color(palette.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(semibold(
+                            ui.label(mono(
                                 format!("{:+.0}%", settings.filter_brightness * 100.0),
                                 tokens::text::MICRO,
                                 palette.text_muted,
@@ -1291,7 +1247,7 @@ pub fn draw_display_drawer(
                                 .color(palette.text_secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(semibold(
+                            ui.label(mono(
                                 format!("{:+.0}%", settings.filter_vibrance * 100.0),
                                 tokens::text::MICRO,
                                 palette.text_muted,
@@ -1312,7 +1268,7 @@ pub fn draw_display_drawer(
                 accordion.toggle(SettingsSection::Video);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(tokens::space::SM);
 
             // 2. AUDIO, RECORDING & INSTANT REPLAY
             let mut toggle_audio = false;
@@ -1324,16 +1280,16 @@ pub fn draw_display_drawer(
                 accordion.is_open(SettingsSection::AudioRecording),
                 || toggle_audio = true,
                 |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                let label_w = 64.0;
+                ui.spacing_mut().item_spacing.y = tokens::space::SM;
+                let label_w = 68.0;
 
                 // WASAPI Audio Output Device Selector (live hot-swap!)
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
-                    let refresh_w = 24.0;
+                    let refresh_w = 28.0;
                     let combo_w =
                         (ui.available_width() - label_w - refresh_w - gap * 2.0).max(60.0);
-                    left_field_label(ui, label_w, 22.0, t.audio_output, palette.text_secondary);
+                    left_field_label(ui, label_w, 28.0, t.audio_output, palette.text_secondary);
                     let current_audio_label = if settings.audio_output_device.trim().is_empty() {
                         t.audio_default.to_string()
                     } else {
@@ -1367,15 +1323,7 @@ pub fn draw_display_drawer(
                             }
                         },
                     );
-                    if ui
-                        .add_sized(
-                            Vec2::new(refresh_w, 22.0),
-                            egui::Button::new(semibold("↻", 12.0, palette.text_secondary))
-                                .fill(palette.control_bg)
-                                .stroke(Stroke::new(1.0, palette.border))
-                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    if icon_tile_button(ui, UiIcon::Reconnect, false, true, palette, refresh_w)
                         .clicked()
                     {
                         actions.refresh_audio_devices = true;
@@ -1385,9 +1333,9 @@ pub fn draw_display_drawer(
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut settings.audio_muted, t.mute_audio);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(semibold(
+                        ui.label(mono(
                             format!("{:.0}%", settings.audio_volume * 100.0),
-                            tokens::text::CAPTION,
+                            tokens::text::MICRO,
                             palette.text_secondary,
                         ));
                     });
@@ -1401,8 +1349,8 @@ pub fn draw_display_drawer(
                 );
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let third_w = ((ui.available_width() - 10.0) / 3.0).max(40.0);
+                    ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                    let third_w = ((ui.available_width() - tokens::space::SM) / 3.0).max(40.0);
                     for mode in [
                         RecordMicMode::PhoneOnly,
                         RecordMicMode::LaptopMic,
@@ -1428,9 +1376,9 @@ pub fn draw_display_drawer(
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut settings.mic_muted, t.mic_mute);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(semibold(
+                            ui.label(mono(
                                 format!("{:.0}%", settings.mic_volume * 100.0),
-                                tokens::text::CAPTION,
+                                tokens::text::MICRO,
                                 palette.text_secondary,
                             ));
                         });
@@ -1454,9 +1402,9 @@ pub fn draw_display_drawer(
                                 None => "Off".to_string(),
                                 Some(db) => format!("{db:.0} dB"),
                             };
-                            ui.label(semibold(
+                            ui.label(mono(
                                 gate_lbl,
-                                tokens::text::CAPTION,
+                                tokens::text::MICRO,
                                 palette.text_secondary,
                             ));
                         });
@@ -1472,9 +1420,9 @@ pub fn draw_display_drawer(
 
                 // Recording Quality Preset (Balanced / High / Ultra)
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    left_field_label(ui, label_w, 24.0, t.record_quality, palette.text_secondary);
-                    let seg_w = ((ui.available_width() - 8.0) / 3.0).max(36.0);
+                    ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                    left_field_label(ui, label_w, 28.0, t.record_quality, palette.text_secondary);
+                    let seg_w = ((ui.available_width() - tokens::space::SM) / 3.0).max(36.0);
                     for preset in RecordQualityPreset::ALL {
                         if segment_button(
                             ui,
@@ -1494,7 +1442,7 @@ pub fn draw_display_drawer(
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
                     let combo_w = (ui.available_width() - label_w - gap).max(70.0);
-                    left_field_label(ui, label_w, 22.0, t.record_encoder, palette.text_secondary);
+                    left_field_label(ui, label_w, 28.0, t.record_encoder, palette.text_secondary);
                     constrained_combo(
                         ui,
                         combo_w,
@@ -1520,18 +1468,18 @@ pub fn draw_display_drawer(
                     }
                     if settings.replay_enabled && dctx.replay_buffered_secs >= 1.0 {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.0}s", dctx.replay_buffered_secs))
-                                    .size(tokens::text::MICRO)
-                                    .color(palette.success),
-                            );
+                            ui.label(mono(
+                                format!("{:.0}s", dctx.replay_buffered_secs),
+                                tokens::text::MICRO,
+                                palette.success,
+                            ));
                         });
                     }
                 });
                 if settings.replay_enabled {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let dur_w = 38.0;
+                        ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                        let dur_w = 40.0;
                         for secs in [15u16, 30, 60] {
                             let lbl = format!("{secs}s");
                             if segment_button(
@@ -1574,7 +1522,7 @@ pub fn draw_display_drawer(
                                 })
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                .min_size(Vec2::new(save_w, 24.0))
+                                .min_size(Vec2::new(save_w, 28.0))
                                 .truncate(),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1617,7 +1565,7 @@ pub fn draw_display_drawer(
                                     egui::Button::new(
                                         RichText::new(t.reset)
                                             .size(tokens::text::MICRO)
-                                            .color(palette.accent),
+                                            .color(palette.accent_text),
                                     )
                                     .frame(false),
                                 )
@@ -1631,21 +1579,17 @@ pub fn draw_display_drawer(
                     }
                 });
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(&short_dir_str)
-                            .size(tokens::text::MICRO)
-                            .color(palette.text_secondary),
-                    )
-                    .truncate(),
+                    egui::Label::new(mono(&short_dir_str, tokens::text::MICRO, palette.text_secondary))
+                        .truncate(),
                 )
                 .on_hover_text(&full_dir_str);
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
+                    ui.spacing_mut().item_spacing.x = tokens::space::SM;
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(56.0);
                     if ui
                         .add_sized(
-                            Vec2::new(half_w, 26.0),
+                            Vec2::new(half_w, 28.0),
                             egui::Button::new(semibold(
                                 t.choose_folder,
                                 tokens::text::CAPTION,
@@ -1664,7 +1608,7 @@ pub fn draw_display_drawer(
                     }
                     if ui
                         .add_sized(
-                            Vec2::new(half_w, 26.0),
+                            Vec2::new(half_w, 28.0),
                             egui::Button::new(semibold(
                                 t.open_folder,
                                 tokens::text::CAPTION,
@@ -1685,13 +1629,13 @@ pub fn draw_display_drawer(
 
                 // Quick actions: Virtual Camera & OCR
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
+                    ui.spacing_mut().item_spacing.x = tokens::space::SM;
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(56.0);
 
                     let (vcam_fill, vcam_stroke, vcam_fg, vcam_lbl) = if dctx.vcam_active {
                         (
-                            palette.success,
-                            Stroke::new(1.0, palette.success),
+                            palette.success_bg,
+                            Stroke::new(1.0, palette.success_bg),
                             Color32::WHITE,
                             t.vcam_on,
                         )
@@ -1705,7 +1649,7 @@ pub fn draw_display_drawer(
                     };
                     if ui
                         .add_sized(
-                            Vec2::new(half_w, 26.0),
+                            Vec2::new(half_w, 28.0),
                             egui::Button::new(semibold(vcam_lbl, tokens::text::CAPTION, vcam_fg))
                                 .fill(vcam_fill)
                                 .stroke(vcam_stroke)
@@ -1722,7 +1666,7 @@ pub fn draw_display_drawer(
                     let ocr_btn = ui
                         .add_enabled_ui(dctx.has_video, |ui| {
                             ui.add_sized(
-                                Vec2::new(half_w, 26.0),
+                                Vec2::new(half_w, 28.0),
                                 egui::Button::new(semibold(
                                     t.copy_text_ocr,
                                     tokens::text::CAPTION,
@@ -1750,7 +1694,7 @@ pub fn draw_display_drawer(
                 accordion.toggle(SettingsSection::AudioRecording);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(tokens::space::SM);
 
             // 2b. LIVE STREAM (Multi-Stream RTMP + Lightweight Live Chat)
             let is_live = matches!(
@@ -1773,13 +1717,13 @@ pub fn draw_display_drawer(
                 |ui| {
                     ui.spacing_mut().item_spacing =
                         Vec2::new(tokens::space::SM, tokens::space::SM);
-                    let short_label_w = 28.0;
-                    let setting_label_w = 60.0;
+                    let short_label_w = 32.0;
+                    let setting_label_w = 68.0;
 
                     ui.horizontal(|ui| {
                         ui.label(semibold(
                             t.ls_destinations,
-                            tokens::text::LABEL,
+                            tokens::text::BODY,
                             palette.text_primary,
                         ));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1790,7 +1734,7 @@ pub fn draw_display_drawer(
                             };
                             if ui
                                 .add_sized(
-                                    Vec2::new(82.0, 24.0),
+                                    Vec2::new(84.0, 24.0),
                                     egui::Button::new(semibold(
                                         eye_lbl,
                                         tokens::text::CAPTION,
@@ -1799,7 +1743,7 @@ pub fn draw_display_drawer(
                                     .wrap_mode(egui::TextWrapMode::Extend)
                                     .fill(palette.control_bg)
                                     .stroke(Stroke::new(1.0, palette.border))
-                                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
+                                    .corner_radius(CornerRadius::same(tokens::radius::SM)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
@@ -1818,13 +1762,13 @@ pub fn draw_display_drawer(
                                     left_field_label(
                                         ui,
                                         short_label_w,
-                                        24.0,
+                                        28.0,
                                         "URL",
                                         palette.text_secondary,
                                     );
                                     let input_w = (ui.available_width() - gap).max(120.0);
                                     let url_resp = ui.add_sized(
-                                        Vec2::new(input_w, 24.0),
+                                        Vec2::new(input_w, 28.0),
                                         egui::TextEdit::singleline(&mut target.server_url)
                                             .hint_text("rtmps://..."),
                                     );
@@ -1837,13 +1781,13 @@ pub fn draw_display_drawer(
                                     left_field_label(
                                         ui,
                                         short_label_w,
-                                        24.0,
+                                        28.0,
                                         "Key",
                                         palette.text_secondary,
                                     );
                                     let input_w = (ui.available_width() - gap).max(120.0);
                                     ui.add_sized(
-                                        Vec2::new(input_w, 24.0),
+                                        Vec2::new(input_w, 28.0),
                                         egui::TextEdit::singleline(&mut target.stream_key)
                                             .password(!live_ui.show_key)
                                             .hint_text("••••-••••-••••"),
@@ -1855,20 +1799,20 @@ pub fn draw_display_drawer(
                                     if !has_embedded && !live_ui.yt_oauth_logged_in {
                                         ui.horizontal(|ui| {
                                             let gap = tokens::space::SM;
-                                            left_field_label(ui, short_label_w, 24.0, "CID", palette.text_muted);
+                                            left_field_label(ui, short_label_w, 28.0, "CID", palette.text_muted);
                                             let w = (ui.available_width() - gap).max(110.0);
                                             ui.add_sized(
-                                                Vec2::new(w, 24.0),
+                                                Vec2::new(w, 28.0),
                                                 egui::TextEdit::singleline(&mut live_ui.yt_oauth_client_id)
                                                     .hint_text("Google OAuth Client ID"),
                                             );
                                         });
                                         ui.horizontal(|ui| {
                                             let gap = tokens::space::SM;
-                                            left_field_label(ui, short_label_w, 24.0, "Sec", palette.text_muted);
+                                            left_field_label(ui, short_label_w, 28.0, "Sec", palette.text_muted);
                                             let w = (ui.available_width() - gap).max(110.0);
                                             ui.add_sized(
-                                                Vec2::new(w, 24.0),
+                                                Vec2::new(w, 28.0),
                                                 egui::TextEdit::singleline(&mut live_ui.yt_oauth_client_secret)
                                                     .password(true)
                                                     .hint_text(t.ls_client_secret_hint),
@@ -1881,27 +1825,20 @@ pub fn draw_display_drawer(
                                         let btn_w = (ui.available_width() - studio_w - gap).max(90.0);
                                         if live_ui.yt_oauth_logged_in {
                                             let half = ((btn_w - gap) * 0.5).max(50.0);
-                                            if ui
-                                                .add_sized(
-                                                    Vec2::new(half, 24.0),
-                                                    egui::Button::new(semibold(
-                                                        t.ls_fetch_key,
-                                                        tokens::text::CAPTION,
-                                                        Color32::WHITE,
-                                                    ))
-                                                    .fill(palette.accent)
-                                                    .stroke(Stroke::new(1.0, palette.accent))
-                                                    .corner_radius(CornerRadius::same(tokens::radius::SM)),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(t.ls_fetch_key_tip)
-                                                .clicked()
+                                            if primary_button(
+                                                ui,
+                                                t.ls_fetch_key,
+                                                palette,
+                                                Vec2::new(half, 28.0),
+                                            )
+                                            .on_hover_text(t.ls_fetch_key_tip)
+                                            .clicked()
                                             {
                                                 actions.yt_oauth_fetch_key = true;
                                             }
                                             if ui
                                                 .add_sized(
-                                                    Vec2::new(half, 24.0),
+                                                    Vec2::new(half, 28.0),
                                                     egui::Button::new(semibold(
                                                         "Logout",
                                                         tokens::text::CAPTION,
@@ -1909,7 +1846,7 @@ pub fn draw_display_drawer(
                                                     ))
                                                     .fill(palette.control_bg)
                                                     .stroke(Stroke::new(1.0, palette.border))
-                                                    .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
@@ -1919,42 +1856,35 @@ pub fn draw_display_drawer(
                                         } else if live_ui.yt_oauth_waiting {
                                             if ui
                                                 .add_sized(
-                                                    Vec2::new(btn_w, 24.0),
+                                                    Vec2::new(btn_w, 28.0),
                                                     egui::Button::new(semibold(
                                                         t.cancel,
                                                         tokens::text::CAPTION,
                                                         Color32::WHITE,
                                                     ))
-                                                    .fill(palette.danger)
-                                                    .stroke(Stroke::new(1.0, palette.danger))
-                                                    .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                    .fill(palette.danger_bg)
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                                 )
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                 .clicked()
                                             {
                                                 actions.yt_oauth_cancel = true;
                                             }
-                                        } else if ui
-                                            .add_sized(
-                                                Vec2::new(btn_w, 24.0),
-                                                egui::Button::new(semibold(
-                                                    t.ls_sign_in_google,
-                                                    tokens::text::CAPTION,
-                                                    Color32::WHITE,
-                                                ))
-                                                .fill(palette.accent)
-                                                .stroke(Stroke::new(1.0, palette.accent))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(t.ls_sign_in_google_tip)
-                                            .clicked()
+                                        } else if primary_button(
+                                            ui,
+                                            t.ls_sign_in_google,
+                                            palette,
+                                            Vec2::new(btn_w, 28.0),
+                                        )
+                                        .on_hover_text(t.ls_sign_in_google_tip)
+                                        .clicked()
                                         {
                                             actions.yt_oauth_login = true;
                                         }
                                         if ui
                                             .add_sized(
-                                                Vec2::new(studio_w, 24.0),
+                                                Vec2::new(studio_w, 28.0),
                                                 egui::Button::new(semibold(
                                                     "Studio",
                                                     tokens::text::CAPTION,
@@ -1963,7 +1893,7 @@ pub fn draw_display_drawer(
                                                 .wrap_mode(egui::TextWrapMode::Extend)
                                                 .fill(palette.control_bg)
                                                 .stroke(Stroke::new(1.0, palette.border))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(t.ls_open_studio_tip)
@@ -2011,24 +1941,24 @@ pub fn draw_display_drawer(
                                 if target.platform == StreamPlatform::TikTok {
                                     ui.add_space(tokens::space::XS);
                                     ui.label(semibold(
-                                        "Streamlabs TikTok Token",
+                                        "Streamlabs TikTok token",
                                         tokens::text::CAPTION,
                                         palette.text_secondary,
                                     ));
                                     ui.horizontal(|ui| {
                                         let gap = tokens::space::XS;
-                                        let eye_w = 50.0;
+                                        let eye_w = 52.0;
                                         let tok_w = (ui.available_width() - eye_w - gap).max(90.0);
                                         ui.add_sized(
-                                            Vec2::new(tok_w, 24.0),
+                                            Vec2::new(tok_w, 28.0),
                                             egui::TextEdit::singleline(&mut live_ui.tt_slabs_token)
                                                 .password(!live_ui.tt_slabs_show_token)
-                                                .hint_text("Paste token / Load below..."),
+                                                .hint_text("Paste token / Load below"),
                                         );
                                         let eye_txt = if live_ui.tt_slabs_show_token { "Hide" } else { "Show" };
                                         if ui
                                             .add_sized(
-                                                Vec2::new(eye_w, 24.0),
+                                                Vec2::new(eye_w, 28.0),
                                                 egui::Button::new(semibold(
                                                     eye_txt,
                                                     tokens::text::CAPTION,
@@ -2036,7 +1966,7 @@ pub fn draw_display_drawer(
                                                 ))
                                                 .fill(palette.control_bg)
                                                 .stroke(Stroke::new(1.0, palette.border))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
@@ -2048,16 +1978,16 @@ pub fn draw_display_drawer(
                                         let gap = tokens::space::XS;
                                         let third = ((ui.available_width() - gap * 2.0) / 3.0).max(52.0);
                                         if ui
-                                            .add(
+                                            .add_sized(
+                                                Vec2::new(third, 28.0),
                                                 egui::Button::new(semibold(
                                                     "Load PC",
                                                     tokens::text::CAPTION,
                                                     palette.text_primary,
                                                 ))
-                                                .min_size(Vec2::new(third, 24.0))
                                                 .fill(palette.control_bg)
                                                 .stroke(Stroke::new(1.0, palette.border))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(t.ls_tt_load_pc_tip)
@@ -2066,28 +1996,28 @@ pub fn draw_display_drawer(
                                             actions.tt_slabs_load_pc = true;
                                         }
                                         let (web_lbl, web_fill, web_fg) = if live_ui.tt_slabs_oauth_waiting {
-                                            (t.cancel, palette.danger, Color32::WHITE)
+                                            (t.cancel, palette.danger_bg, Color32::WHITE)
                                         } else {
                                             ("Load Web", palette.control_bg, palette.text_primary)
                                         };
                                         if ui
-                                            .add(
+                                            .add_sized(
+                                                Vec2::new(third, 28.0),
                                                 egui::Button::new(semibold(
                                                     web_lbl,
                                                     tokens::text::CAPTION,
                                                     web_fg,
                                                 ))
-                                                .min_size(Vec2::new(third, 24.0))
                                                 .fill(web_fill)
                                                 .stroke(Stroke::new(
                                                     1.0,
                                                     if live_ui.tt_slabs_oauth_waiting {
-                                                        palette.danger
+                                                        palette.danger_bg
                                                     } else {
                                                         palette.border
                                                     },
                                                 ))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(if live_ui.tt_slabs_oauth_waiting {
@@ -2103,18 +2033,27 @@ pub fn draw_display_drawer(
                                                 actions.tt_slabs_load_web = true;
                                             }
                                         }
+                                        let can_verify = !live_ui.tt_slabs_token.trim().is_empty();
                                         if ui
                                             .add_enabled(
-                                                !live_ui.tt_slabs_token.trim().is_empty(),
+                                                can_verify,
                                                 egui::Button::new(semibold(
                                                     "Verify",
                                                     tokens::text::CAPTION,
-                                                    Color32::WHITE,
+                                                    if can_verify {
+                                                        Color32::WHITE
+                                                    } else {
+                                                        palette.text_muted
+                                                    },
                                                 ))
-                                                .min_size(Vec2::new(third, 24.0))
-                                                .fill(palette.accent)
-                                                .stroke(Stroke::new(1.0, palette.accent))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                .min_size(Vec2::new(third, 28.0))
+                                                .fill(if can_verify {
+                                                    palette.accent
+                                                } else {
+                                                    palette.control_bg
+                                                })
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(t.ls_tt_verify_tip)
@@ -2141,22 +2080,15 @@ pub fn draw_display_drawer(
                                         if !acc.can_go_live {
                                             ui.horizontal(|ui| {
                                                 let gap = tokens::space::XS;
-                                                let status_w = 70.0;
+                                                let status_w = 72.0;
                                                 let apply_w = (ui.available_width() - status_w - gap).max(96.0);
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(semibold(
-                                                            t.ls_apply_tiktok,
-                                                            tokens::text::CAPTION,
-                                                            Color32::WHITE,
-                                                        ))
-                                                        .min_size(Vec2::new(apply_w, 24.0))
-                                                        .fill(palette.accent)
-                                                        .stroke(Stroke::new(1.0, palette.accent))
-                                                        .corner_radius(CornerRadius::same(tokens::radius::SM)),
-                                                    )
-                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                    .clicked()
+                                                if primary_button(
+                                                    ui,
+                                                    t.ls_apply_tiktok,
+                                                    palette,
+                                                    Vec2::new(apply_w, 28.0),
+                                                )
+                                                .clicked()
                                                 {
                                                     actions.open_live_chat = Some(
                                                         "https://www.tiktok.com/falcon/live_g/live_access_pc_apply/intro/index.html?id=GL6399433079641606942&lang=en-US"
@@ -2164,16 +2096,16 @@ pub fn draw_display_drawer(
                                                     );
                                                 }
                                                 if ui
-                                                    .add(
+                                                    .add_sized(
+                                                        Vec2::new(status_w, 28.0),
                                                         egui::Button::new(semibold(
                                                             t.ls_check_status,
                                                             tokens::text::CAPTION,
                                                             palette.text_primary,
                                                         ))
-                                                        .min_size(Vec2::new(status_w, 24.0))
                                                         .fill(palette.control_bg)
                                                         .stroke(Stroke::new(1.0, palette.border))
-                                                        .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                        .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                                     )
                                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                                                     .clicked()
@@ -2202,21 +2134,21 @@ pub fn draw_display_drawer(
                                     }
                                     ui.horizontal(|ui| {
                                         let gap = tokens::space::SM;
-                                        left_field_label(ui, short_label_w, 24.0, t.ls_title, palette.text_muted);
+                                        left_field_label(ui, short_label_w, 28.0, t.ls_title, palette.text_muted);
                                         let w = (ui.available_width() - gap).max(110.0);
                                         ui.add_sized(
-                                            Vec2::new(w, 24.0),
+                                            Vec2::new(w, 28.0),
                                             egui::TextEdit::singleline(&mut live_ui.tt_slabs_title)
                                                 .hint_text(t.ls_title_hint),
                                         );
                                     });
                                     ui.horizontal(|ui| {
                                         let gap = tokens::space::XS;
-                                        left_field_label(ui, short_label_w, 24.0, "Game", palette.text_muted);
-                                        let search_w = 46.0;
+                                        left_field_label(ui, short_label_w, 28.0, "Game", palette.text_muted);
+                                        let search_w = 52.0;
                                         let w = (ui.available_width() - search_w - gap).max(70.0);
                                         ui.add_sized(
-                                            Vec2::new(w, 24.0),
+                                            Vec2::new(w, 28.0),
                                             egui::TextEdit::singleline(&mut live_ui.tt_slabs_game_query)
                                                 .hint_text(t.ls_search_game_hint),
                                         );
@@ -2228,10 +2160,10 @@ pub fn draw_display_drawer(
                                                     tokens::text::CAPTION,
                                                     palette.text_primary,
                                                 ))
-                                                .min_size(Vec2::new(search_w, 24.0))
+                                                .min_size(Vec2::new(search_w, 28.0))
                                                 .fill(palette.control_bg)
                                                 .stroke(Stroke::new(1.0, palette.border))
-                                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
+                                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .clicked()
@@ -2279,15 +2211,17 @@ pub fn draw_display_drawer(
                             left_field_label(
                                 ui,
                                 setting_label_w,
-                                24.0,
+                                28.0,
                                 t.ls_resolution,
                                 palette.text_secondary,
                             );
                             let combo_w = (ui.available_width() - gap).max(96.0);
-                            egui::ComboBox::from_id_salt("live-stream-resolution")
-                                .selected_text(live_ui.resolution.label())
-                                .width(combo_w)
-                                .show_ui(ui, |ui| {
+                            constrained_combo(
+                                ui,
+                                combo_w,
+                                "live-stream-resolution",
+                                live_ui.resolution.label(),
+                                |ui| {
                                     for res in StreamResolution::ALL {
                                         ui.selectable_value(
                                             &mut live_ui.resolution,
@@ -2295,7 +2229,8 @@ pub fn draw_display_drawer(
                                             res.label(),
                                         );
                                     }
-                                });
+                                },
+                            );
                         });
                     });
 
@@ -2305,15 +2240,18 @@ pub fn draw_display_drawer(
                             left_field_label(
                                 ui,
                                 setting_label_w,
-                                24.0,
+                                28.0,
                                 "Bitrate",
                                 palette.text_secondary,
                             );
                             let combo_w = (ui.available_width() - gap).max(96.0);
-                            egui::ComboBox::from_id_salt("live-stream-bitrate")
-                                .selected_text(format!("{} kbps", live_ui.video_bitrate_kbps))
-                                .width(combo_w)
-                                .show_ui(ui, |ui| {
+                            let cur_br = format!("{} kbps", live_ui.video_bitrate_kbps);
+                            constrained_combo(
+                                ui,
+                                combo_w,
+                                "live-stream-bitrate",
+                                &cur_br,
+                                |ui| {
                                     for kbps in [2500u32, 3500, 4500, 6000, 8000, 9000, 12000, 15000, 18000] {
                                         ui.selectable_value(
                                             &mut live_ui.video_bitrate_kbps,
@@ -2321,72 +2259,50 @@ pub fn draw_display_drawer(
                                             format!("{kbps} kbps"),
                                         );
                                     }
-                                });
+                                },
+                            );
                         });
                     });
 
-                    ui.horizontal(|ui| {
-                        let gap = tokens::space::SM;
-                        left_field_label(
-                            ui,
-                            setting_label_w,
-                            24.0,
-                            "FPS",
-                            palette.text_secondary,
-                        );
-                        let half_w = ((ui.available_width() - gap) * 0.5).max(48.0);
-                        for fps in [30u32, 60] {
-                            let active = live_ui.fps == fps;
-                            if ui
-                                .add_enabled(
-                                    !is_live,
-                                    egui::Button::new(semibold(
-                                        format!("{fps} fps"),
-                                        tokens::text::CAPTION,
-                                        if active {
-                                            Color32::WHITE
-                                        } else {
-                                            palette.text_primary
-                                        },
-                                    ))
-                                    .min_size(Vec2::new(half_w, 24.0))
-                                    .fill(if active {
-                                        palette.accent
-                                    } else {
-                                        palette.control_bg
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if active {
-                                            palette.accent
-                                        } else {
-                                            palette.border
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
-                                )
-                                .clicked()
-                            {
-                                live_ui.fps = fps;
+                    ui.add_enabled_ui(!is_live, |ui| {
+                        ui.horizontal(|ui| {
+                            let gap = tokens::space::SM;
+                            left_field_label(
+                                ui,
+                                setting_label_w,
+                                28.0,
+                                "FPS",
+                                palette.text_secondary,
+                            );
+                            let half_w = ((ui.available_width() - gap) * 0.5).max(48.0);
+                            for fps in [30u32, 60] {
+                                let lbl = format!("{fps} fps");
+                                if segment_button(ui, &lbl, live_ui.fps == fps, palette, half_w)
+                                    .clicked()
+                                {
+                                    live_ui.fps = fps;
+                                }
                             }
-                        }
+                        });
                     });
 
-                    // Optional Auto-Start Live Chat (RAM Opsi 1: off saves ~70-250 MB RAM while live)
+                    // Optional Auto-Start Live Chat (off saves ~70-250 MB RAM while live)
                     ui.checkbox(&mut settings.auto_live_chat, t.ls_auto_live_chat)
                         .on_hover_text(t.ls_auto_live_chat_tip);
 
-                    // Status indicator
-                    let (status_text, status_color) = match &live_ui.status {
-                        StreamStatus::Offline => ("Offline".to_string(), palette.text_muted),
-                        StreamStatus::Connecting => (t.ls_connecting.to_string(), palette.accent),
+                    // Studio tally status line
+                    let (status_text, status_color, use_mono) = match &live_ui.status {
+                        StreamStatus::Offline => ("Offline".to_string(), palette.text_muted, false),
+                        StreamStatus::Connecting => {
+                            (t.ls_connecting.to_string(), palette.accent_text, false)
+                        }
                         StreamStatus::Live => {
                             let mins = live_ui.elapsed_secs / 60;
                             let secs = live_ui.elapsed_secs % 60;
                             let enc = if live_ui.active_encoder.is_empty() {
                                 String::new()
                             } else {
-                                format!(" • {}", live_ui.active_encoder)
+                                format!(" · {}", live_ui.active_encoder)
                             };
                             let n = live_ui.active_target_count.max(1);
                             let dest = if n == 1 {
@@ -2395,33 +2311,35 @@ pub fn draw_display_drawer(
                                 t.ls_target_plural
                             };
                             (
-                                format!("LIVE {mins:02}:{secs:02} • {n} {dest}{enc}"),
+                                format!("LIVE {mins:02}:{secs:02} · {n} {dest}{enc}"),
                                 palette.danger,
+                                true,
                             )
                         }
                         StreamStatus::Reconnecting { attempt } => (
                             format!("{} ({attempt}/3)...", t.ls_reconnecting),
                             palette.warning,
+                            false,
                         ),
-                        StreamStatus::Error(msg) => (format!("Error: {msg}"), palette.danger),
+                        StreamStatus::Error(msg) => (format!("Error: {msg}"), palette.danger, false),
                     };
                     ui.horizontal(|ui| {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(8.0, 14.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.5, status_color);
-                        ui.label(
+                        paint_tally_dot(ui, status_color);
+                        let rt = if use_mono {
+                            mono(status_text, tokens::text::MICRO, status_color)
+                        } else {
                             RichText::new(status_text)
                                 .size(tokens::text::CAPTION)
-                                .color(status_color),
-                        );
+                                .color(status_color)
+                        };
+                        ui.label(rt);
                     });
 
-                    // Real-time Live Stream Health telemetry & per-platform indicator dots
+                    // Real-time Live Stream Health telemetry in tabular monospace & per-platform tally dots
                     if is_live {
                         let h = &live_ui.health;
                         ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.x = tokens::space::SM;
                             let br_lbl = if h.bitrate_kbps > 0 {
                                 format!("{} kbps", h.bitrate_kbps)
                             } else {
@@ -2432,25 +2350,25 @@ pub fn draw_display_drawer(
                             } else {
                                 "-- fps".to_string()
                             };
-                            ui.label(
-                                RichText::new(format!("{br_lbl} • {fps_lbl}"))
-                                    .size(tokens::text::CAPTION)
-                                    .color(palette.text_secondary),
-                            );
+                            ui.label(mono(
+                                format!("{br_lbl} · {fps_lbl}"),
+                                tokens::text::MICRO,
+                                palette.text_secondary,
+                            ));
                             let drop_col = if h.dropped_frames > 0 {
                                 palette.warning
                             } else {
                                 palette.text_muted
                             };
-                            ui.label(
-                                RichText::new(format!("drop {}", h.dropped_frames))
-                                    .size(tokens::text::CAPTION)
-                                    .color(drop_col),
-                            );
+                            ui.label(mono(
+                                format!("drop {}", h.dropped_frames),
+                                tokens::text::MICRO,
+                                drop_col,
+                            ));
                         });
                         if !h.targets.is_empty() {
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.spacing_mut().item_spacing.x = tokens::space::SM;
                                 for (plat, t_state) in &h.targets {
                                     let dot_c = match t_state {
                                         TargetHealth::Healthy => palette.success,
@@ -2459,12 +2377,8 @@ pub fn draw_display_drawer(
                                         TargetHealth::Connecting => palette.accent,
                                     };
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 3.0;
-                                        let (dr, _) = ui.allocate_exact_size(
-                                            Vec2::new(7.0, 12.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().circle_filled(dr.center(), 3.2, dot_c);
+                                        ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                                        paint_tally_dot(ui, dot_c);
                                         ui.label(semibold(
                                             plat.short_label(),
                                             tokens::text::CAPTION,
@@ -2485,24 +2399,27 @@ pub fn draw_display_drawer(
 
                     ui.add_space(tokens::space::XS);
 
-                    // Primary action: Start / Stop Live (32pt height for clear hierarchy)
-                    let (btn_lbl, btn_fill) = if is_live {
-                        (t.ls_stop_live, palette.danger)
-                    } else {
-                        (t.ls_start_live, palette.accent)
-                    };
+                    // Primary action: off-white Start Live, high-contrast danger Stop Live
                     let btn_w = ui.available_width().max(88.0);
-                    if ui
-                        .add_sized(
+                    let clicked = if is_live {
+                        ui.add_sized(
                             Vec2::new(btn_w, 32.0),
-                            egui::Button::new(semibold(btn_lbl, tokens::text::LABEL, Color32::WHITE))
-                                .fill(btn_fill)
-                                .stroke(Stroke::new(1.0, btn_fill))
-                                .corner_radius(CornerRadius::same(tokens::radius::MD)),
+                            egui::Button::new(semibold(
+                                t.ls_stop_live,
+                                tokens::text::BODY,
+                                Color32::WHITE,
+                            ))
+                            .fill(palette.danger_bg)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(tokens::radius::MD)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
-                    {
+                    } else {
+                        primary_button(ui, t.ls_start_live, palette, Vec2::new(btn_w, 32.0))
+                            .clicked()
+                    };
+                    if clicked {
                         actions.toggle_live_stream = true;
                     }
                 },
@@ -2511,9 +2428,9 @@ pub fn draw_display_drawer(
                 accordion.toggle(SettingsSection::LiveStream);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(tokens::space::SM);
 
-            // 3. APPEARANCE & SYSTEM (Theme, Language, Tray, Auto-Popup, Auto-Updates)
+            // 3. APPEARANCE (Theme, Language, Stream telemetry, Always on top)
             let mut toggle_appearance = false;
             accordion_section_card(
                 ui,
@@ -2523,11 +2440,11 @@ pub fn draw_display_drawer(
                 accordion.is_open(SettingsSection::Appearance),
                 || toggle_appearance = true,
                 |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.spacing_mut().item_spacing.y = tokens::space::SM;
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(56.0);
+                    ui.spacing_mut().item_spacing.x = tokens::space::SM;
+                    let half_w = ((ui.available_width() - tokens::space::SM) * 0.5).max(56.0);
                     if segment_button(ui, t.theme_dark, settings.dark_mode, palette, half_w)
                         .clicked()
                         && !settings.dark_mode
@@ -2548,7 +2465,7 @@ pub fn draw_display_drawer(
                 ui.horizontal(|ui| {
                     let gap = ui.spacing().item_spacing.x;
                     let combo_w = (ui.available_width() - label_w - gap).max(70.0);
-                    left_field_label(ui, label_w, 22.0, t.language, palette.text_secondary);
+                    left_field_label(ui, label_w, 28.0, t.language, palette.text_secondary);
                     constrained_combo(
                         ui,
                         combo_w,
@@ -2574,7 +2491,7 @@ pub fn draw_display_drawer(
                 accordion.toggle(SettingsSection::Appearance);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(tokens::space::SM);
 
             // 4. SYSTEM TRAY, AUTO-POPUP & AUTO-UPDATES
             let mut toggle_system = false;
@@ -2586,12 +2503,12 @@ pub fn draw_display_drawer(
                 accordion.is_open(SettingsSection::System),
                 || toggle_system = true,
                 |ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
+                ui.spacing_mut().item_spacing.y = tokens::space::SM;
                 ui.checkbox(&mut settings.minimize_to_tray, t.minimize_to_tray);
                 ui.checkbox(&mut settings.auto_popup_on_usb, t.auto_popup_usb);
                 ui.checkbox(&mut settings.auto_check_updates, t.auto_check_updates);
 
-                ui.add_space(2.0);
+                ui.add_space(tokens::space::XS);
                 match dctx.update_state {
                     UpdateInstallState::Downloading {
                         version,
@@ -2605,7 +2522,7 @@ pub fn draw_display_drawer(
                         };
                         let label = if *total > 0 {
                             format!(
-                                "{} v{} • {:.0}% ({:.1}/{:.1} MB)",
+                                "{} v{} · {:.0}% ({:.1}/{:.1} MB)",
                                 t.update_downloading_prefix,
                                 version,
                                 frac * 100.0,
@@ -2614,39 +2531,39 @@ pub fn draw_display_drawer(
                             )
                         } else {
                             format!(
-                                "{} v{} • {:.1} MB",
+                                "{} v{} · {:.1} MB",
                                 t.update_downloading_prefix,
                                 version,
                                 *downloaded as f64 / 1_048_576.0
                             )
                         };
                         ui.add(
-                            egui::Label::new(semibold(label, tokens::text::MICRO, palette.accent))
+                            egui::Label::new(mono(label, tokens::text::MICRO, palette.accent_text))
                                 .truncate(),
                         );
                         ui.add(
                             egui::ProgressBar::new(frac)
-                                .desired_height(6.0)
+                                .desired_height(4.0)
                                 .fill(palette.accent),
                         );
                     }
                     UpdateInstallState::Verifying { version } => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(semibold(
+                            ui.label(mono(
                                 format!("{} v{}", t.update_verifying, version),
                                 tokens::text::CAPTION,
-                                palette.accent,
+                                palette.accent_text,
                             ));
                         });
                     }
                     UpdateInstallState::Installing { version } => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(semibold(
+                            ui.label(mono(
                                 format!("{} v{}", t.update_restarting, version),
                                 tokens::text::CAPTION,
-                                palette.accent,
+                                palette.accent_text,
                             ));
                         });
                     }
@@ -2656,7 +2573,7 @@ pub fn draw_display_drawer(
                                 let row_w = ui.available_width();
                                 let txt_w = (row_w - 92.0).max(56.0);
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(txt_w, 24.0),
+                                    Vec2::new(txt_w, 28.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.set_max_width(txt_w);
@@ -2667,28 +2584,20 @@ pub fn draw_display_drawer(
                                                     t.update_available_prefix, rel.version
                                                 ),
                                                 tokens::text::CAPTION,
-                                                palette.accent,
+                                                palette.accent_text,
                                             ))
                                             .truncate(),
                                         );
                                     },
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add_sized(
-                                            Vec2::new(82.0, 24.0),
-                                            egui::Button::new(semibold(
-                                                t.download_update_btn,
-                                                tokens::text::CAPTION,
-                                                Color32::WHITE,
-                                            ))
-                                            .fill(palette.accent)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                            .truncate(),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
+                                    if primary_button(
+                                        ui,
+                                        t.download_update_btn,
+                                        palette,
+                                        Vec2::new(84.0, 28.0),
+                                    )
+                                    .clicked()
                                     {
                                         actions.start_update_install = Some(rel.clone());
                                     }
@@ -2699,19 +2608,16 @@ pub fn draw_display_drawer(
                                 let row_w = ui.available_width();
                                 let txt_w = (row_w - 108.0).max(56.0);
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(txt_w, 24.0),
+                                    Vec2::new(txt_w, 28.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.set_max_width(txt_w);
                                         ui.add(
-                                            egui::Label::new(
-                                                RichText::new(concat!(
-                                                    "ScreenX v",
-                                                    env!("CARGO_PKG_VERSION")
-                                                ))
-                                                .size(tokens::text::MICRO)
-                                                .color(palette.text_muted),
-                                            )
+                                            egui::Label::new(mono(
+                                                concat!("ScreenX v", env!("CARGO_PKG_VERSION")),
+                                                tokens::text::MICRO,
+                                                palette.text_muted,
+                                            ))
                                             .truncate(),
                                         );
                                     },
@@ -2733,7 +2639,7 @@ pub fn draw_display_drawer(
                                             .fill(palette.control_bg)
                                             .stroke(Stroke::new(1.0, palette.border))
                                             .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                            .min_size(Vec2::new(98.0, 24.0))
+                                            .min_size(Vec2::new(100.0, 28.0))
                                             .truncate(),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)

@@ -57,8 +57,8 @@ use crate::ui::panels::{
     draw_display_drawer, draw_live_chat_panel, draw_ocr_drawer,
 };
 use crate::ui::theme::{
-    MacPalette, UiIcon, icon_tile_button, install_system_fonts, paint_gradient_rounded_rect,
-    paint_icon, section_card, semibold, semibold_family, tokens,
+    MacPalette, UiIcon, icon_tile_button, install_system_fonts, mono, paint_icon, paint_tally_dot,
+    primary_button, section_card_padded, semibold, semibold_family, tokens,
 };
 use crate::updater::{
     ReleaseInfo, UpdateCheckOutcome, UpdateInstallMsg, UpdateInstallState, check_latest_release,
@@ -68,9 +68,9 @@ use crate::updater::{
 use crate::vcam::VirtualCamBridge;
 use crate::window_fx;
 
-const STREAM_TOP_BAR_H: f32 = 34.0;
+const STREAM_TOP_BAR_H: f32 = 36.0;
 const PIP_HOVER_BAR_H: f32 = 28.0;
-const HOME_TOP_BAR_H: f32 = 38.0;
+const HOME_TOP_BAR_H: f32 = 40.0;
 const HOME_DEFAULT_SIZE: Vec2 = Vec2::new(780.0, 560.0);
 const MIN_WIN_W: f32 = 220.0;
 const MIN_WIN_H: f32 = 260.0;
@@ -2297,13 +2297,13 @@ impl ScreenXApp {
         }
     }
 
-    /// Minimalist Window Controls (Close, Maximize, Minimize — crisp vector glyphs, drawn right-to-left).
-    fn draw_window_buttons(&mut self, ui: &mut Ui, ctx: &egui::Context, fg: Color32) {
+    /// Window Controls (Close, Maximize, Minimize — crisp vector glyphs on 4px grid, right-to-left).
+    fn draw_window_buttons(&mut self, ui: &mut Ui, ctx: &egui::Context, palette: &MacPalette) {
         let t = self.settings.language.strings();
         let btns = [(2, t.win_close), (1, t.win_maximize), (0, t.win_minimize)];
         for (act, tip) in btns {
             let is_close = act == 2;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 24.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
             let resp = resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(tip);
@@ -2311,33 +2311,31 @@ impl ScreenXApp {
             let icon_col = if resp.hovered() && is_close {
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::same(6),
-                    Color32::from_rgba_unmultiplied(239, 68, 68, 220),
+                    CornerRadius::same(tokens::radius::SM),
+                    palette.danger_bg,
                 );
                 Color32::WHITE
             } else if resp.hovered() {
                 ui.painter().rect_filled(
                     rect,
-                    CornerRadius::same(6),
-                    Color32::from_rgba_unmultiplied(128, 128, 128, 40),
+                    CornerRadius::same(tokens::radius::SM),
+                    palette.control_hover,
                 );
-                fg
+                palette.text_primary
             } else {
-                fg
+                palette.text_secondary
             };
 
             let c = rect.center();
-            let stroke = Stroke::new(1.25, icon_col);
+            let stroke = Stroke::new(1.4, icon_col);
             match act {
                 0 => {
-                    // Minimize: crisp horizontal bar
                     ui.painter().line_segment(
                         [Pos2::new(c.x - 4.5, c.y), Pos2::new(c.x + 4.5, c.y)],
                         stroke,
                     );
                 }
                 1 => {
-                    // Maximize: crisp 8.5x8.5 rounded square
                     ui.painter().rect_stroke(
                         Rect::from_center_size(c, Vec2::splat(8.5)),
                         CornerRadius::same(2),
@@ -2346,7 +2344,6 @@ impl ScreenXApp {
                     );
                 }
                 2 => {
-                    // Close: crisp 8x8 cross
                     let r = 4.0;
                     ui.painter().line_segment(
                         [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
@@ -2384,14 +2381,14 @@ impl ScreenXApp {
         }
     }
 
-    /// Slim 38px full-width Home titlebar (always anchored top-right even when Settings opens).
+    /// 40px full-width Home titlebar with flat solid mark and quiet chrome.
     fn draw_home_top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context, palette: &MacPalette) {
         let top_rect = ui.max_rect();
 
         let drag_zone = Rect::from_min_max(
             top_rect.left_top(),
             Pos2::new(
-                (top_rect.right() - 190.0).max(top_rect.left() + 80.0),
+                (top_rect.right() - 220.0).max(top_rect.left() + 80.0),
                 top_rect.bottom(),
             ),
         );
@@ -2411,90 +2408,65 @@ impl ScreenXApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(top_rect.shrink2(Vec2::new(14.0, 6.0)))
+                .max_rect(top_rect.shrink2(Vec2::new(16.0, 6.0)))
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
-                paint_gradient_rounded_rect(
-                    ui.painter(),
+                // Flat solid brand mark in ScreenX Azure Blue (no multi-hue gradient)
+                let (badge_r, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                ui.painter().rect_filled(
                     badge_r,
-                    6.0,
-                    palette.accent,
-                    palette.accent_indigo,
-                    palette.accent_teal,
+                    CornerRadius::same(tokens::radius::SM),
                     palette.accent,
                 );
                 ui.painter().text(
                     badge_r.center(),
                     egui::Align2::CENTER_CENTER,
                     "SX",
-                    FontId::new(9.5, semibold_family()),
+                    FontId::new(11.0, semibold_family()),
                     Color32::WHITE,
                 );
-                ui.add_space(6.0);
-                ui.label(semibold("ScreenX", 13.5, palette.text_primary));
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                        .size(tokens::text::MICRO)
-                        .color(palette.text_muted),
-                );
+                ui.add_space(tokens::space::SM);
+                ui.label(semibold("ScreenX", tokens::text::SECTION, palette.text_primary));
+                ui.add_space(tokens::space::SM);
+                ui.label(mono(
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    tokens::text::MICRO,
+                    palette.text_muted,
+                ));
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    self.draw_window_buttons(ui, ctx, palette.text_secondary);
+                    ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                    self.draw_window_buttons(ui, ctx, palette);
 
-                    // Subtle hairline separator between window controls and app actions
-                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(9.0, 14.0), Sense::hover());
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
                     ui.painter().line_segment(
                         [
                             Pos2::new(sep_r.center().x, sep_r.top()),
                             Pos2::new(sep_r.center().x, sep_r.bottom()),
                         ],
-                        Stroke::new(1.0, palette.border_strong),
+                        Stroke::new(1.0, palette.border),
                     );
 
-                    let chat_active = self.live_ui.chat_panel_open;
-                    let chat_fill = if chat_active {
-                        palette.accent
-                    } else {
-                        palette.control_bg
-                    };
-                    let chat_fg = if chat_active {
-                        Color32::WHITE
-                    } else {
-                        palette.text_secondary
-                    };
-                    if ui
-                        .add_sized(
-                            Vec2::new(52.0, 26.0),
-                            egui::Button::new(semibold("Chat", tokens::text::CAPTION, chat_fg))
-                                .fill(chat_fill)
-                                .stroke(Stroke::new(
-                                    1.0,
-                                    if chat_active {
-                                        palette.accent
-                                    } else {
-                                        palette.border
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Buka / Tutup panel Live Chat")
-                        .clicked()
+                    let t = self.settings.language.strings();
+                    if chat_toggle_btn(
+                        ui,
+                        self.live_ui.chat_panel_open,
+                        self.chat_listener.is_some(),
+                        palette,
+                    )
+                    .on_hover_text(t.lc_toggle_tip)
+                    .clicked()
                     {
                         self.live_ui.chat_panel_open = !self.live_ui.chat_panel_open;
                     }
 
-                    let t = self.settings.language.strings();
                     if icon_tile_button(
                         ui,
                         UiIcon::Sliders,
                         self.drawer == ActiveDrawer::Display,
                         true,
                         palette,
-                        26.0,
+                        28.0,
                     )
                     .on_hover_text(t.settings_tip)
                     .clicked()
@@ -2511,7 +2483,7 @@ impl ScreenXApp {
                     } else {
                         UiIcon::Moon
                     };
-                    if icon_tile_button(ui, theme_icon, false, true, palette, 26.0)
+                    if icon_tile_button(ui, theme_icon, false, true, palette, 28.0)
                         .on_hover_text(if self.settings.dark_mode {
                             t.theme_light_tip
                         } else {
@@ -2527,14 +2499,14 @@ impl ScreenXApp {
         );
     }
 
-    /// Ultra-clean, minimal macOS-style Home Screen body (strictly respects remaining rect beside drawer).
+    /// Standby Home Screen body (strict 4px grid, centered optically, respects docked panels).
     fn draw_simple_connect_body(&mut self, ui: &mut Ui, palette: &MacPalette) {
         let t = self.settings.language.strings();
         let body_rect = ui.available_rect_before_wrap();
-        let card_w = 390.0_f32.min((body_rect.width() - 32.0).max(240.0));
-        let card_h = 282.0_f32.min((body_rect.height() - 40.0).max(220.0));
+        let card_w = 400.0_f32.min((body_rect.width() - 32.0).max(240.0));
+        let card_h = 304.0_f32.min((body_rect.height() - 32.0).max(224.0));
         let center_rect = Rect::from_center_size(
-            Pos2::new(body_rect.center().x, body_rect.center().y - 6.0),
+            Pos2::new(body_rect.center().x, body_rect.center().y - 8.0),
             Vec2::new(card_w, card_h),
         );
 
@@ -2543,14 +2515,14 @@ impl ScreenXApp {
                 .max_rect(center_rect)
                 .layout(Layout::top_down(Align::Center)),
             |ui| {
-                section_card(ui, palette, None, |ui| {
-                    ui.spacing_mut().item_spacing.y = 12.0;
+                section_card_padded(ui, palette, 20.0, None, |ui| {
+                    ui.spacing_mut().item_spacing.y = tokens::space::MD;
 
                     if let Some(drv_name) = self.driver_installing.clone() {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(12.0);
+                            ui.add_space(tokens::space::MD);
                             ui.spinner();
-                            ui.add_space(10.0);
+                            ui.add_space(tokens::space::MD);
                             ui.label(semibold(
                                 t.installing_usb_driver,
                                 tokens::text::SECTION,
@@ -2561,55 +2533,61 @@ impl ScreenXApp {
                                     .size(tokens::text::CAPTION)
                                     .color(palette.text_secondary),
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(tokens::space::SM);
                         });
                     } else if self.connecting_udid.is_some() {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(10.0);
+                            ui.add_space(tokens::space::MD);
                             ui.spinner();
-                            ui.add_space(10.0);
+                            ui.add_space(tokens::space::MD);
                             ui.label(semibold(
                                 &self.status_line,
                                 tokens::text::SECTION,
                                 palette.text_primary,
                             ));
-                            ui.add_space(10.0);
+                            ui.add_space(tokens::space::MD);
                             if ui
-                                .add(
+                                .add_sized(
+                                    Vec2::new(84.0, 28.0),
                                     egui::Button::new(semibold(
                                         t.cancel,
                                         tokens::text::CAPTION,
                                         palette.danger,
                                     ))
                                     .fill(palette.danger_soft)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(tokens::radius::MD))
-                                    .min_size(Vec2::new(76.0, 28.0)),
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(CornerRadius::same(tokens::radius::MD)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 self.disconnect_session();
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(tokens::space::XS);
                         });
                     } else if self.devices.is_empty() {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(10.0);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            ui.add_space(tokens::space::XS);
                             let (ic_r, _) =
                                 ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
                             ui.painter().circle_filled(
                                 ic_r.center(),
                                 22.0,
-                                palette.accent_soft,
+                                palette.control_bg,
+                            );
+                            ui.painter().circle_stroke(
+                                ic_r.center(),
+                                22.0,
+                                Stroke::new(1.0, palette.border_strong),
                             );
                             paint_icon(
                                 ui.painter(),
-                                ic_r.shrink(11.0),
+                                ic_r.shrink(12.0),
                                 UiIcon::Usb,
-                                palette.accent,
+                                palette.text_primary,
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(tokens::space::SM);
                             ui.label(semibold(
                                 t.connect_title,
                                 tokens::text::TITLE,
@@ -2617,56 +2595,76 @@ impl ScreenXApp {
                             ));
                             ui.label(
                                 RichText::new(t.connect_subtitle)
-                                    .size(tokens::text::CAPTION)
+                                    .size(tokens::text::BODY)
                                     .color(palette.text_secondary),
                             );
-                            ui.add_space(6.0);
+                            ui.add_space(2.0);
+                            ui.label(mono(
+                                "iOS · iPadOS · Android   USB 60 fps",
+                                tokens::text::MICRO,
+                                palette.text_muted,
+                            ));
+                            ui.add_space(tokens::space::XS);
                         });
                     } else {
                         let devs = self.devices.clone();
                         for (idx, dev) in devs.into_iter().enumerate() {
                             if idx > 0 {
-                                ui.add_space(6.0);
+                                ui.add_space(tokens::space::SM);
                             }
                             Frame::new()
                                 .fill(palette.subcard_bg)
                                 .stroke(Stroke::new(1.0, palette.border))
-                                .corner_radius(CornerRadius::same(tokens::radius::LG))
-                                .inner_margin(Margin::symmetric(12, 10))
+                                .corner_radius(CornerRadius::same(tokens::radius::MD))
+                                .inner_margin(Margin::symmetric(12, 12))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         let (ic_r, _) = ui
                                             .allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                                        let (bg, fg) = if dev.needs_driver_install {
-                                            (palette.warning_soft, palette.warning)
-                                        } else {
-                                            (palette.success_soft, palette.success)
-                                        };
-                                        ui.painter().circle_filled(ic_r.center(), 16.0, bg);
+                                        ui.painter().rect_filled(
+                                            ic_r,
+                                            CornerRadius::same(tokens::radius::SM),
+                                            palette.control_bg,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            ic_r,
+                                            CornerRadius::same(tokens::radius::SM),
+                                            Stroke::new(1.0, palette.border),
+                                            egui::StrokeKind::Inside,
+                                        );
                                         paint_icon(
                                             ui.painter(),
-                                            ic_r.shrink(7.0),
+                                            ic_r.shrink(8.0),
                                             UiIcon::PhoneStage,
-                                            fg,
+                                            palette.text_primary,
                                         );
-                                        ui.add_space(8.0);
+                                        ui.add_space(tokens::space::SM);
                                         ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.spacing_mut().item_spacing.y = 2.0;
                                             ui.label(semibold(
                                                 &dev.name,
-                                                tokens::text::LABEL,
+                                                tokens::text::BODY,
                                                 palette.text_primary,
                                             ));
-                                            ui.label(
-                                                RichText::new(if dev.needs_driver_install {
-                                                    t.needs_usb_driver
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                                                let dot_c = if dev.needs_driver_install {
+                                                    palette.warning
                                                 } else {
-                                                    t.usb_ready
-                                                })
-                                                .size(tokens::text::MICRO)
-                                                .color(palette.text_muted),
-                                            );
+                                                    palette.success
+                                                };
+                                                paint_tally_dot(ui, dot_c);
+                                                ui.label(mono(
+                                                    if dev.needs_driver_install {
+                                                        t.needs_usb_driver
+                                                    } else {
+                                                        t.usb_ready
+                                                    },
+                                                    tokens::text::MICRO,
+                                                    palette.text_muted,
+                                                ));
+                                            });
                                         });
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -2674,46 +2672,46 @@ impl ScreenXApp {
                                                 if dev.needs_driver_install {
                                                     if let Some(pid) = dev.usb_pid
                                                         && ui
-                                                            .add(
+                                                            .add_sized(
+                                                                Vec2::new(96.0, 28.0),
                                                                 egui::Button::new(semibold(
                                                                     t.install_driver,
                                                                     tokens::text::CAPTION,
                                                                     Color32::WHITE,
                                                                 ))
-                                                                .fill(palette.warning)
+                                                                .fill(palette.warning_bg)
                                                                 .stroke(Stroke::NONE)
                                                                 .corner_radius(CornerRadius::same(
                                                                     tokens::radius::MD,
-                                                                ))
-                                                                .min_size(Vec2::new(96.0, 28.0)),
+                                                                )),
                                                             )
                                                             .on_hover_cursor(
                                                                 egui::CursorIcon::PointingHand,
                                                             )
                                                             .clicked()
+                                                    {
+                                                        let cmd = if dev.transport
+                                                            == ConnectionTransport::AndroidUsb
                                                         {
-                                                            let cmd = if dev.transport
-                                                                == ConnectionTransport::AndroidUsb
-                                                            {
-                                                                BackendCommand::InstallAndroidDriver {
-                                                                    vid: dev.usb_vid.unwrap_or(
-                                                                        crate::usb_aoa::GOOGLE_VID,
-                                                                    ),
-                                                                    pid,
-                                                                    device_name: dev.name.clone(),
-                                                                }
-                                                            } else {
-                                                                let comp_name = format!(
-                                                                    "{} (Composite Parent)",
-                                                                    dev.name
-                                                                );
-                                                                BackendCommand::InstallUsbDriver {
-                                                                    pid,
-                                                                    device_name: comp_name,
-                                                                }
-                                                            };
-                                                            let _ = self.backend.cmd_tx.send(cmd);
-                                                        }
+                                                            BackendCommand::InstallAndroidDriver {
+                                                                vid: dev.usb_vid.unwrap_or(
+                                                                    crate::usb_aoa::GOOGLE_VID,
+                                                                ),
+                                                                pid,
+                                                                device_name: dev.name.clone(),
+                                                            }
+                                                        } else {
+                                                            let comp_name = format!(
+                                                                "{} (Composite Parent)",
+                                                                dev.name
+                                                            );
+                                                            BackendCommand::InstallUsbDriver {
+                                                                pid,
+                                                                device_name: comp_name,
+                                                            }
+                                                        };
+                                                        let _ = self.backend.cmd_tx.send(cmd);
+                                                    }
                                                 } else {
                                                     if icon_tile_button(
                                                         ui,
@@ -2728,25 +2726,14 @@ impl ScreenXApp {
                                                     {
                                                         self.launch_device_window(&dev.id);
                                                     }
-                                                    ui.add_space(4.0);
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(semibold(
-                                                                t.connect_btn,
-                                                                tokens::text::CAPTION,
-                                                                Color32::WHITE,
-                                                            ))
-                                                            .fill(palette.accent)
-                                                            .stroke(Stroke::NONE)
-                                                            .corner_radius(CornerRadius::same(
-                                                                tokens::radius::MD,
-                                                            ))
-                                                            .min_size(Vec2::new(82.0, 28.0)),
-                                                        )
-                                                        .on_hover_cursor(
-                                                            egui::CursorIcon::PointingHand,
-                                                        )
-                                                        .clicked()
+                                                    ui.add_space(tokens::space::XS);
+                                                    if primary_button(
+                                                        ui,
+                                                        t.connect_btn,
+                                                        palette,
+                                                        Vec2::new(84.0, 28.0),
+                                                    )
+                                                    .clicked()
                                                     {
                                                         self.blocked_auto_udid = None;
                                                         self.connect_usb_device(dev.id, &dev.name);
@@ -2759,10 +2746,12 @@ impl ScreenXApp {
                         }
                     }
 
-                    // Clean subtle hairline + auto-connect & USB Fast Charge toggles + quick language selector
+                    // Hairline footer: Auto-connect + Language on row 1, USB Fast Charge + keycap on row 2
                     let mut home_fc_toggled: Option<bool> = None;
                     ui.separator();
+                    ui.spacing_mut().item_spacing.y = tokens::space::SM;
                     ui.horizontal(|ui| {
+                        ui.set_min_height(28.0);
                         if ui
                             .checkbox(
                                 &mut self.auto_connect_usb,
@@ -2777,7 +2766,7 @@ impl ScreenXApp {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             egui::ComboBox::from_id_salt("home-language-select")
-                                .width(116.0)
+                                .width(124.0)
                                 .selected_text(self.settings.language.native_name())
                                 .show_ui(ui, |ui| {
                                     for option in crate::i18n::AppLanguage::ALL {
@@ -2791,6 +2780,7 @@ impl ScreenXApp {
                         });
                     });
                     ui.horizontal(|ui| {
+                        ui.set_min_height(24.0);
                         let fc_resp = ui
                             .checkbox(
                                 &mut self.settings.usb_fast_charge,
@@ -2802,27 +2792,33 @@ impl ScreenXApp {
                         if fc_resp.changed() {
                             home_fc_toggled = Some(self.settings.usb_fast_charge);
                         }
-                        let (bolt_r, _) =
-                            ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
-                        let bolt_col = if self.settings.usb_fast_charge {
-                            palette.amber_highlight
-                        } else {
-                            palette.text_muted
-                        };
-                        paint_icon(ui.painter(), bolt_r, UiIcon::Bolt, bolt_col);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            Frame::new()
+                                .fill(palette.subcard_bg)
+                                .stroke(Stroke::new(1.0, palette.border))
+                                .corner_radius(CornerRadius::same(tokens::radius::XS))
+                                .inner_margin(Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.label(mono(
+                                        "Ctrl+Shift+F",
+                                        tokens::text::MICRO,
+                                        palette.text_muted,
+                                    ));
+                                });
+                        });
                     });
                     if let Some(enabled) = home_fc_toggled {
                         self.set_usb_fast_charge(enabled);
                     }
                 });
 
-                // Subtle launcher-style update banner when a newer GitHub release is available
+                // Quiet neutral update strip when a newer GitHub release is available
                 if let Some(rel) = self.available_update.clone() {
-                    ui.add_space(10.0);
+                    ui.add_space(tokens::space::MD);
                     Frame::new()
-                        .fill(palette.accent_soft)
-                        .stroke(Stroke::new(1.0, palette.accent))
-                        .corner_radius(CornerRadius::same(tokens::radius::LG))
+                        .fill(palette.card_bg)
+                        .stroke(Stroke::new(1.0, palette.border_strong))
+                        .corner_radius(CornerRadius::same(tokens::radius::MD))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| match &self.update_state {
                             UpdateInstallState::Downloading {
@@ -2837,7 +2833,7 @@ impl ScreenXApp {
                                 };
                                 let label = if *total > 0 {
                                     format!(
-                                        "{} v{} • {:.0}% ({:.1}/{:.1} MB)",
+                                        "{} v{} · {:.0}% ({:.1}/{:.1} MB)",
                                         t.update_downloading_prefix,
                                         version,
                                         frac * 100.0,
@@ -2846,25 +2842,25 @@ impl ScreenXApp {
                                     )
                                 } else {
                                     format!(
-                                        "{} v{} • {:.1} MB",
+                                        "{} v{} · {:.1} MB",
                                         t.update_downloading_prefix,
                                         version,
                                         *downloaded as f64 / 1_048_576.0
                                     )
                                 };
-                                ui.set_min_width(260.0);
-                                ui.label(semibold(label, tokens::text::MICRO, palette.text_primary));
-                                ui.add_space(3.0);
+                                ui.set_min_width(264.0);
+                                ui.label(mono(label, tokens::text::MICRO, palette.text_primary));
+                                ui.add_space(tokens::space::XS);
                                 ui.add(
                                     egui::ProgressBar::new(frac)
-                                        .desired_height(6.0)
+                                        .desired_height(4.0)
                                         .fill(palette.accent),
                                 );
                             }
                             UpdateInstallState::Verifying { version } => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(semibold(
+                                    ui.label(mono(
                                         format!("{} v{}", t.update_verifying, version),
                                         tokens::text::CAPTION,
                                         palette.text_primary,
@@ -2874,7 +2870,7 @@ impl ScreenXApp {
                             UpdateInstallState::Installing { version } => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(semibold(
+                                    ui.label(mono(
                                         format!("{} v{}", t.update_restarting, version),
                                         tokens::text::CAPTION,
                                         palette.text_primary,
@@ -2883,26 +2879,20 @@ impl ScreenXApp {
                             }
                             UpdateInstallState::Idle => {
                                 ui.horizontal(|ui| {
+                                    paint_tally_dot(ui, palette.accent);
                                     ui.label(semibold(
                                         format!("{} v{}", t.update_available_prefix, rel.version),
                                         tokens::text::CAPTION,
                                         palette.text_primary,
                                     ));
-                                    ui.add_space(8.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(semibold(
-                                                t.download_update_btn,
-                                                tokens::text::MICRO,
-                                                Color32::WHITE,
-                                            ))
-                                            .fill(palette.accent)
-                                            .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(tokens::radius::SM))
-                                            .min_size(Vec2::new(72.0, 22.0)),
-                                        )
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
+                                    ui.add_space(tokens::space::SM);
+                                    if primary_button(
+                                        ui,
+                                        t.download_update_btn,
+                                        palette,
+                                        Vec2::new(72.0, 24.0),
+                                    )
+                                    .clicked()
                                     {
                                         self.start_in_app_update(rel);
                                     }
@@ -2914,25 +2904,23 @@ impl ScreenXApp {
         );
     }
 
-    /// Slim 34px full-width streaming top bar (controls always anchored top-right).
+    /// 36px full-width Graphite studio streaming top bar (controls always anchored top-right).
     fn draw_streaming_top_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let bar_pal = MacPalette::dark_studio();
         let bar_rect = ui.max_rect();
-        ui.painter().rect_filled(
-            bar_rect,
-            CornerRadius::ZERO,
-            Color32::from_rgb(10, 16, 28),
-        );
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::ZERO, bar_pal.topbar_bg);
         ui.painter().line_segment(
             [
                 Pos2::new(bar_rect.left(), bar_rect.bottom()),
                 Pos2::new(bar_rect.right(), bar_rect.bottom()),
             ],
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(96, 165, 250, 34)),
+            Stroke::new(1.0, bar_pal.border),
         );
 
-        let mut right_controls_reserve = if self.recorder.is_some() { 314.0 } else { 284.0 };
+        let mut right_controls_reserve = if self.recorder.is_some() { 348.0 } else { 316.0 };
         if self.settings.replay_enabled {
-            right_controls_reserve += 28.0;
+            right_controls_reserve += 32.0;
         }
         let drag_zone = Rect::from_min_max(
             bar_rect.left_top(),
@@ -2955,22 +2943,25 @@ impl ScreenXApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(bar_rect.shrink2(Vec2::new(8.0, 4.0)))
+                .max_rect(bar_rect.shrink2(Vec2::new(12.0, 4.0)))
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
-                // Req #2: Top-left stream info is COMPLETELY HIDDEN by default (`show_stream_info == false`)
+                // Top-left stream telemetry stays hidden by default (`show_stream_info == false`)
                 if self.settings.show_stream_info {
-                    let max_info_w = (bar_rect.width() - right_controls_reserve - 16.0).max(0.0);
+                    let max_info_w = (bar_rect.width() - right_controls_reserve - 20.0).max(0.0);
                     if max_info_w > 48.0 {
-                        ui.painter().circle_filled(
-                            Pos2::new(ui.cursor().left() + 4.0, bar_rect.center().y),
-                            3.0,
-                            Color32::from_rgb(34, 197, 94),
-                        );
-                        ui.add_space(11.0);
+                        let tally_col = if self.recorder.is_some()
+                            || matches!(self.live_ui.status, StreamStatus::Live)
+                        {
+                            bar_pal.danger
+                        } else {
+                            bar_pal.success
+                        };
+                        paint_tally_dot(ui, tally_col);
+                        ui.add_space(tokens::space::XS);
 
                         let stats = self.frames.stats();
-                        let dev_title = self.connected_name.as_deref().unwrap_or("iPhone");
+                        let dev_title = self.connected_name.as_deref().unwrap_or("Device");
                         let (disp_w, disp_h) = match self.settings.rotation {
                             Rotation::Deg0 | Rotation::Deg180 => (stats.width, stats.height),
                             Rotation::Deg90 | Rotation::Deg270 => (stats.height, stats.width),
@@ -2979,119 +2970,86 @@ impl ScreenXApp {
                         let vs_lbl = self.settings.vsync_mode.short_label();
                         let info_str = if stats.fps > 0.5 && disp_w > 0 && disp_h > 0 {
                             if max_info_w < 210.0 {
-                                format!("{disp_w}×{disp_h} • {:.0} fps", stats.fps)
+                                format!("{disp_w}×{disp_h} · {:.0} fps", stats.fps)
                             } else if stats.bitrate_mbps > 0.1 {
                                 format!(
-                                    "{dev_title} • {disp_w}×{disp_h} • {:.0} fps • {:.1} Mbps • {eng_lbl} {vs_lbl}",
+                                    "{dev_title} · {disp_w}×{disp_h} · {:.0} fps · {:.1} Mbps · {eng_lbl} {vs_lbl}",
                                     stats.fps, stats.bitrate_mbps
                                 )
                             } else {
                                 format!(
-                                    "{dev_title} • {disp_w}×{disp_h} • {:.0} fps • {eng_lbl} {vs_lbl}",
+                                    "{dev_title} · {disp_w}×{disp_h} · {:.0} fps · {eng_lbl} {vs_lbl}",
                                     stats.fps
                                 )
                             }
                         } else {
-                            format!("{dev_title} • {eng_lbl} {vs_lbl}")
+                            format!("{dev_title} · {eng_lbl} {vs_lbl}")
                         };
                         ui.add_sized(
-                            Vec2::new((max_info_w - 14.0).max(20.0), 20.0),
-                            egui::Label::new(semibold(info_str, 11.0, Color32::from_gray(220)))
-                                .truncate(),
+                            Vec2::new((max_info_w - 16.0).max(20.0), 20.0),
+                            egui::Label::new(mono(
+                                info_str,
+                                tokens::text::MICRO,
+                                bar_pal.text_secondary,
+                            ))
+                            .truncate(),
                         );
                     }
                 }
 
-                // Sleek minimal right-aligned icon toolbar
+                // Quiet right-aligned studio control strip
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    self.draw_window_buttons(ui, ctx, Color32::from_gray(215));
+                    ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                    self.draw_window_buttons(ui, ctx, &bar_pal);
 
-                    // Subtle vertical hairline divider
                     let (sep_r, _) =
-                        ui.allocate_exact_size(Vec2::new(8.0, 13.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(8.0, 16.0), Sense::hover());
                     ui.painter().line_segment(
                         [
                             Pos2::new(sep_r.center().x, sep_r.top()),
                             Pos2::new(sep_r.center().x, sep_r.bottom()),
                         ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(147, 197, 253, 38)),
+                        Stroke::new(1.0, bar_pal.border),
                     );
 
-                    ui.spacing_mut().item_spacing.x = 3.0;
                     let t = self.settings.language.strings();
 
-                    // Disconnect
-                    if bar_icon_btn(
-                        ui,
-                        UiIcon::Disconnect,
-                        false,
-                        Color32::from_rgb(239, 68, 68),
-                        Some(Color32::from_rgb(248, 113, 113)),
-                    )
-                    .on_hover_text(t.disconnect_tip)
-                    .clicked()
+                    // Disconnect (quiet neutral at rest, danger tint only on hover)
+                    if bar_icon_btn(ui, UiIcon::Disconnect, false, bar_pal.danger_bg, &bar_pal)
+                        .on_hover_text(t.disconnect_tip)
+                        .clicked()
                     {
                         self.disconnect_session();
                     }
 
-                    // 1-Click Clean Reconnect USB (teardown + reconnect without unplugging cable)
-                    if bar_icon_btn(
-                        ui,
-                        UiIcon::Reconnect,
-                        false,
-                        Color32::from_rgb(37, 140, 255),
-                        None,
-                    )
-                    .on_hover_text(t.reconnect_usb_tip)
-                    .clicked()
+                    // 1-Click Clean Reconnect USB
+                    if bar_icon_btn(ui, UiIcon::Reconnect, false, bar_pal.accent, &bar_pal)
+                        .on_hover_text(t.reconnect_usb_tip)
+                        .clicked()
                     {
                         self.reconnect_active_device();
                     }
 
-                    // Live Chat panel toggle
-                    let chat_on = self.live_ui.chat_panel_open;
-                    if ui
-                        .add_sized(
-                            Vec2::new(52.0, 26.0),
-                            egui::Button::new(semibold(
-                                "Chat",
-                                tokens::text::CAPTION,
-                                if chat_on {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(203, 213, 225)
-                                },
-                            ))
-                            .fill(if chat_on {
-                                Color32::from_rgb(37, 140, 255)
-                            } else {
-                                Color32::from_rgba_unmultiplied(30, 41, 59, 180)
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if chat_on {
-                                    Color32::from_rgb(37, 140, 255)
-                                } else {
-                                    Color32::from_rgba_unmultiplied(148, 163, 184, 70)
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(tokens::radius::SM)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Buka / Tutup panel Live Chat")
-                        .clicked()
+                    // Quiet Live Chat panel toggle with studio tally dot
+                    if chat_toggle_btn(
+                        ui,
+                        self.live_ui.chat_panel_open,
+                        self.chat_listener.is_some(),
+                        &bar_pal,
+                    )
+                    .on_hover_text(t.lc_toggle_tip)
+                    .clicked()
                     {
                         self.live_ui.chat_panel_open = !self.live_ui.chat_panel_open;
                     }
 
-                    // Settings (with subtle green dot if VCam is running)
+                    // Settings (subtle green tally dot if VCam is running)
                     let settings_resp = bar_icon_btn(
                         ui,
                         UiIcon::Sliders,
                         self.drawer == ActiveDrawer::Display,
-                        Color32::from_rgb(37, 140, 255),
-                        None,
+                        bar_pal.accent,
+                        &bar_pal,
                     )
                     .on_hover_text(t.settings_tip);
                     if self.vcam.is_some() {
@@ -3100,8 +3058,8 @@ impl ScreenXApp {
                                 settings_resp.rect.right() - 4.0,
                                 settings_resp.rect.top() + 4.0,
                             ),
-                            2.8,
-                            Color32::from_rgb(52, 211, 153),
+                            3.0,
+                            bar_pal.success,
                         );
                     }
                     if settings_resp.clicked() {
@@ -3117,8 +3075,8 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Fullscreen,
                         self.is_fullscreen,
-                        Color32::from_rgb(37, 140, 255),
-                        None,
+                        bar_pal.accent,
+                        &bar_pal,
                     )
                     .on_hover_text(t.fullscreen_tip)
                     .clicked()
@@ -3127,15 +3085,9 @@ impl ScreenXApp {
                     }
 
                     // Borderless PiP (Ctrl+Shift+P)
-                    if bar_icon_btn(
-                        ui,
-                        UiIcon::Pip,
-                        self.pip_mode,
-                        Color32::from_rgb(37, 140, 255),
-                        None,
-                    )
-                    .on_hover_text(t.pip_tip)
-                    .clicked()
+                    if bar_icon_btn(ui, UiIcon::Pip, self.pip_mode, bar_pal.accent, &bar_pal)
+                        .on_hover_text(t.pip_tip)
+                        .clicked()
                     {
                         self.toggle_pip_mode(ctx);
                     }
@@ -3145,8 +3097,8 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Rotate,
                         self.settings.rotation != Rotation::Deg0,
-                        Color32::from_rgb(37, 140, 255),
-                        None,
+                        bar_pal.accent,
+                        &bar_pal,
                     )
                     .on_hover_text(format!(
                         "{} ({}°)",
@@ -3168,8 +3120,8 @@ impl ScreenXApp {
                         ui,
                         aud_icon,
                         self.settings.audio_muted,
-                        Color32::from_rgb(245, 158, 11),
-                        None,
+                        bar_pal.warning_bg,
+                        &bar_pal,
                     )
                     .on_hover_text(t.mute_toggle_tip)
                     .clicked()
@@ -3177,17 +3129,21 @@ impl ScreenXApp {
                         self.settings.audio_muted = !self.settings.audio_muted;
                     }
 
-                    // Record (compact red dot icon when idle; crisp red timer pill when recording)
+                    // Record (quiet neutral icon at rest; crisp red mono tally timer while recording)
                     if let Some(ref r) = self.recorder {
                         let s = r.elapsed().as_secs();
-                        let rec_label = format!("■ {:02}:{:02}", s / 60, s % 60);
+                        let rec_label = format!("REC {:02}:{:02}", s / 60, s % 60);
                         if ui
-                            .add(
-                                egui::Button::new(semibold(rec_label, 10.5, Color32::WHITE))
-                                    .fill(Color32::from_rgb(220, 38, 38))
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(7))
-                                    .min_size(Vec2::new(54.0, 22.0)),
+                            .add_sized(
+                                Vec2::new(72.0, 24.0),
+                                egui::Button::new(mono(
+                                    rec_label,
+                                    tokens::text::MICRO,
+                                    Color32::WHITE,
+                                ))
+                                .fill(bar_pal.danger_bg)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(tokens::radius::SM)),
                             )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(t.stop_record_tip)
@@ -3199,8 +3155,8 @@ impl ScreenXApp {
                         ui,
                         UiIcon::Record,
                         false,
-                        Color32::from_rgb(220, 38, 38),
-                        Some(Color32::from_rgb(248, 113, 113)),
+                        bar_pal.danger_bg,
+                        &bar_pal,
                     )
                     .on_hover_text(t.start_record_tip)
                     .clicked()
@@ -3208,27 +3164,28 @@ impl ScreenXApp {
                         self.toggle_recording();
                     }
 
-                    // Instant Replay Save Clip icon (shown cleanly when Replay Buffer is armed)
+                    // Instant Replay Save Clip icon (shown when Replay Buffer is armed)
                     if self.settings.replay_enabled
                         && bar_icon_btn(
                             ui,
                             UiIcon::Replay,
                             self.replay_saving,
-                            Color32::from_rgb(37, 140, 255),
-                            Some(Color32::from_rgb(96, 165, 250)),
+                            bar_pal.accent,
+                            &bar_pal,
                         )
                         .on_hover_text(t.replay_save_tip)
                         .clicked()
-                        {
-                            self.trigger_save_replay();
-                        }
+                    {
+                        self.trigger_save_replay();
+                    }
                 });
             },
         );
     }
 
-    /// Ultra-minimal hover-only 28px bar shown at top edge in Borderless PiP mode.
+    /// Hover-only 28px bar shown at top edge in Borderless PiP mode.
     fn draw_pip_hover_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let bar_pal = MacPalette::dark_studio();
         let bar_rect = ui.max_rect();
         ui.painter().rect_filled(
             bar_rect,
@@ -3238,7 +3195,10 @@ impl ScreenXApp {
         let drag_resp = ui.interact(
             Rect::from_min_max(
                 bar_rect.left_top(),
-                Pos2::new((bar_rect.right() - 108.0).max(bar_rect.left() + 16.0), bar_rect.bottom()),
+                Pos2::new(
+                    (bar_rect.right() - 116.0).max(bar_rect.left() + 16.0),
+                    bar_rect.bottom(),
+                ),
             ),
             ui.scope_id().with("pip-hover-drag"),
             Sense::drag(),
@@ -3249,34 +3209,18 @@ impl ScreenXApp {
 
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(bar_rect.shrink2(Vec2::new(6.0, 2.0)))
+                .max_rect(bar_rect.shrink2(Vec2::new(8.0, 2.0)))
                 .layout(Layout::right_to_left(Align::Center)),
             |ui| {
                 let t = self.settings.language.strings();
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if bar_icon_btn(
-                    ui,
-                    UiIcon::Disconnect,
-                    false,
-                    Color32::from_rgb(239, 68, 68),
-                    Some(Color32::from_rgb(248, 113, 113)),
-                )
-                .on_hover_text(t.disconnect_tip)
-                .clicked()
+                ui.spacing_mut().item_spacing.x = tokens::space::XS;
+                if bar_icon_btn(ui, UiIcon::Disconnect, false, bar_pal.danger_bg, &bar_pal)
+                    .on_hover_text(t.disconnect_tip)
+                    .clicked()
                 {
                     self.disconnect_session();
                 }
-                if ui
-                    .add(
-                        egui::Button::new(semibold(t.exit_pip, 10.5, Color32::WHITE))
-                            .fill(Color32::from_rgb(37, 140, 255))
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(62.0, 20.0)),
-                    )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
+                if primary_button(ui, t.exit_pip, &bar_pal, Vec2::new(68.0, 24.0)).clicked() {
                     self.toggle_pip_mode(ctx);
                 }
             },
@@ -3306,62 +3250,68 @@ impl ScreenXApp {
             && self.ocr_result.is_some();
         let use_native_stage = has_frame && !ocr_overlay_active && self.video_stage.is_some();
 
+        let stage_pal = MacPalette::dark_studio();
         if !use_native_stage {
             ui.painter()
-                .rect_filled(full_rect, CornerRadius::ZERO, Color32::from_rgb(7, 11, 20));
+                .rect_filled(full_rect, CornerRadius::ZERO, stage_pal.stage_bg);
         }
 
         if self.recorder.is_some() || self.rec_saving {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        let toast_h = if self.toast.is_some() { 26.0 } else { 0.0 };
+        let toast_h = if self.toast.is_some() { 28.0 } else { 0.0 };
 
         // Brief non-overlapping notification strip at top of video stage when toast is active
         if toast_h > 0.0
-            && let Some((msg, _)) = self.toast.clone() {
-                let strip_rect = Rect::from_min_size(
-                    full_rect.left_top(),
-                    Vec2::new(full_rect.width(), toast_h),
-                );
-                ui.painter().rect_filled(
-                    strip_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgb(18, 29, 50),
-                );
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(strip_rect.shrink2(Vec2::new(10.0, 2.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                    |ui| {
-                        let clean = sanitize_toast_message(&msg);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(clean)
-                                    .size(tokens::text::MICRO)
-                                    .color(Color32::from_gray(232)),
+            && let Some((msg, _)) = self.toast.clone()
+        {
+            let strip_rect = Rect::from_min_size(
+                full_rect.left_top(),
+                Vec2::new(full_rect.width(), toast_h),
+            );
+            ui.painter()
+                .rect_filled(strip_rect, CornerRadius::ZERO, stage_pal.card_bg);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(strip_rect.left(), strip_rect.bottom()),
+                    Pos2::new(strip_rect.right(), strip_rect.bottom()),
+                ],
+                Stroke::new(1.0, stage_pal.border),
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(strip_rect.shrink2(Vec2::new(12.0, 2.0)))
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    let clean = sanitize_toast_message(&msg);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(clean)
+                                .size(tokens::text::CAPTION)
+                                .color(stage_pal.text_primary),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(semibold(
+                                    "×",
+                                    tokens::text::SECTION,
+                                    stage_pal.text_muted,
+                                ))
+                                .frame(false),
                             )
-                            .truncate(),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(semibold(
-                                        "×",
-                                        12.5,
-                                        Color32::from_gray(170),
-                                    ))
-                                    .frame(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.toast = None;
-                            }
-                        });
-                    },
-                );
-            }
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.toast = None;
+                        }
+                    });
+                },
+            );
+        }
 
         // Flush edge-to-edge video stage (0px inset -> ZERO black margins; child HWND already
         // passes 6px edge hits via HTTRANSPARENT for seamless frameless resizing!)
@@ -3461,41 +3411,41 @@ impl ScreenXApp {
                     }
             }
         } else {
-            // Clean minimal waiting indicator before first decoded frame arrives
+            // Waiting indicator before first decoded frame arrives
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(Rect::from_center_size(
                         stage_rect.center(),
-                        Vec2::new(360.0, 120.0),
+                        Vec2::new(360.0, 128.0),
                     ))
                     .layout(Layout::top_down(Align::Center)),
                 |ui| {
                     ui.spinner();
-                    ui.add_space(10.0);
+                    ui.add_space(tokens::space::MD);
                     ui.label(
                         RichText::new(&self.status_line)
                             .size(tokens::text::BODY)
-                            .color(Color32::from_gray(225)),
+                            .color(stage_pal.text_primary),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(tokens::space::XS);
                     let t = self.settings.language.strings();
                     ui.label(
                         RichText::new(t.ensure_unlocked)
                             .size(tokens::text::CAPTION)
-                            .color(Color32::from_gray(135)),
+                            .color(stage_pal.text_muted),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(tokens::space::MD);
                     if ui
-                        .add(
+                        .add_sized(
+                            Vec2::new(76.0, 28.0),
                             egui::Button::new(semibold(
                                 t.cancel,
-                                11.5,
-                                Color32::from_rgb(252, 165, 165),
+                                tokens::text::CAPTION,
+                                stage_pal.danger,
                             ))
-                            .fill(Color32::from_rgba_unmultiplied(220, 38, 38, 50))
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(68.0, 26.0)),
+                            .fill(stage_pal.danger_soft)
+                            .stroke(Stroke::new(1.0, stage_pal.border))
+                            .corner_radius(CornerRadius::same(tokens::radius::MD)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -3693,10 +3643,10 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
         let outer_corner = if self.is_maximized || self.is_fullscreen || in_focus_stage {
             CornerRadius::ZERO
         } else {
-            CornerRadius::same(12)
+            CornerRadius::same(tokens::radius::CARD)
         };
         let outer_fill = if in_focus_stage {
-            Color32::from_rgb(7, 11, 20)
+            palette.stage_bg
         } else {
             palette.window_bg
         };
@@ -3831,7 +3781,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     StreamPlatform::Custom => false,
                                 };
                                 if ok {
-                                    self.live_ui.chat_status_text = "Login berhasil. Siap Start Chat.".to_string();
+                                    self.live_ui.chat_status_text = "Signed in — ready for Live Chat".to_string();
                                 } else {
                                     self.live_ui.chat_status_text.clear();
                                 }
@@ -3978,7 +3928,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                 if self.drawer != ActiveDrawer::None {
                     let insp_w = tokens::layout::INSPECTOR_W.min((ui.available_width() - 40.0).max(160.0));
                     inspector_reserved_w += insp_w;
-                    let content_max = (insp_w - tokens::space::MD * 2.0 - 2.0).max(120.0);
+                    let content_max = (insp_w - tokens::space::LG * 2.0 - 2.0).max(120.0);
                     let rp = egui::Panel::right("screenx-inspector")
                         .resizable(false)
                         .exact_size(insp_w)
@@ -3986,7 +3936,7 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                             Frame::new()
                                 .fill(palette.surface_bg)
                                 .stroke(Stroke::NONE)
-                                .inner_margin(Margin::same(tokens::space::MD as i8)),
+                                .inner_margin(Margin::same(tokens::space::LG as i8)),
                         )
                         .show(ui, |ui| {
                             ui.set_max_width(content_max);
@@ -4292,8 +4242,8 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
                                     Frame::new()
                                         .fill(palette.toast_bg)
                                         .stroke(Stroke::new(1.0, palette.border_strong))
-                                        .shadow(palette.card_shadow())
-                                        .corner_radius(CornerRadius::same(10))
+                                        .shadow(palette.floating_shadow())
+                                        .corner_radius(CornerRadius::same(tokens::radius::MD))
                                         .inner_margin(Margin::symmetric(12, 8))
                                         .show(ui, |ui| {
                                             ui.set_max_width(max_w);
@@ -4358,38 +4308,107 @@ impl crate::d3d11_ui_host::NativeEguiApp for ScreenXApp {
     }
 }
 
-/// Sleek minimal macOS-style icon button for the 34px streaming top bar.
-/// Transparent at rest, soft translucent surface on hover, crisp accent fill when active.
+/// Quiet studio icon button for the 36px streaming top bar.
+/// Neutral at rest (never rainbow icon tinting); surface highlight on hover; semantic fill only when active.
 fn bar_icon_btn(
     ui: &mut Ui,
     icon: UiIcon,
     active: bool,
     active_tint: Color32,
-    idle_icon_tint: Option<Color32>,
+    palette: &MacPalette,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
     let fill = if active {
         active_tint
     } else if resp.hovered() {
-        if idle_icon_tint.is_some() {
-            Color32::from_rgba_unmultiplied(active_tint.r(), active_tint.g(), active_tint.b(), 44)
+        if active_tint == palette.danger_bg {
+            palette.danger_soft
         } else {
-            Color32::from_rgba_unmultiplied(96, 165, 250, 38)
+            palette.control_hover
         }
     } else {
         Color32::TRANSPARENT
     };
     if fill != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), fill);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(tokens::radius::SM), fill);
     }
     let icon_col = if active {
         Color32::WHITE
     } else if resp.hovered() {
-        idle_icon_tint.unwrap_or(Color32::WHITE)
+        if active_tint == palette.danger_bg {
+            palette.danger
+        } else {
+            palette.text_primary
+        }
     } else {
-        idle_icon_tint.unwrap_or(Color32::from_gray(205))
+        palette.text_secondary
     };
-    paint_icon(ui.painter(), rect.shrink(5.5), icon, icon_col);
+    paint_icon(ui.painter(), rect.shrink(6.5), icon, icon_col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Quiet Chat panel toggle button with 6px studio tally dot (green when live, accent when open, muted when closed).
+fn chat_toggle_btn(
+    ui: &mut Ui,
+    panel_open: bool,
+    listener_active: bool,
+    palette: &MacPalette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(60.0, 28.0), Sense::click());
+    let fill = if panel_open {
+        palette.control_hover
+    } else if resp.hovered() {
+        palette.control_bg
+    } else {
+        Color32::TRANSPARENT
+    };
+    let cr = CornerRadius::same(tokens::radius::SM);
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, cr, fill);
+    }
+    if panel_open || resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            cr,
+            Stroke::new(
+                1.0,
+                if panel_open {
+                    palette.border_strong
+                } else {
+                    palette.border
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let dot_col = if listener_active {
+        palette.success
+    } else if panel_open {
+        palette.accent
+    } else {
+        palette.text_muted
+    };
+    ui.painter()
+        .circle_filled(Pos2::new(rect.left() + 12.0, rect.center().y), 3.0, dot_col);
+    let label_col = if panel_open || resp.hovered() {
+        palette.text_primary
+    } else {
+        palette.text_secondary
+    };
+    let galley = ui.painter().layout_no_wrap(
+        "Chat".to_owned(),
+        FontId::new(tokens::text::CAPTION, semibold_family()),
+        label_col,
+    );
+    ui.painter().galley(
+        Pos2::new(
+            rect.left() + 21.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        label_col,
+    );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -4788,7 +4807,7 @@ mod tests {
                     egui::CentralPanel::default()
                         .frame(
                             Frame::new()
-                                .fill(Color32::from_rgb(7, 11, 20))
+                                .fill(palette.stage_bg)
                                 .inner_margin(Margin::ZERO),
                         )
                         .show(ui, |ui| {
@@ -4800,7 +4819,7 @@ mod tests {
                                 .show(ui, |_ui| {});
                             let insp_w = tokens::layout::INSPECTOR_W
                                 .min((ui.available_width() - 40.0).max(160.0));
-                            let content_max = (insp_w - tokens::space::MD * 2.0 - 2.0).max(120.0);
+                            let content_max = (insp_w - tokens::space::LG * 2.0 - 2.0).max(120.0);
                             let rp = egui::Panel::right("screenx-inspector")
                                 .resizable(false)
                                 .exact_size(insp_w)
@@ -4808,7 +4827,7 @@ mod tests {
                                     Frame::new()
                                         .fill(palette.surface_bg)
                                         .stroke(Stroke::NONE)
-                                        .inner_margin(Margin::same(tokens::space::MD as i8)),
+                                        .inner_margin(Margin::same(tokens::space::LG as i8)),
                                 )
                                 .show(ui, |ui| {
                                     ui.set_max_width(content_max);
@@ -5070,6 +5089,43 @@ mod tests {
             assert!(!s.check_updates_btn.is_empty());
             assert!(!s.section_devices.is_empty());
             assert!(!s.tray_quit.is_empty());
+            assert!(!s.lc_toggle_tip.is_empty());
+            // Sentence case: section headers must not be ALL-CAPS
+            assert_ne!(s.section_video, s.section_video.to_uppercase());
+            assert_ne!(s.section_appearance, s.section_appearance.to_uppercase());
+            assert_ne!(s.section_system, s.section_system.to_uppercase());
+            assert_ne!(s.section_devices, s.section_devices.to_uppercase());
+            // No trailing period on short captions
+            assert!(!s.connect_subtitle.ends_with('.'));
+            assert!(!s.ocr_empty_hint.ends_with('.'));
+            assert!(!s.ocr_no_text.ends_with('.'));
+            assert!(!s.lc_hint_ready.ends_with('.'));
+            assert!(s.connect_title.contains("Android"));
+        }
+    }
+
+    #[test]
+    fn test_palette_meets_readability_contrast() {
+        fn rel_lum(c: Color32) -> f32 {
+            let ch = |v: u8| {
+                let s = v as f32 / 255.0;
+                if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f32 {
+            let (l1, l2) = (rel_lum(a), rel_lum(b));
+            (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05)
+        }
+        for dark_mode in [true, false] {
+            let s = DisplaySettings { dark_mode, ..Default::default() };
+            let p = MacPalette::from_settings(&s);
+            if dark_mode {
+                assert_eq!(p.card_shadow(), egui::Shadow::NONE);
+            }
+            assert!(contrast(p.ink_bg, p.ink_fg) >= 12.0);
+            assert!(contrast(p.accent_text, p.card_bg) >= 4.0);
+            assert!(contrast(p.text_primary, p.card_bg) >= 10.0);
         }
     }
 

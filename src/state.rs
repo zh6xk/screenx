@@ -496,6 +496,46 @@ struct AutoRotationState {
     cvo_seen: bool,
 }
 
+/// Bounded overwrite-oldest frame ring (`cap = 2`) for zero-copy recorder/streamer video taps:
+/// absorbs 60 Hz USB phase-beat jitter (zero 2-0-2-0 judder) while evicting stale frames
+/// during encoder init or stalls so live video never lags behind audio.
+pub(crate) struct LatestFrameRing<T> {
+    buf: Mutex<VecDeque<T>>,
+    cap: usize,
+}
+
+impl<T> LatestFrameRing<T> {
+    pub(crate) fn new(cap: usize) -> Self {
+        let cap = cap.max(1);
+        Self {
+            buf: Mutex::new(VecDeque::with_capacity(cap)),
+            cap,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push_overwrite(&self, item: T) {
+        let mut q = self.buf.lock();
+        while q.len() >= self.cap {
+            q.pop_front();
+        }
+        q.push_back(item);
+    }
+
+    #[inline]
+    pub(crate) fn pop_oldest(&self) -> Option<T> {
+        self.buf.lock().pop_front()
+    }
+
+    #[inline]
+    pub(crate) fn drain_to_latest(&self) -> Option<T> {
+        let mut q = self.buf.lock();
+        let latest = q.pop_back();
+        q.clear();
+        latest
+    }
+}
+
 /// Shared latest-frame slot so the dedicated Direct3D 9 / OpenGL render engine always presents
 /// the freshest YUV frame at hardware VSync with zero CPU RGBA conversion and zero queueing lag.
 pub struct FrameStore {
@@ -517,8 +557,8 @@ pub struct FrameStore {
     #[allow(clippy::type_complexity)]
     vcam_wake: Mutex<Option<Arc<(Mutex<u64>, Condvar)>>>,
     recorder_tap: Mutex<Option<Sender<Arc<VideoFrame>>>>,
-    recorder_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
-    streamer_yuv_tap: Mutex<Option<Sender<Arc<YuvVideoFrame>>>>,
+    recorder_yuv_tap: Mutex<Option<Arc<LatestFrameRing<Arc<YuvVideoFrame>>>>>,
+    streamer_yuv_tap: Mutex<Option<Arc<LatestFrameRing<Arc<YuvVideoFrame>>>>>,
     replay_buffer: Arc<crate::recorder::ReplayBuffer>,
     audio_mixer: Arc<AudioMixerParams>,
     auto_rot: Mutex<AutoRotationState>,
@@ -736,13 +776,19 @@ impl FrameStore {
     }
 
     /// Zero-copy planar YUV tap for screen recording: avoids CPU YUV->RGBA conversion on the
-    /// live decoder thread so recording adds 0 ms mirroring delay.
-    pub fn set_recorder_yuv_tap(&self, tap: Option<Sender<Arc<YuvVideoFrame>>>) {
+    /// live decoder thread and uses an overwrite-oldest ring so stalls never trap stale frames.
+    pub(crate) fn set_recorder_yuv_tap(
+        &self,
+        tap: Option<Arc<LatestFrameRing<Arc<YuvVideoFrame>>>>,
+    ) {
         *self.recorder_yuv_tap.lock() = tap;
     }
 
     /// Zero-copy planar YUV tap for live streaming: O(1) atomic Arc clone independent from recorder.
-    pub fn set_streamer_yuv_tap(&self, tap: Option<Sender<Arc<YuvVideoFrame>>>) {
+    pub(crate) fn set_streamer_yuv_tap(
+        &self,
+        tap: Option<Arc<LatestFrameRing<Arc<YuvVideoFrame>>>>,
+    ) {
         *self.streamer_yuv_tap.lock() = tap;
     }
 
@@ -834,11 +880,11 @@ impl FrameStore {
         self.notify_vcam();
 
         // 2. Zero-copy YUV recorder & streamer taps: O(1) atomic Arc clone (0 bytes copied, 0 CPU on decoder thread!)
-        if let Some(tx) = self.recorder_yuv_tap.lock().as_ref() {
-            let _ = tx.try_send(Arc::clone(&arc_yuv));
+        if let Some(ring) = self.recorder_yuv_tap.lock().as_ref() {
+            ring.push_overwrite(Arc::clone(&arc_yuv));
         }
-        if let Some(tx) = self.streamer_yuv_tap.lock().as_ref() {
-            let _ = tx.try_send(Arc::clone(&arc_yuv));
+        if let Some(ring) = self.streamer_yuv_tap.lock().as_ref() {
+            ring.push_overwrite(Arc::clone(&arc_yuv));
         }
 
         // 3. Only convert YUV -> RGBA when a legacy RGBA tap is explicitly registered

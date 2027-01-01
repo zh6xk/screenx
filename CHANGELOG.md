@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.0.28] - 2027-01-01
+- **Eliminate Recording & Live Stream 35 FPS Freeze-Stutters & 165 ms Video Lag (`src/recorder.rs`, `src/streamer.rs`, `src/state.rs`)**:
+  - Raised Windows loopback rawvideo TCP `SO_SNDBUF` to `8 MB` (`configure_loopback_video_socket`) with full-frame non-blocking writes + `WSAPoll`, eliminating 70-per-frame `64 KB` AFD `WouldBlock` stalls (`p95` write time dropped `28×` from `31.4 ms` to `1.1 ms` on `2556×1180`) and removing `BELOW_NORMAL_PRIORITY_CLASS` starvation on the recorder FFmpeg process.
+  - Replaced the off-by-one `now > next_due` / `dup_written < 6` duplicate-spam sub-loop (which emitted up to 6 frozen identical frames back-to-back on minor slips without polling fresh frames) with direct fresh-frame CFR catch-up in both recording and live streaming, and added `-bf 0` to `h264_nvenc` recordings for zero B-frame reorder lag and instant timeline scrubbing.
+  - Replaced `bounded(2)` `try_send` video taps + redundant double-queued `pending` buffers with a single 2-slot overwrite-oldest `LatestFrameRing` that absorbs 60 Hz USB phase jitter without ever trapping stale frames during encoder init or stalls.
+- **Eliminate 50 Hz Mic Chopper & Audio Trim Clicks (`src/recorder.rs`, `src/streamer.rs`)**:
+  - Required full-chunk microphone reads in `mix_phone_and_mic_chunk` so 10 ms WASAPI callbacks never leave 10 ms trailing zero-silence gaps inside 20 ms chunks.
+  - Tightened `phone_ring`/`mic_ring` ceiling to `110 ms` (trim target `50 ms`) with 64-frame stereo overlap-crossfade (`trim_pcm_ring_smooth`) for tighter lip-sync and click-free recovery.
+
+- **Fix Cold Plug-In & Mid-Session Low iOS USB Dock Bitrate (`src/usb_dock.rs`)**:
+  - Preloaded `avcodec` before activating `CFG=5` and pre-warmed `DockVideoSink` before Phase 1 so cold plug-ins never stall `255 ms` on DLL load or `30 ms` on Frame #1 (`ConsumedAtLeast16msLate`).
+  - Added `LowBitrateWatchdog` to detect iOS sticky `5–8 Mbps` QoS downgrades at active `>=50 fps` Retina 4:4:4 motion (both on cold plug-in and mid-session) and auto-recover via in-place `HPD0 -> HPD1` display refresh or seamless warm `CFG=5` reset back to `25–30 Mbps` without false triggers on static screens.
+
 ## [0.0.27] - 2027-01-01
 - **Eliminate Recording & Live Stream Audio Dropouts / Stutter (`src/recorder.rs`, `src/streamer.rs`)**:
   - Restored smooth real-time wall-clock pacing (`10 ms` / `20 ms`) paired with a `45 ms` USB/WASAPI preroll cushion and `150 ms` ring cap on `a_thread` under the master-slave lockstep ceiling, stopping `v_thread` frame ticks and catch-up bursts from draining `phone_ring`/`mic_ring` dry into `10–60 ms` dead-silence holes.

@@ -28,10 +28,13 @@ use tracing::{info, warn};
 use crate::audio::AudioPlayer;
 use crate::recorder::{
     MicCaptureHandle, MicNoiseGate, ResolvedEncoder, blit_yuv_to_i420_canvas,
-    compute_even_record_dims, fill_i420_bg, mix_phone_and_mic_chunk, resolve_encoder,
-    resolve_ffmpeg_exe, rotation_to_u8, start_mic_capture, u8_to_rotation,
+    compute_even_record_dims, configure_loopback_video_socket, fill_i420_bg,
+    mix_phone_and_mic_chunk, resolve_encoder, resolve_ffmpeg_exe, rotation_to_u8,
+    start_mic_capture, trim_pcm_ring_smooth, u8_to_rotation,
 };
-use crate::state::{FrameStore, RecordEncoderMode, RecordMicMode, Rotation, YuvVideoFrame};
+use crate::state::{
+    FrameStore, LatestFrameRing, RecordEncoderMode, RecordMicMode, Rotation, YuvVideoFrame,
+};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -884,18 +887,15 @@ fn sleep_until_or_stop(deadline: Instant, stop: &AtomicBool) {
 }
 
 fn write_all_interruptible(sock: &mut std::net::TcpStream, data: &[u8], stop: &AtomicBool) -> bool {
-    // Non-blocking 256 KB writes + WSAPoll avoid Windows SO_SNDTIMEO byte duplication.
-    // Once byte 0 of a frame is sent, finish the frame (with a 500 ms cap on stop) so FFmpeg
-    // never receives a truncated rawvideo frame (`Invalid buffer size`).
-    const CHUNK: usize = 262_144;
+    // Non-blocking full-slice writes + 8 MB SO_SNDBUF + WSAPoll complete 3–5.8 MB rawvideo
+    // frames in ~1 ms while avoiding Windows SO_SNDTIMEO byte duplication and mid-frame EOF cuts.
     let mut offset = 0usize;
     let mut stop_stall: Option<Instant> = None;
     while offset < data.len() {
         if offset == 0 && stop.load(Ordering::Relaxed) {
             return false;
         }
-        let end = (offset + CHUNK).min(data.len());
-        match sock.write(&data[offset..end]) {
+        match sock.write(&data[offset..]) {
             Ok(0) => return false,
             Ok(n) => {
                 offset += n;
@@ -1531,13 +1531,13 @@ impl LiveStreamer {
         });
 
         let child_arc = Arc::new(Mutex::new(Some(child)));
-        // Tight bounded queues keep live-streaming RAM overhead minimal (<= 2 video frames, <= 64 audio packets).
-        let (v_tx, v_rx): (_, Receiver<Arc<YuvVideoFrame>>) = bounded(2);
+        // Tight bounded queues keep live-streaming RAM overhead minimal (2-slot overwrite-oldest video ring, <= 32 audio packets).
+        let v_ring = Arc::new(LatestFrameRing::new(2));
         let (a_tx, a_rx): (_, Receiver<Vec<i16>>) = bounded(32);
         if let Some(ref first) = initial_frame {
-            let _ = v_tx.try_send(Arc::clone(first));
+            v_ring.push_overwrite(Arc::clone(first));
         }
-        frames.set_streamer_yuv_tap(Some(v_tx));
+        frames.set_streamer_yuv_tap(Some(Arc::clone(&v_ring)));
         audio.set_streamer_tap(Some(a_tx));
 
         let stop_v = Arc::clone(&stop_flag);
@@ -1552,8 +1552,7 @@ impl LiveStreamer {
             let Some(mut sock) = accept_with_stop(&v_listener, &stop_v) else {
                 return;
             };
-            let _ = sock.set_nodelay(true);
-            let _ = sock.set_nonblocking(true);
+            configure_loopback_video_socket(&sock);
             v_acc.store(true, Ordering::Release);
 
             let mut canvas = vec![0u8; out_w * out_h * 3 / 2];
@@ -1611,18 +1610,17 @@ impl LiveStreamer {
                 }
             }
 
+            if let Some(fresh) = v_ring.drain_to_latest() {
+                latest_cached = Some(fresh);
+            }
             let mut pace_origin = Instant::now();
             let mut paced_idx: u64 = 0;
             let frame_ns = 1_000_000_000u64 / fps as u64;
 
-            // Lockstep CFR pacer (zero-backlog latest-frame): always sends the freshest frame
-            // with minimal latency (duplicating latest only when iPhone delivers ~30 fps on a 60 fps stream).
+            // Lockstep CFR pacer with overwrite-oldest 2-slot ring: absorbs 60 Hz USB phase jitter
+            // while never trapping stale frames or spamming frozen duplicates on minor slips.
             while !stop_v.load(Ordering::Relaxed) {
-                let mut newest: Option<Arc<YuvVideoFrame>> = None;
-                while let Ok(f) = v_rx.try_recv() {
-                    newest = Some(f);
-                }
-                let got_new = if let Some(f) = newest {
+                let got_new = if let Some(f) = v_ring.pop_oldest() {
                     latest_cached = Some(f);
                     true
                 } else {
@@ -1668,24 +1666,26 @@ impl LiveStreamer {
                     }
                 }
                 paced_idx += 1;
+                let frame_dur = Duration::from_nanos(frame_ns);
                 let mut next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
                 let now = Instant::now();
                 if write_elapsed >= Duration::from_millis(80) {
-                    // FFmpeg/RTMP pipe itself stalled (e.g. TLS connect or network pause):
-                    // resync cleanly without bursting duplicates; a_thread paused in lockstep!
+                    // FFmpeg/RTMP pipe stalled (e.g. TLS connect or network pause): snap to freshest
+                    // live frame cleanly without bursting duplicates; a_thread paused in lockstep.
+                    if let Some(fresh) = v_ring.drain_to_latest() {
+                        latest_cached = Some(fresh);
+                    }
                     pace_origin = now;
                     paced_idx = 0;
-                } else if now > next_due {
-                    // Local blit/scheduler slip while FFmpeg is draining smoothly: emit up to 3
-                    // CFR catch-up frames (pulling fresher frames if available so video stays smooth).
+                } else if now >= next_due + frame_dur {
+                    // Truly >= 1 full frame behind while FFmpeg is draining fast: emit up to 3 fast
+                    // CFR fill frames (pulling fresh frames if any arrived) to stay 1.000x real-time.
                     let mut dup_written = 0u32;
-                    while Instant::now() > next_due && dup_written < 3 && !stop_v.load(Ordering::Relaxed)
+                    while Instant::now() >= next_due + frame_dur
+                        && dup_written < 3
+                        && !stop_v.load(Ordering::Relaxed)
                     {
-                        let mut fresher: Option<Arc<YuvVideoFrame>> = None;
-                        while let Ok(f) = v_rx.try_recv() {
-                            fresher = Some(f);
-                        }
-                        if let Some(f) = fresher {
+                        if let Some(f) = v_ring.pop_oldest() {
                             let rot = u8_to_rotation(v_rot.load(Ordering::Relaxed));
                             cached_box = Some(blit_yuv_to_i420_canvas(
                                 &f,
@@ -1711,16 +1711,22 @@ impl LiveStreamer {
                         dup_written += 1;
                         next_due = pace_origin + Duration::from_nanos(paced_idx * frame_ns);
                         if dup_t0.elapsed() >= Duration::from_millis(80) {
+                            if let Some(fresh) = v_ring.drain_to_latest() {
+                                latest_cached = Some(fresh);
+                            }
                             pace_origin = Instant::now();
                             paced_idx = 0;
                             break;
                         }
                     }
-                    if Instant::now() > next_due + Duration::from_millis(120) {
+                    if Instant::now() > next_due + Duration::from_millis(200) {
+                        if let Some(fresh) = v_ring.drain_to_latest() {
+                            latest_cached = Some(fresh);
+                        }
                         pace_origin = Instant::now();
                         paced_idx = 0;
                     }
-                } else {
+                } else if now < next_due {
                     sleep_until_or_stop(next_due, &stop_v);
                 }
             }
@@ -1744,8 +1750,8 @@ impl LiveStreamer {
 
             const CHUNK_STEREO_SAMPLES: usize = 960 * 2; // 20.0 ms @ 48 kHz stereo
             const PREROLL_SAMPLES: usize = (48_000 * 2 * 45) / 1000; // 45 ms USB/WASAPI jitter cushion
-            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 150) / 1000; // 150 ms cap prevents lag
-            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 55) / 1000; // trim back to 55 ms fresh
+            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 110) / 1000; // 110 ms cap keeps A/V tightly synced
+            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 50) / 1000; // trim back to 50 ms fresh
 
             let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
@@ -1764,10 +1770,7 @@ impl LiveStreamer {
                 while let Ok(pcm) = a_rx.try_recv() {
                     phone_ring.extend(pcm);
                 }
-                if phone_ring.len() > MAX_RING_SAMPLES {
-                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
-                    phone_ring.drain(..excess);
-                }
+                trim_pcm_ring_smooth(&mut phone_ring, MAX_RING_SAMPLES, TRIM_TARGET_SAMPLES);
 
                 let v_frames = v_sent_for_a.load(Ordering::Acquire);
                 if v_frames > last_v_frames {
@@ -1776,16 +1779,13 @@ impl LiveStreamer {
                 }
                 let v_stalled = v_writing_a.load(Ordering::Acquire)
                     && last_v_progress.elapsed() >= Duration::from_millis(60);
-                let lead_ms = if v_stalled { 110 } else { 25 };
+                let lead_ms = if v_stalled { 110 } else { 20 };
                 if audio_should_wait_for_video(v_frames, fps, chunk_idx, 20, lead_ms.max(40), lead_ms) {
                     // Also keep mic_ring trimmed while paused during RTMP connect / upload stalls
                     // so stale mic audio never builds up behind live video.
                     if let Some(ref m_ring) = active_mic_ring {
                         let mut m_buf = m_ring.lock();
-                        if m_buf.len() > MAX_RING_SAMPLES {
-                            let excess = (m_buf.len() - TRIM_TARGET_SAMPLES) & !1;
-                            m_buf.drain(..excess);
-                        }
+                        trim_pcm_ring_smooth(&mut m_buf, MAX_RING_SAMPLES, TRIM_TARGET_SAMPLES);
                     }
                     let held = *lockstep_hold_since.get_or_insert_with(Instant::now);
                     if held.elapsed() >= Duration::from_millis(40) {
@@ -1812,10 +1812,7 @@ impl LiveStreamer {
                 while let Ok(pcm) = a_rx.try_recv() {
                     phone_ring.extend(pcm);
                 }
-                if phone_ring.len() > MAX_RING_SAMPLES {
-                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
-                    phone_ring.drain(..excess);
-                }
+                trim_pcm_ring_smooth(&mut phone_ring, MAX_RING_SAMPLES, TRIM_TARGET_SAMPLES);
                 if !prerolled && phone_ring.len() >= PREROLL_SAMPLES {
                     prerolled = true;
                 }
@@ -2242,8 +2239,7 @@ mod tests {
             total
         });
         let (mut srv, _) = listener.accept().unwrap();
-        srv.set_nodelay(true).unwrap();
-        srv.set_nonblocking(true).unwrap();
+        configure_loopback_video_socket(&srv);
         let frame = vec![0x5Au8; IPAD_FRAME_BYTES];
         let stop = AtomicBool::new(false);
         assert!(write_all_interruptible(&mut srv, &frame, &stop));

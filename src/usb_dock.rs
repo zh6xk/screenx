@@ -2029,6 +2029,19 @@ impl DockVideoSink {
         }
     }
 
+    fn matches_codec(&self, want_h264: bool, want_444: bool) -> bool {
+        match self {
+            Self::InProc {
+                dec,
+                is_h264,
+                is_444,
+                ..
+            } => dec.is_alive() && *is_h264 == want_h264 && *is_444 == want_444,
+            Self::Pipe { is_h264, .. } => *is_h264 == want_h264,
+            Self::OpenH264(_) => want_h264 && !want_444,
+        }
+    }
+
     fn push(
         &mut self,
         annex_b: Vec<u8>,
@@ -4427,6 +4440,9 @@ pub fn run_usb_dock_session(
     }
     let _active_guard = ActiveFlagReset;
     let _power_guard = UsbPowerKeepAwakeGuard::acquire();
+    // Preload `avcodec` DLL BEFORE activating CFG=5 so cold plug-ins never stall 250 ms after
+    // `cold-armed` while iOS 0x2A is already sending PING / waiting for HPD1.
+    let _ = crate::avcodec_dec::is_inproc_avcodec_available();
 
     let api = match libusb0() {
         Ok(a) if find_target_device(a, &udid).is_some() => a,
@@ -4473,23 +4489,40 @@ pub fn run_usb_dock_session(
         "Menghubungkan Dock Connector ({res_hint}) ke {resolved_name}..."
     )));
 
-    let valeria_res = run_dock_protocol_loop(
-        api,
-        &mut guard,
-        qt,
-        &resolved_name,
-        &product_type,
-        major_ios,
-        native_dims,
-        auto_trim_bars,
-        fast_charge,
-        newly_configured_cfg5,
-        &event_tx,
-        &frames,
-        &audio,
-        &input_rx,
-        &stop,
-    );
+    let mut cold_cfg5 = newly_configured_cfg5;
+    let mut warm_refreshes_used: u8 = 0;
+    let valeria_res = loop {
+        match run_dock_protocol_loop(
+            api,
+            &mut guard,
+            qt,
+            &resolved_name,
+            &product_type,
+            major_ios,
+            native_dims,
+            auto_trim_bars,
+            fast_charge,
+            cold_cfg5,
+            warm_refreshes_used,
+            &event_tx,
+            &frames,
+            &audio,
+            &input_rx,
+            &stop,
+        ) {
+            Ok(DockLoopExit::Finished) => break Ok(()),
+            Ok(DockLoopExit::WarmBitrateRefresh) => {
+                warm_refreshes_used = warm_refreshes_used.saturating_add(1);
+                cold_cfg5 = false;
+                guard.graceful_closed = false;
+                guard.device_audio_clock_ref = 0;
+                if !sleep_interruptible(Duration::from_millis(120), &stop) {
+                    break Ok(());
+                }
+            }
+            Err(e) => break Err(e),
+        }
+    };
     drop(guard);
 
     audio.flush();
@@ -4504,6 +4537,102 @@ pub fn run_usb_dock_session(
         );
     }
     valeria_res
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockLoopExit {
+    Finished,
+    WarmBitrateRefresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LowBitrateAction {
+    None,
+    HpdCycle,
+    WarmRefresh,
+}
+
+/// Detects Apple iOS `FigScreenCapture` sticky low-bitrate QoS downgrades (`~5-8 Mbps` at active
+/// `>=50 fps` Retina 4:4:4 motion, instead of normal `18-30 Mbps`) on both cold plug-in and
+/// mid-session drops, escalating cleanly from in-place `HPD0 -> HPD1` to a warm `CFG=5` reset
+/// without ever false-triggering on static/24-30fps screens or looping on low-detail 2D apps.
+struct LowBitrateWatchdog {
+    cold_start: bool,
+    low_streak_secs: u8,
+    hpd_tried_since_good: bool,
+    warm_tried_since_good: bool,
+    warm_refreshes_used: u8,
+    cooldown_secs: u8,
+}
+
+impl LowBitrateWatchdog {
+    fn new(cold_start: bool, warm_refreshes_used: u8) -> Self {
+        Self {
+            cold_start,
+            low_streak_secs: 0,
+            hpd_tried_since_good: false,
+            warm_tried_since_good: false,
+            warm_refreshes_used,
+            cooldown_secs: if cold_start { 2 } else { 4 },
+        }
+    }
+
+    fn tick_1s(
+        &mut self,
+        stevenote_active: bool,
+        cvrp_active: bool,
+        pixels: usize,
+        fps: f32,
+        bitrate_mbps: f32,
+    ) -> LowBitrateAction {
+        if !stevenote_active || !cvrp_active || pixels < 1_500_000 {
+            self.low_streak_secs = 0;
+            return LowBitrateAction::None;
+        }
+        if bitrate_mbps >= 11.5 {
+            // Healthy high-bitrate stream confirmed: re-arm watchdog for any future mid-session drop.
+            self.cold_start = false;
+            self.low_streak_secs = 0;
+            self.hpd_tried_since_good = false;
+            self.warm_tried_since_good = false;
+            return LowBitrateAction::None;
+        }
+        if self.cooldown_secs > 0 {
+            self.cooldown_secs -= 1;
+            self.low_streak_secs = 0;
+            return LowBitrateAction::None;
+        }
+        // Only count active 60fps gameplay/motion (`>=50 fps`) stuck in iOS's degraded 1.8..10.5 Mbps tier.
+        if fps >= 50.0 && (1.8..10.5).contains(&bitrate_mbps) {
+            self.low_streak_secs = self.low_streak_secs.saturating_add(1);
+        } else {
+            self.low_streak_secs = 0;
+            return LowBitrateAction::None;
+        }
+
+        let needed_secs = if self.cold_start && !self.hpd_tried_since_good {
+            4
+        } else {
+            8
+        };
+        if self.low_streak_secs < needed_secs {
+            return LowBitrateAction::None;
+        }
+
+        self.low_streak_secs = 0;
+        if !self.hpd_tried_since_good {
+            self.hpd_tried_since_good = true;
+            self.cooldown_secs = 4;
+            return LowBitrateAction::HpdCycle;
+        }
+        if !self.warm_tried_since_good && self.warm_refreshes_used < 2 {
+            self.warm_tried_since_good = true;
+            self.warm_refreshes_used += 1;
+            self.cooldown_secs = 30;
+            return LowBitrateAction::WarmRefresh;
+        }
+        LowBitrateAction::None
+    }
 }
 
 struct DockProtocolState {
@@ -5069,6 +5198,7 @@ fn handle_dock_frame(
                                 st.stevenote_active = true;
                             }
                             if new_dims != st.current_video_dims && vf.width > 0 && vf.height > 0 {
+                                let was_initial = st.current_video_dims == (0, 0, 0);
                                 info!(
                                     "Format video Dock Connector: {}x{} (codec=0x{:08X}, profile_idc={}, stevenote={})",
                                     vf.width,
@@ -5088,13 +5218,22 @@ fn handle_dock_frame(
 
                                 let is_h264 = vf.codec != CODEC_HVC1 && vf.codec != CODEC_HEV1;
                                 let is_444 = vf.sps_profile_idc == 244 || st.stevenote_active;
-                                st.video_sink = Some(DockVideoSink::new(
-                                    frames,
-                                    "USB Dock Connector",
-                                    is_h264,
-                                    is_444,
-                                    Arc::clone(&st.matte_cfg),
-                                )?);
+                                // Reuse the pre-warmed decoder on Frame #1 so cold DLL page-faults +
+                                // thread spawning never block the USB bulk read thread for 30 ms (>16.67 ms).
+                                let reuse_prewarmed = was_initial
+                                    && st
+                                        .video_sink
+                                        .as_ref()
+                                        .is_some_and(|s| s.matches_codec(is_h264, is_444));
+                                if !reuse_prewarmed {
+                                    st.video_sink = Some(DockVideoSink::new(
+                                        frames,
+                                        "USB Dock Connector",
+                                        is_h264,
+                                        is_444,
+                                        Arc::clone(&st.matte_cfg),
+                                    )?);
+                                }
                                 emit_params_now = true;
                             }
                         }
@@ -5194,6 +5333,9 @@ fn handle_dock_frame(
                         st.cvrp_active = false;
                         st.active_video_ref = 0;
                         st.need_msg = None;
+                        if !st.stopping && !st.hpd1_sent && st.pending_hpd1_at.is_some() {
+                            st.pending_hpd1_at = Some(Instant::now() + Duration::from_millis(20));
+                        }
                     }
                 }
                 ASYN_SPRP | ASYN_SRAT | ASYN_TBAS | ASYN_TJMP | ASYN_TSMU | ASYN_UCLK
@@ -5494,12 +5636,13 @@ fn run_dock_protocol_loop(
     initial_auto_trim_bars: bool,
     initial_fast_charge: bool,
     newly_configured_cfg5: bool,
+    warm_refreshes_used: u8,
     event_tx: &Sender<BackendEvent>,
     frames: &Arc<FrameStore>,
     audio: &Arc<AudioPlayer>,
     input_rx: &Receiver<InputCommand>,
     stop: &AtomicBool,
-) -> Result<()> {
+) -> Result<DockLoopExit> {
     // CRITICAL FOR ZERO PACKET LOSS ON libusb0.sys:
     // `libusb0.sys` (`transfer.c`) has `LIBUSB_MAX_READ_WRITE = 65536` (64 KB). Submitting any single
     // bulk IN URB > 64 KB forces `libusb0.sys` to split it into 64 KB sub-IRPs, which triggers the
@@ -5556,8 +5699,20 @@ fn run_dock_protocol_loop(
     //    right after `SYNC_CVRP` sends `ASYN_NEED`.
     let mut buffers: Vec<Vec<u8>> = (0..URB_COUNT).map(|_| vec![0u8; URB_BUF_SIZE]).collect();
 
-    // Warm `avcodec` before handshake timers start so cold plug-ins don't stall on DLL load.
-    let _ = crate::avcodec_dec::is_inproc_avcodec_available();
+    // Pre-spawn the expected in-process decoder BEFORE Phase 1 so Frame #1 never incurs a 30 ms
+    // `avcodec_open2` + worker-thread stall on the USB bulk thread (`ConsumedAtLeast16msLate`).
+    let init_prof = st.current_hpd1_profile();
+    if st.video_sink.is_none()
+        && let Ok(sink) = DockVideoSink::new(
+            frames,
+            "USB Dock Connector",
+            !init_prof.prefer_hevc_444,
+            init_prof.stevenote_444,
+            Arc::clone(&st.matte_cfg),
+        )
+    {
+        st.video_sink = Some(sink);
+    }
 
     // Sync USB Fast Charge BEFORE Phase 1 handshake reads on warm-adopted CFG=5 reconnects!
     // Sending this blocking control transfer (up to 600ms) right after SYNC_CVRP/ASYN_NEED stalled
@@ -5644,7 +5799,7 @@ fn run_dock_protocol_loop(
             &mut rx_buf,
             &mut rx_pos,
         );
-        return Ok(());
+        return Ok(DockLoopExit::Finished);
     }
 
     // Phase 2: 16-slot async kernel URB ring in libusb0.dll for zero-gap 60fps USB Bulk throughput
@@ -5688,10 +5843,52 @@ fn run_dock_protocol_loop(
             let mut last_silence_nudge = Instant::now();
             let mut silence_nudges: u32 = 0;
             let mut last_stats_log = Instant::now();
-            let mut loop_res = Ok(());
+            let mut last_bitrate_check = Instant::now();
+            let mut bitrate_watchdog =
+                LowBitrateWatchdog::new(newly_configured_cfg5, warm_refreshes_used);
+            let mut request_warm_refresh = false;
+            let mut loop_res: Result<DockLoopExit> = Ok(DockLoopExit::Finished);
 
             while !stop.load(Ordering::Relaxed) {
                 poll_dock_inputs(&mut st);
+                if last_bitrate_check.elapsed() >= Duration::from_secs(1) {
+                    last_bitrate_check = Instant::now();
+                    let s = frames.stats();
+                    match bitrate_watchdog.tick_1s(
+                        st.stevenote_active,
+                        st.cvrp_active,
+                        s.width.saturating_mul(s.height),
+                        s.fps,
+                        s.bitrate_mbps,
+                    ) {
+                        LowBitrateAction::None => {}
+                        LowBitrateAction::HpdCycle => {
+                            info!(
+                                "Bitrate Dock rendah ({:.1} Mbps @ {:.1} fps) -> refresh display in-place (HPD0 -> HPD1)...",
+                                s.bitrate_mbps, s.fps
+                            );
+                            let hpd0 = build_asyn_simple(ASYN_HPD0, EMPTY_CFTYPE);
+                            if let Err(err) =
+                                bulk_write_qt(api, &shared, qt.ep_out, qt.max_packet_size, &hpd0)
+                            {
+                                warn!("Gagal mengirim HPD0 refresh bitrate: {err}");
+                            } else {
+                                st.hpd1_sent = false;
+                                st.pending_hpd1_at =
+                                    Some(Instant::now() + Duration::from_millis(80));
+                            }
+                        }
+                        LowBitrateAction::WarmRefresh => {
+                            info!(
+                                "Bitrate Dock masih tertahan ({:.1} Mbps @ {:.1} fps) -> melakukan warm refresh CFG=5...",
+                                s.bitrate_mbps, s.fps
+                            );
+                            request_warm_refresh = true;
+                            loop_res = Ok(DockLoopExit::WarmBitrateRefresh);
+                            break;
+                        }
+                    }
+                }
                 if last_stats_log.elapsed() >= Duration::from_secs(15) {
                     last_stats_log = Instant::now();
                     let s = frames.stats();
@@ -5909,7 +6106,7 @@ fn run_dock_protocol_loop(
                     }
                 }
             }
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) || request_warm_refresh {
                 perform_graceful_dock_teardown(
                     api,
                     &shared,
@@ -6011,7 +6208,7 @@ fn run_dock_protocol_loop(
         );
     }
 
-    Ok(())
+    Ok(DockLoopExit::Finished)
 }
 
 #[cfg(test)]
@@ -7197,5 +7394,53 @@ mod tests {
         // Must immediately reply to the real PING AND replenish ASYN_NEED credit without stalling!
         assert!(outbound.contains(&build_ping_packet().to_vec()));
         assert!(outbound.contains(&build_asyn_simple(ASYN_NEED, vref).to_vec()));
+    }
+
+    #[test]
+    fn test_low_bitrate_watchdog_recovers_cold_and_midsession_without_false_triggers() {
+        let pixels = 1179 * 2556;
+        let mut wd = LowBitrateWatchdog::new(true, 0);
+
+        // Static / 24-30fps Home Screen or black loading screen must NEVER trigger recovery
+        for _ in 0..15 {
+            assert_eq!(wd.tick_1s(true, true, pixels, 24.0, 1.5), LowBitrateAction::None);
+            assert_eq!(wd.tick_1s(true, true, pixels, 60.0, 0.9), LowBitrateAction::None);
+        }
+
+        // Cold 60fps stuck at 5.5 Mbps -> Attempt 1 in-place HPD0->HPD1 after cooldown(2) + 4s
+        let mut got_hpd = false;
+        for _ in 0..8 {
+            if wd.tick_1s(true, true, pixels, 59.8, 5.5) == LowBitrateAction::HpdCycle {
+                got_hpd = true;
+                break;
+            }
+        }
+        assert!(got_hpd, "cold stuck 5.5 Mbps @ 60fps must trigger HpdCycle");
+
+        // Still stuck at 5.5 Mbps after HpdCycle -> escalates to WarmRefresh
+        let mut got_warm = false;
+        for _ in 0..14 {
+            if wd.tick_1s(true, true, pixels, 59.8, 5.5) == LowBitrateAction::WarmRefresh {
+                got_warm = true;
+                break;
+            }
+        }
+        assert!(got_warm, "persistent stuck 5.5 Mbps must escalate to WarmRefresh");
+
+        // If bitrate STILL stays low (e.g. genuinely simple 2D 60fps app), must NOT loop!
+        for _ in 0..60 {
+            assert_eq!(wd.tick_1s(true, true, pixels, 60.0, 5.5), LowBitrateAction::None);
+        }
+
+        // Once healthy bitrate (>=11.5 Mbps) returns, mid-session drop later can recover cleanly
+        assert_eq!(wd.tick_1s(true, true, pixels, 60.0, 28.4), LowBitrateAction::None);
+        let mut mid_hpd = false;
+        for _ in 0..10 {
+            if wd.tick_1s(true, true, pixels, 60.0, 5.2) == LowBitrateAction::HpdCycle {
+                mid_hpd = true;
+                break;
+            }
+        }
+        assert!(mid_hpd, "mid-session drop from 28 Mbps to 5.2 Mbps must trigger recovery");
     }
 }

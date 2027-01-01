@@ -23,6 +23,18 @@ Fast, lightweight native Rust wired USB screen mirroring for Windows 10 & 11 (iO
 - **iOS / iPadOS**: Connect via USB to Windows 10/11, install `libusb-win32` if prompted by ScreenX, and trust the connection on the device.
 - **Android**: Connect via USB, install the ScreenX Android companion APK, and follow the on-screen prompt.
 
+## USB Charging While Mirroring (Android & iOS)
+
+- **iOS / iPadOS**: ScreenX includes a **USB Fast Charge** toggle that sends Apple's vendor USB power request (`0x40`) to raise charge current on supported ports.
+- **Android (AOA 2.0)**: Android does not expose a software fast-charge command over AOA 2.0; charging speed depends entirely on the PC's USB port hardware and cable negotiation:
+
+| Connection Type | Typical Charging Power | Notes |
+| --- | --- | --- |
+| Standard PC USB-A (USB 2.0 / 3.0 data port) | **2.5 W – 4.5 W** (`5V / 0.5A – 0.9A`) | Battery may still drain slowly during heavy 60 fps gaming |
+| PC USB-A Charging Port (BC 1.2 / lightning icon) | **Up to 7.5 W** (`5V / 1.5A`) | Usually holds battery steady during lighter usage |
+| PC USB-C (USB-C to USB-C cable) | **7.5 W – 15 W** (`5V / 1.5A – 3A`) | Best direct-cable option to keep battery stable while gaming |
+| USB-C Hub with **PD Passthrough** + wall charger | **20 W – 45 W+** (per phone & charger PD) | Plug wall charger into the hub's PD-in port for full fast charging while mirroring data to PC |
+
 ## TikTok LIVE Setup (Apply for Stream Access)
 
 TikTok requires PC streaming approval before third-party apps can generate an RTMP stream key. ScreenX uses the official Streamlabs TikTok integration (no Streamlabs Desktop install required):

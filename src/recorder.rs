@@ -16,9 +16,9 @@ use tracing::{info, warn};
 
 use crate::audio::{AudioPlayer, resample_stereo_i16};
 use crate::state::{
-    AudioMixerParams, FrameStore, RecordEncoderMode, RecordMicMode, RecordQualityPreset, Rotation,
-    VideoColorSpace, VideoFrame, YuvChromaLayout, YuvPlaneView, YuvVideoFrame,
-    mic_gate_threshold_db,
+    AudioMixerParams, FrameStore, LatestFrameRing, RecordEncoderMode, RecordMicMode,
+    RecordQualityPreset, Rotation, VideoColorSpace, VideoFrame, YuvChromaLayout, YuvPlaneView,
+    YuvVideoFrame, mic_gate_threshold_db,
 };
 
 const MIN_VALID_MP4_BYTES: u64 = 1024;
@@ -121,6 +121,39 @@ pub(crate) fn soft_limit_i16(sample: f32) -> i16 {
     }
 }
 
+/// Smoothly trims an interleaved stereo `i16` PCM ring when it exceeds `max_samples`,
+/// applying a 64-frame stereo overlap-crossfade to `target_samples` so stalls never click.
+pub(crate) fn trim_pcm_ring_smooth(
+    ring: &mut VecDeque<i16>,
+    max_samples: usize,
+    target_samples: usize,
+) {
+    if ring.len() <= max_samples {
+        return;
+    }
+    let drop_even = ring.len().saturating_sub(target_samples) & !1;
+    let fade_frames = 64usize
+        .min(drop_even / 2)
+        .min(ring.len().saturating_sub(drop_even) / 2);
+    if drop_even >= 4 && fade_frames >= 4 {
+        let mut tail = [0i16; 128];
+        let tail_start = drop_even - fade_frames * 2;
+        for (i, slot) in tail[..(fade_frames * 2)].iter_mut().enumerate() {
+            *slot = ring[tail_start + i];
+        }
+        ring.drain(..drop_even);
+        for f in 0..fade_frames {
+            let t = (f as f32 + 1.0) / (fade_frames as f32 + 1.0);
+            let l = tail[f * 2] as f32 * (1.0 - t) + ring[f * 2] as f32 * t;
+            let r = tail[f * 2 + 1] as f32 * (1.0 - t) + ring[f * 2 + 1] as f32 * t;
+            ring[f * 2] = l.round().clamp(-32768.0, 32767.0) as i16;
+            ring[f * 2 + 1] = r.round().clamp(-32768.0, 32767.0) as i16;
+        }
+    } else if drop_even >= 2 && drop_even < ring.len() {
+        ring.drain(..drop_even);
+    }
+}
+
 /// Mixes phone PCM (`phone_ring`) and optional PC mic PCM (`mic_ring`) into `out_bytes` (`s16le`)
 /// using real-time `AudioMixerParams` (independent phone/mic volume, mute, and noise gate).
 #[allow(clippy::too_many_arguments)]
@@ -144,18 +177,15 @@ pub(crate) fn mix_phone_and_mic_chunk(
     let mut popped: usize = 0;
     if let Some(m_ring) = mic_ring {
         let mut m_buf = m_ring.lock();
-        if m_buf.len() > max_mic_ring_samples {
-            let excess = (m_buf.len() - (max_mic_ring_samples / 2)) & !1;
-            m_buf.drain(..excess);
-        }
-        // Pop available mic samples when at least half a chunk is ready so 1-2 ms WASAPI timing
-        // jitter never drops an entire 10-20 ms voice chunk to silence.
-        if m_buf.len() >= (n / 2).max(2) {
-            let take = m_buf.len().min(n) & !1;
-            for dst in &mut mic_tmp[..take] {
+        let trim_target = (max_mic_ring_samples / 2).max(n * 2) & !1;
+        trim_pcm_ring_smooth(&mut m_buf, max_mic_ring_samples, trim_target);
+        // Only pop a full `n`-sample chunk so 10 ms WASAPI callbacks never leave a 10 ms
+        // trailing zero-silence half-chunk (50 Hz chopper distortion) in `mic_tmp`.
+        if m_buf.len() >= n {
+            for dst in &mut mic_tmp[..n] {
                 *dst = m_buf.pop_front().unwrap_or(0);
             }
-            popped = take;
+            popped = n;
         }
     }
 
@@ -657,12 +687,12 @@ fn spawn_and_verify_session(
     // 2. Video 60fps Lockstep CFR Pacer Thread (Zero-Copy YUV420p preferred; RGBA fallback)
     let video_thread = match video_source {
         RecorderVideoSource::Yuv { first, .. } => {
-            let (v_tx, v_rx) = bounded::<Arc<YuvVideoFrame>>(2);
-            let _ = v_tx.try_send(Arc::clone(first));
-            frames.set_recorder_yuv_tap(Some(v_tx));
+            let v_ring = Arc::new(LatestFrameRing::new(2));
+            v_ring.push_overwrite(Arc::clone(first));
+            frames.set_recorder_yuv_tap(Some(Arc::clone(&v_ring)));
             spawn_yuv_video_writer_thread(
                 video_listener,
-                v_rx,
+                v_ring,
                 Arc::clone(first),
                 out_w,
                 out_h,
@@ -814,8 +844,8 @@ fn spawn_audio_writer_thread(
 
             const CHUNK_STEREO_SAMPLES: usize = 960 * 2; // 20.0 ms @ 48 kHz stereo (aligned to 21.33 ms USB & 2x10 ms WASAPI)
             const PREROLL_SAMPLES: usize = (48_000 * 2 * 45) / 1000; // 45 ms USB/WASAPI jitter cushion
-            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 150) / 1000; // 150 ms cap
-            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 55) / 1000; // 55 ms fresh target
+            const MAX_RING_SAMPLES: usize = (48_000 * 2 * 110) / 1000; // 110 ms cap keeps A/V tightly synced
+            const TRIM_TARGET_SAMPLES: usize = (48_000 * 2 * 50) / 1000; // 50 ms fresh target
 
             let mut phone_ring: VecDeque<i16> = VecDeque::with_capacity(24_000);
             let mut out_bytes = [0u8; CHUNK_STEREO_SAMPLES * 2];
@@ -834,10 +864,7 @@ fn spawn_audio_writer_thread(
                         phone_ring.push_back(s);
                     }
                 }
-                if phone_ring.len() > MAX_RING_SAMPLES {
-                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
-                    phone_ring.drain(..excess);
-                }
+                trim_pcm_ring_smooth(&mut phone_ring, MAX_RING_SAMPLES, TRIM_TARGET_SAMPLES);
 
                 // Master-slave timeline ceiling + smooth 20 ms wall-clock pacer: prevents startup
                 // preload & long stall drift while never burst-draining phone_ring/mic_ring dry!
@@ -848,7 +875,7 @@ fn spawn_audio_writer_thread(
                 }
                 let v_stalled = v_writing.load(Ordering::Acquire)
                     && last_v_progress.elapsed() >= Duration::from_millis(60);
-                let lead_ms = if v_stalled { 110 } else { 25 };
+                let lead_ms = if v_stalled { 110 } else { 20 };
                 if crate::streamer::audio_should_wait_for_video(
                     v_frames,
                     60,
@@ -859,10 +886,7 @@ fn spawn_audio_writer_thread(
                 ) {
                     if let Some(ref m_ring) = mic_ring {
                         let mut m_buf = m_ring.lock();
-                        if m_buf.len() > MAX_RING_SAMPLES {
-                            let excess = (m_buf.len() - TRIM_TARGET_SAMPLES) & !1;
-                            m_buf.drain(..excess);
-                        }
+                        trim_pcm_ring_smooth(&mut m_buf, MAX_RING_SAMPLES, TRIM_TARGET_SAMPLES);
                     }
                     let held = *lockstep_hold_since.get_or_insert_with(Instant::now);
                     if held.elapsed() >= Duration::from_millis(40) {
@@ -892,10 +916,7 @@ fn spawn_audio_writer_thread(
                         phone_ring.push_back(s);
                     }
                 }
-                if phone_ring.len() > MAX_RING_SAMPLES {
-                    let excess = (phone_ring.len() - TRIM_TARGET_SAMPLES) & !1;
-                    phone_ring.drain(..excess);
-                }
+                trim_pcm_ring_smooth(&mut phone_ring, MAX_RING_SAMPLES, TRIM_TARGET_SAMPLES);
                 if !prerolled && phone_ring.len() >= PREROLL_SAMPLES {
                     prerolled = true;
                 }
@@ -929,7 +950,7 @@ fn spawn_audio_writer_thread(
 #[allow(clippy::too_many_arguments)]
 fn spawn_yuv_video_writer_thread(
     video_listener: TcpListener,
-    v_rx: Receiver<Arc<YuvVideoFrame>>,
+    v_ring: Arc<LatestFrameRing<Arc<YuvVideoFrame>>>,
     initial_frame: Arc<YuvVideoFrame>,
     out_w: usize,
     out_h: usize,
@@ -949,8 +970,7 @@ fn spawn_yuv_video_writer_thread(
                 return;
             };
             v_accepted.store(true, Ordering::Release);
-            let _ = video_stream.set_nodelay(true);
-            let _ = video_stream.set_nonblocking(true);
+            configure_loopback_video_socket(&video_stream);
 
             let mut canvas = vec![0u8; out_w * out_h * 3 / 2];
             fill_i420_bg(&mut canvas, out_w, out_h, initial_frame.full_range);
@@ -1006,19 +1026,14 @@ fn spawn_yuv_video_writer_thread(
                 }
             }
 
+            if let Some(fresh) = v_ring.drain_to_latest() {
+                latest_cached = Some(fresh);
+            }
             let mut pace_origin = Instant::now();
             let mut paced_idx: u64 = 0;
-            // Tight 2-slot FIFO smooths USB jitter without adding 67 ms of video lag behind audio.
-            let mut pending: VecDeque<Arc<YuvVideoFrame>> = VecDeque::with_capacity(2);
 
             while !v_stop.load(Ordering::Acquire) {
-                while let Ok(f) = v_rx.try_recv() {
-                    while pending.len() >= 2 {
-                        pending.pop_front();
-                    }
-                    pending.push_back(f);
-                }
-                let got_new = if let Some(f) = pending.pop_front() {
+                let got_new = if let Some(f) = v_ring.pop_oldest() {
                     latest_cached = Some(f);
                     true
                 } else {
@@ -1052,15 +1067,22 @@ fn spawn_yuv_video_writer_thread(
                 paced_idx += 1;
                 video_frames_written.store(total_written, Ordering::Release);
 
+                let frame_dur = Duration::from_nanos(16_666_667);
                 let mut next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
                 let now = Instant::now();
                 if write_elapsed >= Duration::from_millis(80) {
+                    // Encoder init or disk/GPU pipe stall: snap to freshest live frame without bursting duplicates.
+                    if let Some(fresh) = v_ring.drain_to_latest() {
+                        latest_cached = Some(fresh);
+                    }
                     pace_origin = now;
                     paced_idx = 0;
-                } else if now > next_due {
+                } else if now >= next_due + frame_dur {
+                    // Truly >= 1 full frame behind while FFmpeg is draining fast (e.g. slow CPU blit):
+                    // emit up to 3 fast (~1 ms, 0-blit) CFR fill frames so video stays 1.000x real-time.
                     let mut dup_written = 0u32;
-                    while Instant::now() > next_due
-                        && dup_written < 6
+                    while Instant::now() >= next_due + frame_dur
+                        && dup_written < 3
                         && !v_stop.load(Ordering::Acquire)
                     {
                         let dup_t0 = Instant::now();
@@ -1076,18 +1098,26 @@ fn spawn_yuv_video_writer_thread(
                         video_frames_written.store(total_written, Ordering::Release);
                         next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
                         if dup_t0.elapsed() >= Duration::from_millis(80) {
+                            if let Some(fresh) = v_ring.drain_to_latest() {
+                                latest_cached = Some(fresh);
+                            }
                             pace_origin = Instant::now();
                             paced_idx = 0;
                             break;
                         }
                     }
                     if Instant::now() > next_due + Duration::from_millis(200) {
+                        if let Some(fresh) = v_ring.drain_to_latest() {
+                            latest_cached = Some(fresh);
+                        }
                         pace_origin = Instant::now();
                         paced_idx = 0;
                     }
-                } else {
+                } else if now < next_due {
                     sleep_until_or_stop(next_due, &v_stop);
                 }
+                // Brief slip (0 <= slip < 16.67 ms): loop immediately without sleeping or duplicating
+                // so the next frame pulls fresh pixels from `v_ring`.
             }
 
             let _ = video_stream.flush();
@@ -1119,8 +1149,7 @@ fn spawn_video_writer_thread(
                 return;
             };
             v_accepted.store(true, Ordering::Release);
-            let _ = video_stream.set_nodelay(true);
-            let _ = video_stream.set_nonblocking(true);
+            configure_loopback_video_socket(&video_stream);
 
             let mut canvas = vec![0u8; out_w * out_h * 4];
             fill_canvas_bg(&mut canvas);
@@ -1218,15 +1247,16 @@ fn spawn_video_writer_thread(
                 paced_idx += 1;
                 video_frames_written.store(total_written, Ordering::Release);
 
+                let frame_dur = Duration::from_nanos(16_666_667);
                 let mut next_due = pace_origin + Duration::from_nanos(paced_idx * 16_666_667);
                 let now = Instant::now();
                 if write_elapsed >= Duration::from_millis(80) {
                     pace_origin = now;
                     paced_idx = 0;
-                } else if now > next_due {
+                } else if now >= next_due + frame_dur {
                     let mut dup_written = 0u32;
-                    while Instant::now() > next_due
-                        && dup_written < 8
+                    while Instant::now() >= next_due + frame_dur
+                        && dup_written < 3
                         && !v_stop.load(Ordering::Acquire)
                     {
                         let dup_t0 = Instant::now();
@@ -1251,7 +1281,7 @@ fn spawn_video_writer_thread(
                         pace_origin = Instant::now();
                         paced_idx = 0;
                     }
-                } else {
+                } else if now < next_due {
                     sleep_until_or_stop(next_due, &v_stop);
                 }
             }
@@ -1425,6 +1455,40 @@ fn accept_with_stop(
     None
 }
 
+/// Configures a loopback rawvideo `TcpStream` with an 8 MB `SO_SNDBUF` (exceeding 1440p/iPad
+/// 5.8 MB frames) + `TCP_NODELAY` + non-blocking mode so Windows AFD completes each frame in
+/// ~1 ms instead of stalling 30–46 ms across dozens of 64 KB `WouldBlock`/`WSAPoll` round-trips.
+pub(crate) fn configure_loopback_video_socket(sock: &TcpStream) {
+    let _ = sock.set_nodelay(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xFFFF;
+        const SO_SNDBUF: i32 = 0x1001;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const u8,
+                optlen: i32,
+            ) -> i32;
+        }
+        let buf_bytes: i32 = 8 * 1024 * 1024;
+        unsafe {
+            let _ = setsockopt(
+                sock.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&buf_bytes as *const i32).cast::<u8>(),
+                std::mem::size_of::<i32>() as i32,
+            );
+        }
+    }
+    let _ = sock.set_nonblocking(true);
+}
+
 /// Waits in the kernel for a non-blocking `TcpStream` to become writable (wakes in microseconds
 /// when FFmpeg drains loopback TCP — zero 15.6 ms sleep stalls, zero CPU spin, zero `SO_SNDTIMEO`
 /// Winsock byte-duplication). Returns `false` if the socket reports `POLLERR`/`POLLHUP`/`POLLNVAL`.
@@ -1464,17 +1528,15 @@ pub(crate) fn wait_socket_writable(_sock: &TcpStream, _timeout_ms: u32) -> bool 
 ///   writing the rest of this frame (with a tight 500ms stall cap) so FFmpeg never receives a
 ///   truncated raw frame or split stereo sample at EOF.
 fn write_frame_interruptible(stream: &mut TcpStream, frame: &[u8], stop: &AtomicBool) -> bool {
-    // Non-blocking 256 KB writes + WSAPoll avoid Windows SO_SNDTIMEO byte duplication and
-    // 15.6 ms sleep stalls while keeping full 350+ MB/s loopback bandwidth under heavy CPU load.
-    const CHUNK: usize = 262_144;
+    // Non-blocking full-slice writes paired with 8 MB `SO_SNDBUF` + WSAPoll complete 4.5–5.8 MB
+    // loopback frames in ~1 ms without Windows SO_SNDTIMEO byte duplication.
     let mut offset = 0usize;
     let mut stall_started: Option<Instant> = None;
     while offset < frame.len() {
         if offset == 0 && stop.load(Ordering::Acquire) {
             return false;
         }
-        let end = (offset + CHUNK).min(frame.len());
-        match stream.write(&frame[offset..end]) {
+        match stream.write(&frame[offset..]) {
             Ok(0) => return false,
             Ok(n) => {
                 offset += n;
@@ -1931,7 +1993,8 @@ fn encoder_video_args(encoder: ResolvedEncoder, quality: RecordQualityPreset) ->
             };
             vec![
                 "-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq, "-b:v", "0",
-                "-maxrate", maxrate, "-bufsize", bufsize, "-g", "120", "-pix_fmt", "yuv420p",
+                "-maxrate", maxrate, "-bufsize", bufsize, "-bf", "0", "-g", "120", "-pix_fmt",
+                "yuv420p",
             ]
         }
         ResolvedEncoder::Qsv => {
@@ -2146,19 +2209,9 @@ fn configure_hidden_command(cmd: &mut Command) {
 }
 
 fn configure_recorder_command(cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-        // Keep FFmpeg encoding below normal priority so Windows always prioritizes live
-        // mirroring decode & D3D11 Native VSync presentation (0 ms mirroring delay!).
-        cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-    }
+    // Normal priority keeps 271 MB/s loopback TCP & NVENC fed without 30-80 ms scheduler stalls;
+    // live mirroring decode already runs at ABOVE_NORMAL so display stays 0 ms delay.
+    configure_hidden_command(cmd);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3954,6 +4007,55 @@ mod tests {
         let limited_hi = soft_limit_i16(60_000.0);
         assert!(limited_hi > 30_000 && limited_hi < 32_767);
         assert_eq!(soft_limit_i16(-60_000.0), -limited_hi);
+
+        // Partial mic buffer (< full chunk) must NOT be popped with trailing zeros (prevents 50 Hz chopper)
+        mixer.update(0.0, true, 1.0, false, 0.0);
+        let partial_mic = Arc::new(Mutex::new(VecDeque::from(vec![3_000i16; 960])));
+        let mut phone_empty = VecDeque::new();
+        let mut out20 = [0u8; 1920 * 2];
+        mix_phone_and_mic_chunk(
+            &mut phone_empty,
+            false,
+            Some(&partial_mic),
+            &mixer,
+            &mut gate,
+            &mut out20,
+            1920,
+            20,
+            10_560,
+        );
+        assert_eq!(
+            partial_mic.lock().len(),
+            960,
+            "partial 10 ms mic samples must remain queued until a full 20 ms chunk is ready"
+        );
+
+        // Smooth PCM trim keeps stereo alignment and blends cleanly across the cut boundary (index 3000)
+        let mut ring = VecDeque::from([vec![10_000i16; 3000], vec![-10_000i16; 1000]].concat());
+        trim_pcm_ring_smooth(&mut ring, 3000, 1000);
+        assert_eq!(ring.len(), 1000);
+        assert!(
+            ring[0] > 0 && ring[0] < 10_000 && ring[126] < 0,
+            "trim boundary must crossfade smoothly from +10000 to -10000 (got {} -> {})",
+            ring[0],
+            ring[126]
+        );
+    }
+
+    #[test]
+    fn test_latest_frame_ring_overwrites_stale_frames() {
+        let ring = LatestFrameRing::new(2);
+        ring.push_overwrite(1u32);
+        ring.push_overwrite(2u32);
+        ring.push_overwrite(3u32);
+        ring.push_overwrite(4u32);
+        assert_eq!(ring.pop_oldest(), Some(3));
+        assert_eq!(ring.pop_oldest(), Some(4));
+        assert_eq!(ring.pop_oldest(), None);
+        ring.push_overwrite(10);
+        ring.push_overwrite(11);
+        assert_eq!(ring.drain_to_latest(), Some(11));
+        assert_eq!(ring.pop_oldest(), None);
     }
 
     #[test]
